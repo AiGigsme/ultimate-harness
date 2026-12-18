@@ -548,3 +548,14 @@ runs, UI/TUI editor surface.
   `[object Object]`); now numeric counts plus `mcp_client_error`/`hooks_error` fields rendered in
   the card. Header got a live refresh badge + offline state; Overview notes 5s auto-refresh and
   clickable tabs; `uh dashboard --help` newline escaping fixed. Test asserts numeric counts.
+
+### Post-AIB v0.7.1 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50403776666` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.7.1` (`uh-macos-aarch64` signed
+  sha256 `e37b7f762787c88601b810f50ea9d3e6d243d846a91130a4f707b3e88345666b`, `uh-linux-x86_64` sha256
+  `82fe21fbbf407c5c4686179fe1b31153b1c8e5e20599862107af2face810bbe9`, `SHA256SUMS`).
+- Live `uh update --apply --json` upgraded installed 0.7.0 → 0.7.1 (SHA-256 verified); installed
+  eval 9/9 52/52; live dashboard smoke: overview 0.7.1, numeric counts (`mcp_client_servers`: 0,
+  `hooks`: 0, `skills`: 8, `tasks`: 0, `mcp_client_error`: null), live badge present.
