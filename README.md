@@ -589,8 +589,10 @@ completions, HOME/root init guard, `--no-init`, and release engineering (see [`C
 Verified locally on macOS (arm64) with Rust 1.100.1: 79 unit tests + 23 end-to-end CLI tests (102
 total) passing, Clippy clean with `-D warnings`, `cargo fmt --check` clean, and offline eval suite;
 0.2.0 live Ollama `gpt-oss:20b` evidence remains applicable (real read_file tool use, token trace,
-sandbox active, provider/status/doctor). GitHub release assets and live self-update apply are
-recorded in the AIB P2-4 evidence.
+sandbox active, provider/status/doctor). Published at `https://github.com/AiGigsme/ultimate-harness` with CI green on Ubuntu + macOS and
+release `v0.3.0` assets (`uh-macos-aarch64` Developer ID signed, `uh-linux-x86_64`, `SHA256SUMS`);
+live `uh update --apply` upgraded the installed 0.2.0 binary to 0.3.0 with SHA-256 verification
+(see AIB P2-4 evidence for hashes and links).
 ## License
 
 MIT

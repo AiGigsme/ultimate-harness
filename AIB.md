@@ -357,7 +357,7 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
 - **Depends on:** none.
 - **Status:** `[x]` Done
 
-### AIB-P2-4 — CLI UX and release engineering (`[~]`)
+### AIB-P2-4 — CLI UX and release engineering (`[x]`)
 - **Action:** accept global flags before subcommand (`uh --workspace X understand`), shell completions,
   guard `uh init`/`launch` in filesystem root/home unless explicit, `--no-init` flag; publish GitHub
   repo, run CI, signed release + `SHA256SUMS`, live-test `uh update --apply`; evaluate Windows
@@ -370,12 +370,25 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
   dependency (Windows unsupported); `CHANGELOG.md`; CI uploads per-OS assets; repo/release/self-
   update in progress (see evidence).
 - **Depends on:** none.
-- **Status:** `[~]` In progress — code/docs/tests done; GitHub publish/CI/release/live `uh update
-  --apply` evidence appended below. 
+- **Status:** `[x]` Done
 - **Evidence:** CLI `p2_memory_edit_forget_gc_restore_global_flags_completions_and_guard` (global
   `--workspace X understand --json` order, bash/zsh/fish completions, root init refusal, `--no-init`
-  launch creates no HARNESS.md/AGENTS.md/config). GitHub publish/CI/release/self-update evidence:
-  pending.
+  launch creates no HARNESS.md/AGENTS.md/config). Published public repo
+  `https://github.com/AiGigsme/ultimate-harness`; CI run
+  `https://github.com/AiGigsme/ultimate-harness/actions/runs/50358218821` green on Ubuntu (including
+  bubblewrap install/probe and sandbox test) and macOS (Format, Clippy, Test, Release build, Smoke,
+  Offline eval suite, artifact upload). Release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.3.0` (not draft/prerelease) carries
+  `uh-macos-aarch64` (2,009,152 bytes; Developer ID Application: Larry Grimes (525H784R3B),
+  hardened runtime + timestamp signed; sha256 `b047d8f97d4b6feecd2abab1948028dad32570faa9996fc6904a00bbed6c1009`),
+  `uh-linux-x86_64` (CI-built, 2,276,192 bytes; sha256
+  `41ca4951ef7cc8982176f65353b7c6b609edf73b811fa88093777d190ec060e3`), and `SHA256SUMS`.
+  Live self-update from the previously installed 0.2.0 binary: `uh update --check --json` reported
+  current 0.2.0 / latest 0.3.0 with all three assets; `uh update --apply --json` returned
+  `{"ok": true, "message": "Updated /Users/mackbook/.local/bin/uh from v0.2.0 to v0.3.0 (SHA-256 verified)"}`;
+  installed `~/.local/bin/uh --version` is `ultimate-harness 0.3.0`, sha256 equals the signed macOS
+  asset, codesign TeamIdentifier 525H784R3B, and installed `uh eval --json` passed 9/9 scenarios /
+  52/52 checks.
 
 ---
 
