@@ -3,7 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, HarnessPaths};
 use crate::context;
@@ -11,9 +12,11 @@ use crate::detect::ProjectInfo;
 use crate::hooks;
 use crate::http;
 use crate::memory;
+use crate::provider::{self, ApiKind, ResolvedTarget, TargetRequest};
+use crate::sandbox::{ResolvedSandbox, SandboxMode};
 use crate::tools::{self, ApprovalMode, TodoItem};
 use crate::ui;
-use crate::util::{truncate_chars, unix_millis};
+use crate::util::truncate_chars;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FunctionCall {
@@ -33,6 +36,13 @@ pub struct ToolCall {
 
 fn default_tool_type() -> String {
     "function".to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -81,6 +91,7 @@ impl Message {
 #[derive(Clone, Debug)]
 pub struct AgentOptions {
     pub model: Option<String>,
+    pub provider: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub max_steps: Option<usize>,
@@ -89,6 +100,11 @@ pub struct AgentOptions {
     pub resume: bool,
     pub quiet: bool,
     pub timeout_secs: Option<u64>,
+    pub stream: Option<bool>,
+    pub max_retries: Option<u32>,
+    pub retry_base_ms: Option<u64>,
+    pub sandbox_mode: Option<SandboxMode>,
+    pub sandbox_network: Option<bool>,
     pub project: Option<ProjectInfo>,
 }
 
@@ -96,6 +112,7 @@ impl Default for AgentOptions {
     fn default() -> Self {
         Self {
             model: None,
+            provider: None,
             base_url: None,
             api_key: None,
             max_steps: None,
@@ -104,6 +121,11 @@ impl Default for AgentOptions {
             resume: false,
             quiet: false,
             timeout_secs: None,
+            stream: None,
+            max_retries: None,
+            retry_base_ms: None,
+            sandbox_mode: None,
+            sandbox_network: None,
             project: None,
         }
     }
@@ -115,6 +137,10 @@ pub struct SendOutcome {
     pub steps: usize,
     pub tool_calls: usize,
     pub budget_exhausted: bool,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,12 +148,7 @@ pub struct ModelReply {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct ModelEndpoint {
-    pub base_url: String,
-    pub api_key: Option<String>,
+    pub usage: Usage,
 }
 
 pub fn normalize_base_url(raw: &str) -> String {
@@ -139,116 +160,17 @@ pub fn normalize_base_url(raw: &str) -> String {
     }
 }
 
-pub fn resolve_base_url(options: &AgentOptions, config: &Config) -> String {
-    if let Some(u) = options.base_url.as_deref() {
-        if !u.trim().is_empty() {
-            return normalize_base_url(u);
-        }
-    }
-    if let Ok(u) = std::env::var("HARNESS_BASE_URL") {
-        if !u.trim().is_empty() {
-            return normalize_base_url(&u);
-        }
-    }
-    normalize_base_url(&config.base_url)
-}
-
-pub fn resolve_api_key(options: &AgentOptions) -> Option<String> {
-    if let Some(k) = options.api_key.as_ref() {
-        let k = k.trim();
-        return if k.is_empty() {
-            None
-        } else {
-            Some(k.to_string())
-        };
-    }
-    for var in ["HARNESS_API_KEY", "OPENAI_API_KEY"] {
-        if let Ok(k) = std::env::var(var) {
-            if !k.trim().is_empty() {
-                return Some(k.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-fn auth_headers(api_key: Option<&str>) -> Vec<(String, String)> {
-    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-    if let Some(k) = api_key {
-        headers.push(("Authorization".to_string(), format!("Bearer {k}")));
-    }
-    headers
-}
-
-/// List models exposed by an OpenAI-compatible endpoint, with an Ollama
-/// `/api/tags` fallback for local servers.
+/// List models exposed by an OpenAI-compatible endpoint (backwards-compatible
+/// helper used by status/doctor and older callers).
 pub fn list_remote_models(
     base_url: &str,
     api_key: Option<&str>,
     timeout_secs: u64,
 ) -> Result<Vec<String>, String> {
-    let base = normalize_base_url(base_url);
-    let timeout = Duration::from_secs(timeout_secs.clamp(1, 30));
-    let headers = auth_headers(api_key);
-    let first_err = match http::get_json(&format!("{base}/models"), &headers, timeout) {
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            if let Ok(v) = serde_json::from_str::<Value>(&resp.body) {
-                if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
-                    let mut models: Vec<String> = arr
-                        .iter()
-                        .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(|s| s.to_string()))
-                        .collect();
-                    models.sort();
-                    models.dedup();
-                    if !models.is_empty() {
-                        return Ok(models);
-                    }
-                }
-            }
-            format!("endpoint {} returned no model list", base)
-        }
-        Ok(resp) => format!(
-            "HTTP {} from {}/models: {}",
-            resp.status,
-            base,
-            truncate_chars(resp.body.trim(), 300)
-        ),
-        Err(e) => e,
-    };
-    // Ollama native tags fallback.
-    let root = base
-        .strip_suffix("/v1")
-        .unwrap_or(&base)
-        .trim_end_matches('/');
-    if let Ok(resp) = http::get_json(&format!("{root}/api/tags"), &[], timeout) {
-        if (200..300).contains(&resp.status) {
-            if let Ok(v) = serde_json::from_str::<Value>(&resp.body) {
-                if let Some(arr) = v.get("models").and_then(|m| m.as_array()) {
-                    let mut models: Vec<String> = arr
-                        .iter()
-                        .filter_map(|m| {
-                            m.get("name")
-                                .and_then(|n| n.as_str())
-                                .map(|s| s.to_string())
-                        })
-                        .collect();
-                    models.sort();
-                    models.dedup();
-                    if !models.is_empty() {
-                        return Ok(models);
-                    }
-                }
-            }
-        }
-    }
-    Err(if first_err.is_empty() {
-        "no model endpoint reachable".into()
-    } else {
-        first_err
-    })
+    provider::list_models(ApiKind::OpenAiCompatible, base_url, api_key, timeout_secs)
 }
 
-fn model_score(name: &str) -> i32 {
+pub fn model_score(name: &str) -> i32 {
     let lower = name.to_ascii_lowercase();
     if [
         "embed",
@@ -305,37 +227,44 @@ pub fn pick_model(models: &[String]) -> Option<String> {
     scored.into_iter().next().map(|(_, m)| m)
 }
 
-/// Resolve the model name using explicit option > env > config > auto-detect.
-pub fn resolve_model(
-    base_url: &str,
+/// Parse a non-streaming OpenAI-compatible chat completion response.
+pub fn parse_chat_response(body: &str) -> Result<ModelReply, String> {
+    provider::provider_for(ApiKind::OpenAiCompatible).parse_response(body, false)
+}
+
+pub fn resolve_model_for_target(
+    target: &ResolvedTarget,
     api_key: Option<&str>,
-    option_model: Option<&str>,
-    config_model: &str,
 ) -> Result<String, String> {
-    if let Some(m) = option_model {
-        if !m.trim().is_empty() {
-            return Ok(m.trim().to_string());
+    if let Some(m) = target
+        .explicit_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(m.to_string());
+    }
+    match provider::list_models(target.api, &target.base_url, api_key, 10) {
+        Ok(models) => {
+            if let Some(m) = pick_model(&models) {
+                Ok(m)
+            } else if !target.default_model.is_empty() {
+                Ok(target.default_model.clone())
+            } else {
+                Err(format!(
+                    "No chat model found at {} for provider `{}` (found: {}). Set HARNESS_MODEL / --model or run `uh model <name> --provider {}`.",
+                    target.base_url,
+                    target.provider_id,
+                    models.join(", "),
+                    target.provider_id
+                ))
+            }
         }
+        Err(e) => Err(format!(
+            "No model configured and auto-detection failed ({e}). Use `uh model <name> --provider {}` or set HARNESS_MODEL / --model. Endpoint: {}",
+            target.provider_id, target.base_url
+        )),
     }
-    if let Ok(m) = std::env::var("HARNESS_MODEL") {
-        if !m.trim().is_empty() {
-            return Ok(m.trim().to_string());
-        }
-    }
-    if !config_model.trim().is_empty() {
-        return Ok(config_model.trim().to_string());
-    }
-    let models = list_remote_models(base_url, api_key, 10).map_err(|e| {
-        format!(
-            "No model configured and auto-detection failed ({e}). Start Ollama at {base_url} or set HARNESS_MODEL / --model (and HARNESS_BASE_URL for a hosted endpoint)."
-        )
-    })?;
-    pick_model(&models).ok_or_else(|| {
-        format!(
-            "No chat model found at {base_url} (found: {}). Pull a model or set HARNESS_MODEL.",
-            models.join(", ")
-        )
-    })
 }
 
 pub fn load_messages_from_events(events: &[Value]) -> Vec<Message> {
@@ -361,103 +290,68 @@ fn load_todos_from_events(events: &[Value]) -> Vec<TodoItem> {
     todos
 }
 
-fn content_from_value(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
-    }
-}
-
-pub fn parse_chat_response(body: &str) -> Result<ModelReply, String> {
-    let v: Value = serde_json::from_str(body).map_err(|e| {
-        format!(
-            "model response was not JSON ({e}): {}",
-            truncate_chars(body.trim(), 400)
-        )
-    })?;
-    if let Some(err) = v.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| err.to_string());
-        return Err(format!("model error: {}", truncate_chars(&msg, 1000)));
-    }
-    let choice = v.pointer("/choices/0").ok_or_else(|| {
-        format!(
-            "model response missing choices: {}",
-            truncate_chars(body.trim(), 600)
-        )
-    })?;
-    let msg = choice.get("message").unwrap_or(&Value::Null);
-    let content = content_from_value(msg.get("content"));
-    let mut tool_calls: Vec<ToolCall> = Vec::new();
-    if let Some(arr) = msg.get("tool_calls").and_then(|t| t.as_array()) {
-        for (idx, tc) in arr.iter().enumerate() {
-            let name = tc
-                .pointer("/function/name")
-                .and_then(|n| n.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if name.is_empty() {
-                continue;
+/// Restore cumulative token/cost totals when resuming a session.
+fn load_usage_from_events(events: &[Value]) -> (u64, u64, f64, bool) {
+    let mut prompt = 0u64;
+    let mut completion = 0u64;
+    let mut cost = 0.0f64;
+    let mut cost_known = false;
+    for e in events {
+        if e.get("type").and_then(|t| t.as_str()) == Some("model_call") {
+            prompt += e.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            completion += e
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if let Some(c) = e.get("cost_usd").and_then(|v| v.as_f64()) {
+                cost += c;
+                cost_known = true;
             }
-            let id = tc
-                .get("id")
-                .and_then(|i| i.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("call_{}_{idx}", unix_millis()));
-            let args_val = tc
-                .pointer("/function/arguments")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let arguments = match args_val {
-                Value::String(s) => s,
-                Value::Null => "{}".to_string(),
-                other => other.to_string(),
-            };
-            tool_calls.push(ToolCall {
-                id,
-                kind: "function".into(),
-                function: FunctionCall { name, arguments },
-            });
         }
     }
-    let finish_reason = choice
-        .get("finish_reason")
-        .and_then(|f| f.as_str())
-        .unwrap_or("")
-        .to_string();
-    Ok(ModelReply {
-        content,
-        tool_calls,
-        finish_reason,
-    })
+    (prompt, completion, cost, cost_known)
 }
 
-pub fn tools_json() -> Value {
-    Value::Array(
-        tools::tool_definitions()
-            .into_iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.input_schema,
-                    }
-                })
-            })
-            .collect(),
-    )
+fn is_context_overflow(status: u16, body: &str) -> bool {
+    if status == 413 {
+        return true;
+    }
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    [
+        "context length",
+        "context_length_exceeded",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "input length",
+        "exceeds the context window",
+        "request too large",
+        "token limit",
+        "context window",
+        "input is too long",
+        "maximum number of tokens",
+        "reduce the length of the messages",
+        "context_length",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[derive(Debug)]
+enum CompleteError {
+    ContextOverflow(String),
+    Other(String),
+}
+
+impl CompleteError {
+    fn message(self) -> String {
+        match self {
+            CompleteError::ContextOverflow(m) | CompleteError::Other(m) => m,
+        }
+    }
 }
 
 pub struct AgentSession {
@@ -467,11 +361,28 @@ pub struct AgentSession {
     pub model: String,
     pub base_url: String,
     api_key: Option<String>,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub provider_source: String,
+    pub base_url_source: String,
+    pub model_source: String,
+    pub api: ApiKind,
     pub approval: ApprovalMode,
     pub trusted: bool,
+    pub sandbox: ResolvedSandbox,
     pub max_steps: usize,
     pub timeout_secs: u64,
     pub quiet: bool,
+    pub stream: bool,
+    pub max_retries: u32,
+    pub retry_base_ms: u64,
+    pub max_output_tokens: u32,
+    pub context_tokens: u64,
+    pub context_budget_chars: usize,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_cost_usd: f64,
+    pub cost_known: bool,
     pub system_prompt: String,
     pub messages: Vec<Message>,
     pub todos: Vec<TodoItem>,
@@ -498,14 +409,26 @@ impl AgentSession {
                 ui::warn(warning);
             }
         }
-        let base_url = resolve_base_url(&options, &config);
-        let api_key = resolve_api_key(&options);
-        let model = resolve_model(
-            &base_url,
-            api_key.as_deref(),
-            options.model.as_deref(),
-            &config.model,
+        let env_get = |key: &str| std::env::var(key).ok();
+        let selection = provider::load_selection();
+        let target = provider::resolve_target(
+            &TargetRequest {
+                provider_override: options.provider.as_deref(),
+                model_override: options.model.as_deref(),
+                base_url_override: options.base_url.as_deref(),
+                config: &config,
+                selection: &selection,
+            },
+            &env_get,
         )?;
+        let api_key =
+            provider::resolve_api_key_for_target(options.api_key.as_deref(), &target, &env_get)?;
+        let model = resolve_model_for_target(&target, api_key.as_deref())?;
+        let model_source = if target.explicit_model.is_some() {
+            target.model_source.clone()
+        } else {
+            format!("auto-detect ({})", target.provider_id)
+        };
         let max_steps = options.max_steps.unwrap_or(config.max_steps).clamp(1, 64);
         let env_timeout = std::env::var("HARNESS_TIMEOUT_SECS")
             .ok()
@@ -515,6 +438,43 @@ impl AgentSession {
             .or(env_timeout)
             .unwrap_or(180)
             .clamp(10, 1800);
+        let parse_bool = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        };
+        let env_stream = env_get("HARNESS_STREAM").and_then(|v| parse_bool(&v));
+        let stream = options.stream.or(env_stream).unwrap_or(config.stream);
+        let env_retries = env_get("HARNESS_MAX_RETRIES").and_then(|v| v.trim().parse::<u32>().ok());
+        let max_retries = options
+            .max_retries
+            .or(env_retries)
+            .unwrap_or(config.max_retries)
+            .clamp(0, 10);
+        let env_retry_base =
+            env_get("HARNESS_RETRY_BASE_MS").and_then(|v| v.trim().parse::<u64>().ok());
+        let retry_base_ms = options
+            .retry_base_ms
+            .or(env_retry_base)
+            .unwrap_or(200)
+            .min(5000);
+        let max_output_tokens = config.max_output_tokens;
+        let context_tokens = if config.context_tokens > 0 {
+            config.context_tokens
+        } else {
+            target.context_tokens
+        };
+        let usable_tokens = context_tokens
+            .saturating_sub(max_output_tokens as u64)
+            .max(1024);
+        let profile_budget = (usable_tokens.saturating_mul(4)).min(usize::MAX as u64) as usize;
+        let context_budget_chars = config.max_context_chars.min(profile_budget).max(4000);
+        let sandbox = ResolvedSandbox::resolve(
+            &config.sandbox,
+            options.sandbox_mode,
+            options.sandbox_network,
+            &paths.root,
+        )?;
         let project = options
             .project
             .clone()
@@ -542,20 +502,35 @@ impl AgentSession {
             None
         };
 
-        let (session_id, resumed, messages, todos) = if let Some(id) = existing {
+        let (
+            session_id,
+            resumed,
+            messages,
+            todos,
+            used_prompt,
+            used_completion,
+            used_cost,
+            cost_known,
+        ) = if let Some(id) = existing {
             let events = memory::read_session_events(&paths, &id);
             let msgs = load_messages_from_events(&events);
             let td = load_todos_from_events(&events);
+            let (pt, ct, cost, known) = load_usage_from_events(&events);
             let _ = memory::log_event(
                 &paths,
                 &id,
-                json!({"type": "session_resume", "model": model, "workspace": paths.root.to_string_lossy()}),
+                json!({
+                    "type": "session_resume",
+                    "model": model,
+                    "provider": target.provider_id,
+                    "workspace": paths.root.to_string_lossy(),
+                }),
             );
-            (id, true, msgs, td)
+            (id, true, msgs, td, pt, ct, cost, known)
         } else {
             let id = memory::new_session_id(&paths);
             memory::log_session_start(&paths, &id, &model, false)?;
-            (id, false, Vec::new(), Vec::new())
+            (id, false, Vec::new(), Vec::new(), 0, 0, 0.0, false)
         };
 
         let mut session = Self {
@@ -563,13 +538,30 @@ impl AgentSession {
             config,
             session_id,
             model,
-            base_url,
+            base_url: target.base_url.clone(),
             api_key,
+            provider_id: target.provider_id.clone(),
+            provider_name: target.provider_name.clone(),
+            provider_source: target.provider_source.clone(),
+            base_url_source: target.base_url_source.clone(),
+            model_source,
+            api: target.api,
             approval: options.approval,
             trusted,
+            sandbox,
             max_steps,
             timeout_secs,
             quiet: options.quiet,
+            stream,
+            max_retries,
+            retry_base_ms,
+            max_output_tokens,
+            context_tokens,
+            context_budget_chars,
+            total_prompt_tokens: used_prompt,
+            total_completion_tokens: used_completion,
+            total_cost_usd: used_cost,
+            cost_known,
             system_prompt,
             messages,
             todos,
@@ -586,6 +578,24 @@ impl AgentSession {
                 json!({"type": "config_warning", "warnings": &config_warnings}),
             );
         }
+        let _ = memory::log_event(
+            &session.paths,
+            &session.session_id,
+            json!({
+                "type": "runtime_config",
+                "provider": session.provider_id,
+                "provider_source": session.provider_source,
+                "base_url": session.base_url,
+                "base_url_source": session.base_url_source,
+                "model": session.model,
+                "model_source": session.model_source,
+                "stream": session.stream,
+                "max_retries": session.max_retries,
+                "context_tokens": session.context_tokens,
+                "context_budget_chars": session.context_budget_chars,
+                "sandbox": session.sandbox.label(),
+            }),
+        );
         if !session.resumed {
             session.run_session_start_hook();
         }
@@ -593,11 +603,12 @@ impl AgentSession {
     }
 
     fn run_session_start_hook(&mut self) {
-        let out = hooks::run_event(
+        let out = hooks::run_event_in(
             &self.paths,
             "session_start",
             &json!({"session": self.session_id, "model": self.model}),
             self.trusted,
+            &self.sandbox,
         );
         if let Some(err) = &out.error {
             let _ = memory::log_event(
@@ -635,11 +646,12 @@ impl AgentSession {
             return;
         }
         if self.trusted {
-            let out = hooks::run_event(
+            let out = hooks::run_event_in(
                 &self.paths,
                 "session_end",
                 &json!({"session": self.session_id, "reason": reason}),
                 self.trusted,
+                &self.sandbox,
             );
             if out.ran() {
                 let _ = memory::log_event(
@@ -712,7 +724,7 @@ impl AgentSession {
 
     /// Drop the oldest whole turns (starting at user messages) when context exceeds budget.
     pub fn compact_if_needed(&mut self) -> usize {
-        let budget = self.config.max_context_chars.max(8_000);
+        let budget = self.context_budget_chars.max(4000);
         if self.context_chars() <= budget {
             return 0;
         }
@@ -788,47 +800,254 @@ impl AgentSession {
         dropped
     }
 
-    fn complete(
-        &self,
-        include_tools: bool,
-        budget_note: Option<&str>,
-    ) -> Result<ModelReply, String> {
-        let mut request_messages: Vec<Value> = Vec::with_capacity(self.messages.len() + 2);
-        request_messages.push(json!({"role": "system", "content": self.system_prompt}));
-        for m in &self.messages {
-            let mut val = serde_json::to_value(m).map_err(|e| e.to_string())?;
-            if m.role == "assistant" && m.content.is_none() && m.tool_calls.is_some() {
-                if let Value::Object(ref mut map) = val {
-                    map.insert("content".into(), Value::Null);
+    fn estimate_tokens(chars: usize) -> u64 {
+        (chars as u64).div_ceil(4)
+    }
+
+    /// Compact once after a provider-reported context overflow.
+    fn compact_for_overflow(&mut self) -> bool {
+        if let Some(last_user) = self.messages.iter().rposition(|m| m.role == "user") {
+            if last_user > 0 {
+                self.drop_prefix(last_user, "context overflow");
+                return true;
+            }
+        }
+        // Single-turn overflow: truncate oversized tool results / user prompt in place.
+        let mut changed = false;
+        for m in &mut self.messages {
+            if let Some(content) = &m.content {
+                let max = match m.role.as_str() {
+                    "tool" => 4000,
+                    "user" => 16000,
+                    _ => 0,
+                };
+                if max > 0 && content.chars().count() > max {
+                    m.content = Some(truncate_chars(content, max));
+                    changed = true;
                 }
             }
-            request_messages.push(val);
         }
-        if let Some(note) = budget_note {
-            request_messages.push(json!({"role": "user", "content": note}));
+        if changed {
+            self.log_internal(json!({
+                "type": "compaction",
+                "dropped_messages": 0,
+                "remaining_messages": self.messages.len(),
+                "reason": "context overflow (truncated oversized messages)",
+            }));
+            if !self.quiet {
+                println!(
+                    "{}",
+                    ui::dim(
+                        "  context compacted: truncated oversized messages in the current turn"
+                    )
+                );
+            }
         }
-        let mut body = json!({
-            "model": self.model,
-            "messages": request_messages,
-            "temperature": 0.2,
-            "stream": false,
+        changed
+    }
+
+    fn record_model_call(&mut self, reply: &ModelReply, retries: u32, duration_ms: u64) {
+        let usage = &reply.usage;
+        self.total_prompt_tokens += usage.prompt_tokens;
+        self.total_completion_tokens += usage.completion_tokens;
+        let cost = self.config.prices.get(&self.model).map(|p| {
+            (usage.prompt_tokens as f64 * p.input_per_million
+                + usage.completion_tokens as f64 * p.output_per_million)
+                / 1_000_000.0
         });
-        if include_tools {
-            body["tools"] = tools_json();
+        if let Some(c) = cost {
+            self.total_cost_usd += c;
+            self.cost_known = true;
         }
-        let url = format!("{}/chat/completions", self.base_url);
-        let headers = auth_headers(self.api_key.as_deref());
+        self.log_internal(json!({
+            "type": "model_call",
+            "provider": self.provider_id,
+            "model": self.model,
+            "stream": self.stream,
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "total_tokens": usage.total_tokens,
+            "cost_usd": cost,
+            "duration_ms": duration_ms,
+            "retries": retries,
+            "finish_reason": reply.finish_reason,
+            "tool_calls": reply.tool_calls.len(),
+            "session_prompt_tokens": self.total_prompt_tokens,
+            "session_completion_tokens": self.total_completion_tokens,
+            "session_cost_usd": if self.cost_known { Some(self.total_cost_usd) } else { None },
+        }));
+    }
+
+    fn complete_with_retries(
+        &mut self,
+        include_tools: bool,
+        budget_note: Option<&str>,
+    ) -> Result<ModelReply, CompleteError> {
+        let tool_defs = if include_tools {
+            tools::tool_definitions()
+        } else {
+            Vec::new()
+        };
+        let req = provider::ModelRequest {
+            model: &self.model,
+            system: &self.system_prompt,
+            messages: &self.messages,
+            tools: if include_tools {
+                Some(tool_defs.as_slice())
+            } else {
+                None
+            },
+            budget_note,
+            max_tokens: self.max_output_tokens,
+            stream: self.stream,
+        };
+        let provider = provider::provider_for(self.api);
+        let body = provider.build_body(&req).map_err(CompleteError::Other)?;
+        let url = provider.endpoint_url(&self.base_url);
+        let headers = provider.request_headers(self.api_key.as_deref());
         let timeout = Duration::from_secs(self.timeout_secs);
-        let resp = http::post_json(&url, &headers, &body.to_string(), timeout)
-            .map_err(|e| format!("model request failed ({url}): {e}"))?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!(
-                "model endpoint returned HTTP {}: {}",
-                resp.status,
-                truncate_chars(resp.body.trim(), 1500)
-            ));
+        let max_attempts = self.max_retries as usize + 1;
+        let mut last_error: Option<CompleteError> = None;
+
+        for attempt in 0..max_attempts {
+            let started = Instant::now();
+            let result = http::post_json(&url, &headers, &body.to_string(), timeout);
+            match result {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    match provider.parse_response(&resp.body, self.stream) {
+                        Ok(reply) => {
+                            let ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            self.record_model_call(&reply, attempt as u32, ms);
+                            return Ok(reply);
+                        }
+                        Err(e) => {
+                            if is_context_overflow(resp.status, &resp.body) {
+                                return Err(CompleteError::ContextOverflow(e));
+                            }
+                            return Err(CompleteError::Other(format!("model response error: {e}")));
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    let retryable = matches!(resp.status, 408 | 409 | 429) || resp.status >= 500;
+                    let overflow = is_context_overflow(resp.status, &resp.body);
+                    let msg = format!(
+                        "model endpoint returned HTTP {}: {}",
+                        resp.status,
+                        truncate_chars(resp.body.trim(), 1500)
+                    );
+                    let err = if overflow {
+                        CompleteError::ContextOverflow(msg)
+                    } else {
+                        CompleteError::Other(msg)
+                    };
+                    if retryable && attempt + 1 < max_attempts {
+                        let delay = self
+                            .retry_base_ms
+                            .saturating_mul(1u64 << attempt.min(6))
+                            .min(2000);
+                        self.log_internal(json!({
+                            "type": "retry",
+                            "attempt": attempt + 1,
+                            "max_attempts": max_attempts,
+                            "status": resp.status,
+                            "delay_ms": delay,
+                            "reason": truncate_chars(resp.body.trim(), 200),
+                        }));
+                        if !self.quiet {
+                            println!(
+                                "{}",
+                                ui::dim(&format!(
+                                    "  transient HTTP {}; retrying in {}ms (attempt {}/{})",
+                                    resp.status,
+                                    delay,
+                                    attempt + 2,
+                                    max_attempts
+                                ))
+                            );
+                        }
+                        if delay > 0 {
+                            thread::sleep(Duration::from_millis(delay));
+                        }
+                        last_error = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(e) => {
+                    let msg = format!("model request failed ({url}): {e}");
+                    let err = CompleteError::Other(msg);
+                    if attempt + 1 < max_attempts {
+                        let delay = self
+                            .retry_base_ms
+                            .saturating_mul(1u64 << attempt.min(6))
+                            .min(2000);
+                        self.log_internal(json!({
+                            "type": "retry",
+                            "attempt": attempt + 1,
+                            "max_attempts": max_attempts,
+                            "transport_error": e,
+                            "delay_ms": delay,
+                        }));
+                        if !self.quiet {
+                            println!(
+                                "{}",
+                                ui::dim(&format!(
+                                    "  transport error; retrying in {}ms (attempt {}/{})",
+                                    delay,
+                                    attempt + 2,
+                                    max_attempts
+                                ))
+                            );
+                        }
+                        if delay > 0 {
+                            thread::sleep(Duration::from_millis(delay));
+                        }
+                        last_error = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
         }
-        parse_chat_response(&resp.body)
+        Err(last_error.unwrap_or_else(|| CompleteError::Other("model request failed".to_string())))
+    }
+
+    fn complete_with_recovery(
+        &mut self,
+        include_tools: bool,
+        budget_note: Option<&str>,
+    ) -> Result<ModelReply, CompleteError> {
+        match self.complete_with_retries(include_tools, budget_note) {
+            Ok(r) => Ok(r),
+            Err(CompleteError::ContextOverflow(msg)) => {
+                let before = self.messages.len();
+                if !self.compact_for_overflow() {
+                    return Err(CompleteError::ContextOverflow(msg));
+                }
+                self.log_internal(json!({
+                    "type": "overflow_recovery",
+                    "error": truncate_chars(&msg, 500),
+                    "messages_before": before,
+                    "messages_after": self.messages.len(),
+                    "context_budget_chars": self.context_budget_chars,
+                }));
+                if !self.quiet {
+                    println!(
+                        "{}",
+                        ui::dim(
+                            "  context overflow reported by model; compacted context and retrying once"
+                        )
+                    );
+                }
+                self.complete_with_retries(include_tools, budget_note)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn estimated_context_tokens(&self) -> u64 {
+        Self::estimate_tokens(self.context_chars())
     }
 }
 
@@ -926,11 +1145,12 @@ impl AgentSession {
             );
         }
         if self.trusted {
-            let pre = hooks::run_event(
+            let pre = hooks::run_event_in(
                 &self.paths,
                 "pre_tool",
                 &json!({"tool": name, "arguments": args, "session": self.session_id}),
                 self.trusted,
+                &self.sandbox,
             );
             if pre.error.is_none() && pre.ran() {
                 self.log_internal(
@@ -951,6 +1171,7 @@ impl AgentSession {
             approval: self.approval,
             trusted: self.trusted,
             session_id: self.session_id.clone(),
+            sandbox: self.sandbox.clone(),
         };
         let mut result = tools::execute_tool(&ctx, name, &args);
         if let Some(items) = result.todo_items.take() {
@@ -962,11 +1183,12 @@ impl AgentSession {
             );
         }
         if self.trusted {
-            let post = hooks::run_event(
+            let post = hooks::run_event_in(
                 &self.paths,
                 "post_tool",
                 &json!({"tool": name, "arguments": args, "is_error": result.is_error, "mutated": result.mutated, "session": self.session_id}),
                 self.trusted,
+                &self.sandbox,
             );
             if post.error.is_none() && post.ran() {
                 self.log_internal(
@@ -992,6 +1214,38 @@ impl AgentSession {
         if prompt.is_empty() {
             return Err("prompt must not be empty".to_string());
         }
+        let start_prompt = self.total_prompt_tokens;
+        let start_completion = self.total_completion_tokens;
+        let start_cost = self.total_cost_usd;
+        let start_cost_known = self.cost_known;
+        let make_outcome = |session: &AgentSession,
+                            text: String,
+                            steps: usize,
+                            tool_calls: usize,
+                            budget_exhausted: bool| {
+            let prompt_tokens = session.total_prompt_tokens.saturating_sub(start_prompt);
+            let completion_tokens = session
+                .total_completion_tokens
+                .saturating_sub(start_completion);
+            let cost_usd = if session.cost_known
+                && (start_cost_known || session.total_cost_usd != start_cost)
+            {
+                Some(session.total_cost_usd - if start_cost_known { start_cost } else { 0.0 })
+            } else {
+                None
+            };
+            SendOutcome {
+                text,
+                steps,
+                tool_calls,
+                budget_exhausted,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+                cost_usd,
+            }
+        };
+
         let user_msg = Message::user(prompt);
         self.messages.push(user_msg.clone());
         self.log_message(&user_msg);
@@ -999,11 +1253,12 @@ impl AgentSession {
 
         for step in 1..=self.max_steps {
             self.compact_if_needed();
-            let reply = match self.complete(true, None) {
+            let reply = match self.complete_with_recovery(true, None) {
                 Ok(r) => r,
                 Err(e) => {
-                    self.log_internal(json!({"type": "error", "step": step, "error": e}));
-                    return Err(e);
+                    let msg = e.message();
+                    self.log_internal(json!({"type": "error", "step": step, "error": msg}));
+                    return Err(msg);
                 }
             };
             let has_calls = !reply.tool_calls.is_empty();
@@ -1029,13 +1284,10 @@ impl AgentSession {
                     "tool_calls": tool_calls_total,
                     "finish_reason": reply.finish_reason,
                     "budget_exhausted": false,
+                    "prompt_tokens": self.total_prompt_tokens.saturating_sub(start_prompt),
+                    "completion_tokens": self.total_completion_tokens.saturating_sub(start_completion),
                 }));
-                return Ok(SendOutcome {
-                    text,
-                    steps: step,
-                    tool_calls: tool_calls_total,
-                    budget_exhausted: false,
-                });
+                return Ok(make_outcome(self, text, step, tool_calls_total, false));
             }
             for call in &reply.tool_calls {
                 self.tool_call_counter += 1;
@@ -1050,7 +1302,7 @@ impl AgentSession {
         // Step budget exhausted: ask once for a plain final answer with no tools.
         self.compact_if_needed();
         let note = "Tool/step budget reached. Do not call more tools. Answer now using the conversation and tool results above. Report exactly what was done and verified, and what remains unresolved. Never claim actions that were not performed.";
-        match self.complete(false, Some(note)) {
+        match self.complete_with_recovery(false, Some(note)) {
             Ok(reply) => {
                 let content_opt = if reply.content.trim().is_empty() {
                     None
@@ -1072,16 +1324,22 @@ impl AgentSession {
                     "steps": self.max_steps,
                     "tool_calls": tool_calls_total,
                     "budget_exhausted": true,
+                    "prompt_tokens": self.total_prompt_tokens.saturating_sub(start_prompt),
+                    "completion_tokens": self.total_completion_tokens.saturating_sub(start_completion),
                 }));
-                Ok(SendOutcome {
+                Ok(make_outcome(
+                    self,
                     text,
-                    steps: self.max_steps,
-                    tool_calls: tool_calls_total,
-                    budget_exhausted: true,
-                })
+                    self.max_steps,
+                    tool_calls_total,
+                    true,
+                ))
             }
             Err(e) => {
-                let msg = format!("Step budget reached and the final answer request failed: {e}");
+                let msg = format!(
+                    "Step budget reached and the final answer request failed: {}",
+                    e.message()
+                );
                 self.log_internal(json!({"type": "error", "error": msg}));
                 Err(msg)
             }

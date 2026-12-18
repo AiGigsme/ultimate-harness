@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::VERSION;
 use crate::config::HarnessPaths;
+use crate::sandbox::ResolvedSandbox;
 use crate::tools::{self, ApprovalMode, ToolContext};
 use crate::util::truncate_chars;
 
@@ -123,6 +124,14 @@ pub fn parse_and_handle(ctx: &ToolContext, allowed: &[String], line: &str) -> Op
 pub fn run_stdio(workspace: &Path, allow_write: bool, allow_exec: bool) -> i32 {
     let root = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let paths = HarnessPaths::new(&root);
+    let effective_cfg = paths.load_config().effective_for_trust(false).0;
+    let sandbox = match ResolvedSandbox::resolve(&effective_cfg.sandbox, None, None, &root) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("uh mcp: {e}");
+            return 1;
+        }
+    };
     let ctx = ToolContext {
         paths,
         // Read-only by default: no tools that mutate files, and tools such as
@@ -134,6 +143,7 @@ pub fn run_stdio(workspace: &Path, allow_write: bool, allow_exec: bool) -> i32 {
         },
         trusted: false,
         session_id: "mcp".into(),
+        sandbox,
     };
     let allowed = allowed_tool_names(allow_write, allow_exec);
     let stdin = io::stdin();
@@ -190,6 +200,7 @@ mod tests {
             approval: ApprovalMode::Auto,
             trusted: false,
             session_id: "mcp".into(),
+            sandbox: crate::sandbox::ResolvedSandbox::unsandboxed(),
         };
         let allowed = allowed_tool_names(false, false);
         let init = handle_rpc(
@@ -273,6 +284,7 @@ mod tests {
             approval: ApprovalMode::Auto,
             trusted: false,
             session_id: "mcp".into(),
+            sandbox: crate::sandbox::ResolvedSandbox::unsandboxed(),
         };
         let allowed = allowed_tool_names(false, false);
         let parse = parse_and_handle(&ctx, &allowed, "{oops").unwrap();

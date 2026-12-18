@@ -2,7 +2,7 @@
 
 **Baseline reviewed:** `uh` v0.1.0 (`4464316`) — 55 unit + 9 CLI tests, live Ollama checks  
 **Blueprint date:** 2026-12-18  
-**Target releases:** v0.1.1 safety hotfix (P0, implemented) → v0.2.0 model/sandbox/evals (P1) → v0.3.0 orchestration/customization (P2)  
+**Releases:** v0.1.1 safety hotfix (P0, implemented) → v0.2.0 model/sandbox/evals (P1, implemented) → v0.3.0 orchestration/customization (P2, todo)
 **Sources:** v0.1.0 code review against the attached harness research (Memory File as one layer, HarnessMM deterministic graphs, durable loop, verification, observability) and the newly added references:
 
 | Reference | Signal adopted |
@@ -133,9 +133,9 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
 
 ---
 
-## P1 — v0.2.0: Model layer, sandbox, evals (todo)
+## P1 — v0.2.0: Model layer, sandbox, evals (implemented)
 
-### AIB-P1-1 — Provider seam + profiles + native Anthropic adapter (`[ ]`)
+### AIB-P1-1 — Provider seam + profiles + native Anthropic adapter (`[x]`)
 - **Problem:** single hardcoded OpenAI `/chat/completions` transport; unused `ModelEndpoint`;
   no `uh providers`/persisted provider switch; OpenCode expects “swap models, keep harness”.
 - **Action:** introduce `ModelProvider` trait; add built-in profiles for OpenAI-compatible endpoints
@@ -146,9 +146,22 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
   user-level provider selection outside repo or only in trusted config; show provenance in banner.
 - **Acceptance:** scripted fake tests for Anthropic + OpenAI-compatible provider; profile resolution
   tests; live smoke with one local endpoint + optional hosted key; docs parity table.
+- **Implementation:** `src/provider.rs` (`ModelProvider` trait, `OpenAiCompatProvider`,
+  `AnthropicProvider`, 13 built-in profiles + `custom`, `UserSelection` in
+  `~/.ultimate-harness/model.json`, `resolve_target`, `resolve_api_key_for_target`); agent/wire loop
+  switched to provider seam; `uh providers`, `uh model [name] --provider ID [--base-url URL]
+  [--reset] [--json]`, `--provider`/`HARNESS_PROVIDER`; provenance in banner, `/status`, `uh status`,
+  `uh doctor`; trust policy clears untrusted `provider` with warning.
+- **Evidence:** unit profiles/resolution/selection roundtrip/Anthropic request shape & response &
+  error/OpenAI+Anthropic SSE; CLI `providers_and_model_selection_and_anthropic_key_requirement`
+  (profiles list, saved user selection, status provenance, reset, missing `ANTHROPIC_API_KEY` clear
+  failure) and `anthropic_provider_scripted_roundtrip` (Anthropic wire body has top-level `system`/
+  `max_tokens`, no OpenAI `choices`; model_call provider=anthropic tokens 9/4/13). Live local smoke
+  uses default Ollama profile; hosted Anthropic live call not run (no API key in environment).
 - **Depends on:** none (P0 effective-config policy already in place).
+- **Status:** `[x]` Done
 
-### AIB-P1-2 — Usage/cost, retries, context-window awareness (`[ ]`)
+### AIB-P1-2 — Usage/cost, retries, context-window awareness (`[x]`)
 - **Problem:** response `usage` ignored; no token/cost trace; fixed 60k-char budget; no retry/backoff;
   no context-overflow recovery; long tasks appear frozen while non-streaming request runs.
 - **Action:** parse/log `usage` per model call and turn; `uh trace`/session summaries show tokens
@@ -157,9 +170,24 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
   errors, compact once, retry; optional SSE streaming with incremental tool-call accumulation.
 - **Acceptance:** scripted HTTP server tests for usage, 429 retry, overflow recovery, streaming
   chunks; trace JSON includes token totals; live local model smoke.
+- **Implementation:** `Usage` parsing in both providers; `model_call` events (tokens, cost from
+  `config.prices`, duration, retries, finish reason, stream flag, session totals); turn outcomes and
+  launch footer/REPL `/usage`; session summaries/trace show tokens + cost; effective budget
+  `min(max_context_chars, (context_tokens - max_output_tokens)*4)`; bounded retries on transport/
+  408/409/429/5xx with exponential backoff + `retry` events; `complete_with_recovery` logs
+  `overflow_recovery` and retries once after dropping old turns or truncating oversized current-turn
+  messages; opt-in SSE accumulation for OpenAI + Anthropic (content deltas, fragmented tool-call /
+  tool-use input JSON, finish reason, trailing usage). `--max-retries`, `--stream`, env/config
+  equivalents. Trace formatter/session summaries render model_call/retry/overflow/token totals.
+- **Evidence:** CLI `usage_cost_trace_and_429_retry` (429→200, retry event attempt=1 status=429,
+  usage 11/7/18, cost exact 0.000078 for price 2/8), `sse_streaming_chunks_are_accumulated`
+  (request stream=true, "Hello stream", trace total_tokens=7, stream=true),
+  `context_overflow_compacts_and_retries_once` (tool result → 400 overflow → compact/truncate →
+  retry → success, overflow_recovery + compaction events), provider SSE unit tests.
 - **Depends on:** AIB-P1-1 (profile context limits); retry/usage core can land first.
+- **Status:** `[x]` Done
 
-### AIB-P1-3 — Sandboxed command execution backend (`[ ]`)
+### AIB-P1-3 — Sandboxed command execution backend (`[x]`)
 - **Problem:** no OS sandbox; approved shell/build/hook commands run directly as the user
   (SWE-ReX signal). README honest, but “ultimate” harness needs isolation.
 - **Action:** `sandbox` module + config `{ "mode": "auto|none|sandbox-exec|bwrap|docker", "network": false,
@@ -171,9 +199,25 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
 - **Acceptance:** tests proving writes outside workspace and network egress are blocked in sandbox
   mode with each available backend; `doctor` checks; live macOS `sandbox-exec` and Linux `bwrap`
   smoke in CI; docs updated from “no OS sandbox” to policy/limitations.
+- **Implementation:** `src/sandbox.rs` `SandboxPolicy`/`SandboxMode`/`ResolvedSandbox`
+  (`auto|none|sandbox-exec|bwrap|docker`, `network`, `writable`, `image`), backend probing,
+  fail-closed explicit missing backends; `exec::run_shell_sandboxed` with backend wrappers
+  (sandbox-exec profile allowing only workspace/writable/temp//dev writes and denying network by
+  default; bwrap --unshare-all/--share-net + binds; docker --network none + mounts); wired into
+  `run_command`, `run_build`/`run_test`/`run_lint`, play command/verify steps, all trusted hooks,
+  MCP execute tools; `--sandbox` / `--sandbox-network` on launch/build/test/verify/play run; config
+  trust-gated; doctor sandbox check reports active policy + availability; status/banner show sandbox.
+- **Evidence:** unit wrappers for all three backends + fail-closed test; CLI
+  `sandbox_enforces_workspace_and_network_and_doctor_reports_it` — inside write succeeds; outside
+  workspace write under sandbox-exec fails (no file, `outside: FAIL`); loopback connection succeeds
+  with `--sandbox none` and fails under sandbox (exit 1); doctor check active=sandbox-exec; live
+  binary `uh eval` read-only/custom/repair scenarios exercise default auto sandbox on macOS. Linux CI
+  installs bubblewrap and probes `bwrap --ro-bind / / ...` (test skips if runner namespace probe
+  fails). Docker daemon was unavailable in the dev environment (wrapper unit-tested, not live-run).
 - **Depends on:** none; coordinate with P0 read-only/play command pipeline.
+- **Status:** `[x]` Done
 
-### AIB-P1-4 — `uh eval` + external benchmark adapters (`[ ]`)
+### AIB-P1-4 — `uh eval` + external benchmark adapters (`[x]`)
 - **Problem:** 71 local tests + one fixture live check, but no multi-turn policy evaluation
   (τ²-bench) or Terminal-Bench baseline.
 - **Action:** `uh eval [--suite NAME] [--json]` running scripted user/model/tool scenarios:
@@ -183,7 +227,42 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
   and a documented baseline run on a small task subset.
 - **Acceptance:** `uh eval` suite deterministic offline in CI; JSON schema stable; benchmark
   adapter doc + smoke script; README “Status” cites eval numbers instead of only test counts.
+- **Implementation:** `src/eval.rs` + `uh eval [--suite core] [--json] [--save] [--list]` running 9
+  scenarios (52 checks): read-only, untrusted-config, approval-denial, custom-play-consent,
+  secret-memory, resume-durability, compaction-on-resume, tool-budget-final, repair-play. Stable
+  JSON report; `--save` writes `.harness/state/eval_result.json`; CI runs release
+  `uh eval --json`; docs `docs/EVALS.md`; Terminal-Bench/Harbor recipe, wrapper and Dockerfile in
+  `benchmarks/terminal-bench/`.
+- **Evidence:** unit registry test; CLI `eval_suite_runs_offline_and_saves_report` (ok=true, 9/9,
+  52/52, report saved); release `uh eval --json` 9/9 52/52. External Harbor/Terminal-Bench dataset
+  run is not executed here (no Docker daemon/task dataset); adapter recipe documents required env,
+  wrapper and baseline policy. τ²-bench-style policy assertions are embedded in eval scenarios.
 - **Depends on:** P0 test patterns; can run in parallel with P1-1..3.
+- **Status:** `[x]` Done
+
+### P1 verification record
+
+- Unit tests: **68 passed** (was 59; + provider resolution/Anthropic/OpenAI/SSE, sandbox wrappers,
+  eval registry, config trust policy updates).
+- End-to-end CLI tests: **19 passed** (was 12; + providers/model selection, Anthropic scripted
+  round-trip, usage/cost/429 retry, SSE streaming, overflow recovery, sandbox enforcement/doctor,
+  offline eval suite).
+- Total: **87 tests**, `uh eval --json`: **9/9 scenarios, 52/52 checks**, `cargo fmt --check` clean,
+  `cargo clippy --all-targets -- -D warnings` clean.
+- Release binary: `uh 0.2.0` (~1.8 MiB). Live smoke against local Ollama `gpt-oss:20b` with isolated
+  `HARNESS_HOME`: `uh providers --json` listed 13 profiles (`ollama` … `gemini`) and both API
+  adapters; `uh status --json` reported `provider=ollama` (default), `context_tokens=32768`,
+  `sandbox=sandbox-exec (network denied)`, stream=false, max_retries=2; `uh doctor --json` passed
+  provider (`ollama` / `openai_compatible`), endpoint (2 models), model (`gpt-oss:20b` auto-selected),
+  and sandbox (`active=sandbox-exec (network denied)`; sandbox-exec available, bwrap/docker
+  unavailable because not installed/daemon not running) with only trust warn; `uh launch "Read
+  src/main.rs ..." --read-only` made a real `read_file` tool call and answered in 9.15s, logging
+  two `model_call` events totaling 5,652 tokens (2,723+48 and 2,847+34), and `uh trace latest`
+  rendered provider/model/tokens/sandbox lines; source hash unchanged and no `target/` dir.
+- Release `./target/release/uh eval --json` passed 9/9 scenarios and 52/52 checks. Docker backend
+  wrapper is unit-tested but not live-run (Docker daemon unavailable in this environment); Linux
+  bwrap is not live-run on this macOS host (CI installs bubblewrap and probes namespaces). Anthropic
+  native adapter is verified by scripted wire tests, not a live hosted API call (no key present).
 
 ---
 
@@ -232,10 +311,10 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
 
 ## Cross-cutting verification matrix
 
-| Area | Current (0.1.1) | Needed next |
+| Area | Current (0.2.0) | Needed next |
 |---|---|---|
-| Safety unit/CLI tests | Read-only plays, untrusted config, MCP project_map, custom play consent/trust | Sandbox escape tests, hook trust matrix, concurrency |
-| Live model checks | Ollama `gpt-oss:20b`: tool call, resume, `test --fix`, 0.1.1 read-only smoke | Provider matrix (Anthropic, hosted compat, 2+ locals) |
-| Observability | JSONL events, trace, play reports, doctor/status | Tokens/cost, retries, sandbox decisions, eval results |
-| Benchmarks | Local fixture + 71 tests | `uh eval`, Terminal-Bench/Harbor adapter baseline |
+| Safety unit/CLI tests | Read-only plays, untrusted config, MCP project_map, custom play consent/trust, sandbox workspace/network enforcement, cross-platform provider tests | Custom tool gating, concurrency, hook trust matrix |
+| Live model checks | Ollama `gpt-oss:20b`: tool call, resume, `test --fix`, sandboxed read-only smoke; Anthropic scripted wire test | Hosted Anthropic/OpenAI live keys, provider matrix |
+| Observability | JSONL events, trace tokens/cost/retries/overflow, play reports, doctor/status, eval reports | Cross-provider cost tables, routing budgets |
+| Benchmarks | 87 tests + `uh eval` 9/9 52 checks + Terminal-Bench/Harbor recipe | External Terminal-Bench/τ²-bench dataset run + published baseline |
 | Release | Local commit, CI workflow file, no GitHub release | Published repo, green CI, signed checksums, live self-update |

@@ -1,9 +1,11 @@
 //! Project harness layout, configuration, and per-user workspace trust.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::sandbox::SandboxPolicy;
 use crate::util::{canonical_dir, harness_home, write_atomic};
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434/v1";
@@ -25,9 +27,20 @@ fn default_max_context_chars() -> usize {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelPrice {
+    #[serde(default)]
+    pub input_per_million: f64,
+    #[serde(default)]
+    pub output_per_million: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub version: u32,
+    /// Provider profile id (ollama, openai, anthropic, custom, ...). Empty means
+    /// infer from base URL or use the default local Ollama profile.
+    pub provider: String,
     /// Empty means auto-detect an installed local model.
     pub model: String,
     pub base_url: String,
@@ -36,17 +49,44 @@ pub struct Config {
     /// approvals unless the workspace is explicitly trusted by the user.
     pub approval: String,
     pub max_context_chars: usize,
+    /// Explicit model context window override in tokens (0 = provider profile).
+    pub context_tokens: u64,
+    pub max_output_tokens: u32,
+    /// Bounded retries for transient transport/429/5xx errors.
+    pub max_retries: u32,
+    /// Opt-in SSE streaming (OpenAI-compatible + Anthropic adapters).
+    pub stream: bool,
+    /// Optional user price table keyed by model id, per 1M tokens.
+    #[serde(default)]
+    pub prices: HashMap<String, ModelPrice>,
+    /// OS-level command sandbox policy.
+    #[serde(default)]
+    pub sandbox: SandboxPolicy,
+}
+
+fn default_max_output_tokens() -> u32 {
+    4096
+}
+fn default_max_retries() -> u32 {
+    2
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             version: default_version(),
+            provider: String::new(),
             model: String::new(),
             base_url: default_base_url(),
             max_steps: default_max_steps(),
             approval: default_approval(),
             max_context_chars: default_max_context_chars(),
+            context_tokens: 0,
+            max_output_tokens: default_max_output_tokens(),
+            max_retries: default_max_retries(),
+            stream: false,
+            prices: HashMap::new(),
+            sandbox: SandboxPolicy::default(),
         }
     }
 }
@@ -59,18 +99,25 @@ impl Config {
         if self.base_url.trim().is_empty() {
             self.base_url = DEFAULT_BASE_URL.to_string();
         }
+        self.provider = self.provider.trim().to_ascii_lowercase();
         self.max_steps = self.max_steps.clamp(1, 64);
         self.max_context_chars = self.max_context_chars.clamp(8_000, 400_000);
+        self.max_output_tokens = self.max_output_tokens.clamp(256, 64_000);
+        self.max_retries = self.max_retries.clamp(0, 10);
+        if self.context_tokens > 0 {
+            self.context_tokens = self.context_tokens.clamp(1_024, 2_000_000);
+        }
         self
     }
 
     /// Apply the workspace trust policy to project-level config.
     ///
     /// An untrusted repository's `.harness/config.json` may only tighten limits:
-    /// `base_url` and `model` are ignored (so a cloned repo cannot redirect
-    /// prompts to its own endpoint), `auto` approval is downgraded to `ask`,
-    /// and step/context budgets are capped at defaults. Environment variables
-    /// and CLI flags still take precedence because the user supplies them.
+    /// `provider`, `base_url` and `model` are ignored (so a cloned repo cannot
+    /// redirect prompts to its own endpoint), `auto` approval is downgraded to
+    /// `ask`, budgets are capped at defaults, streaming/retries and sandbox
+    /// policy are reset to defaults. Environment variables and CLI flags still
+    /// take precedence because the user supplies them.
     pub fn effective_for_trust(self, trusted: bool) -> (Self, Vec<String>) {
         let mut cfg = self.normalized();
         if trusted {
@@ -79,6 +126,7 @@ impl Config {
         let mut warnings = Vec::new();
         let wanted_url = cfg.base_url.trim().trim_end_matches('/').to_string();
         let wanted_model = cfg.model.trim().to_string();
+        let wanted_provider = cfg.provider.trim().to_string();
         if !wanted_url.is_empty() && wanted_url != DEFAULT_BASE_URL.trim_end_matches('/') {
             warnings.push(format!(
                 "Ignoring untrusted project config base_url `{}`; using {DEFAULT_BASE_URL}. Run `uh trust` to use project endpoint config (or set HARNESS_BASE_URL / --base-url).",
@@ -91,11 +139,30 @@ impl Config {
                 cfg.model
             ));
         }
+        if !wanted_provider.is_empty() {
+            warnings.push(format!(
+                "Ignoring untrusted project config provider `{}`; use HARNESS_PROVIDER / --provider or run `uh trust`.",
+                cfg.provider
+            ));
+        }
+        let sandbox_default = SandboxPolicy::default();
+        if cfg.sandbox != sandbox_default {
+            warnings.push(
+                "Ignoring untrusted project sandbox config; using the default auto sandbox policy."
+                    .to_string(),
+            );
+        }
         let defaults = Config::default();
+        cfg.provider.clear();
         cfg.model.clear();
         cfg.base_url = DEFAULT_BASE_URL.to_string();
         cfg.max_steps = cfg.max_steps.min(defaults.max_steps);
         cfg.max_context_chars = cfg.max_context_chars.min(defaults.max_context_chars);
+        cfg.context_tokens = 0;
+        cfg.max_output_tokens = cfg.max_output_tokens.min(defaults.max_output_tokens);
+        cfg.max_retries = cfg.max_retries.min(defaults.max_retries);
+        cfg.stream = false;
+        cfg.sandbox = sandbox_default;
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),
             "auto" | "yes" | "allow" | "yolo"

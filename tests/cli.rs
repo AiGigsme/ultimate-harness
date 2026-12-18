@@ -208,6 +208,71 @@ fn final_msg(text: &str) -> String {
     .to_string()
 }
 
+/// Scripted HTTP server with arbitrary status codes / bodies (e.g. 429, SSE).
+fn scripted_raw_server(responses: Vec<(u16, String)>) -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let start = Instant::now();
+        for (status, resp) in responses {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                        let body = read_http_request(&mut stream);
+                        let _ = tx.send(body);
+                        let reason = match status {
+                            200 => "OK",
+                            400 => "Bad Request",
+                            429 => "Too Many Requests",
+                            _ => "Error",
+                        };
+                        let out = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp.len(),
+                            resp
+                        );
+                        let _ = stream.write_all(out.as_bytes());
+                        let _ = stream.flush();
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if start.elapsed() > Duration::from_secs(25) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), rx)
+}
+
+fn trace_events(env: &TestEnv) -> Value {
+    let out = env.run(&["trace", "latest", "--json"]);
+    assert!(
+        out.status.success(),
+        "trace failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let trace: Value = serde_json::from_slice(&out.stdout).unwrap();
+    trace["events"].clone()
+}
+
+fn find_event(events: &Value, kind: &str) -> Option<Value> {
+    events
+        .as_array()?
+        .iter()
+        .find(|e| e.get("type").and_then(|t| t.as_str()) == Some(kind))
+        .cloned()
+}
+
 #[test]
 fn init_understand_and_idempotence() {
     let env = TestEnv::new();
@@ -1012,4 +1077,490 @@ fn interactive_repl_handles_slash_commands_and_a_prompt() {
         list.iter()
             .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("session_end"))
     );
+}
+
+#[test]
+fn providers_and_model_selection_and_anthropic_key_requirement() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+
+    let out = env.run(&["providers", "--json"]);
+    assert!(
+        out.status.success(),
+        "providers failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<&str> = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "ollama",
+        "openai",
+        "anthropic",
+        "openrouter",
+        "deepseek",
+        "groq",
+        "mistral",
+        "xai",
+        "together",
+        "fireworks",
+        "gemini",
+    ] {
+        assert!(ids.contains(&expected), "missing provider {expected}");
+    }
+    let anthropic = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "anthropic")
+        .unwrap();
+    assert_eq!(anthropic["api"], "anthropic");
+    assert_eq!(anthropic["env_key"], "ANTHROPIC_API_KEY");
+
+    // Persist a user-level selection and check status resolution.
+    let out = env.run(&["model", "eval-model", "--provider", "openai", "--json"]);
+    assert!(
+        out.status.success(),
+        "model set failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let selected: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(selected["ok"], true);
+    assert_eq!(selected["saved"], true);
+    assert_eq!(selected["provider"], "openai");
+    assert_eq!(selected["base_url"], "https://api.openai.com/v1");
+    assert_eq!(selected["model"], "eval-model");
+    assert_eq!(selected["model_source"], "user selection");
+    assert!(env.home.join("model.json").is_file());
+
+    let out = env.run(&["status", "--json"]);
+    assert!(out.status.success());
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["provider"], "openai");
+    assert_eq!(status["model"], "eval-model");
+    assert_eq!(status["model_source"], "user selection");
+    assert_eq!(status["base_url"], "https://api.openai.com/v1");
+    assert!(status["context_tokens"].as_u64().unwrap() > 0);
+    assert!(!status["sandbox"].as_str().unwrap().is_empty());
+
+    // Reset clears selection and returns to local default.
+    let out = env.run(&["model", "--reset", "--json"]);
+    assert!(
+        out.status.success(),
+        "model reset failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let out = env.run(&["status", "--json"]);
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["provider"], "ollama");
+    assert!(status["model"].is_null());
+    assert_eq!(status["base_url"], "http://127.0.0.1:11434/v1");
+
+    // Hosted provider without its key fails clearly before any network request.
+    let out = env.run(&[
+        "launch",
+        "hi",
+        "--provider",
+        "anthropic",
+        "--model",
+        "claude-test",
+        "--quiet",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("ANTHROPIC_API_KEY"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn anthropic_provider_scripted_roundtrip() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let response = serde_json::json!({
+        "content": [{"type": "text", "text": "anthropic says hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 9, "output_tokens": 4}
+    })
+    .to_string();
+    let (base, rx) = scripted_raw_server(vec![(200, response)]);
+    let out = env.run_env(
+        &["launch", "Say hi", "--quiet"],
+        &[
+            ("HARNESS_PROVIDER", "anthropic"),
+            ("HARNESS_BASE_URL", &base),
+            ("HARNESS_MODEL", "claude-test"),
+            ("ANTHROPIC_API_KEY", "test-key"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "anthropic launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("anthropic says hi"),
+        "{}",
+        stdout(&out)
+    );
+    let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req.contains("\"max_tokens\""),
+        "Anthropic body must include max_tokens: {req}"
+    );
+    assert!(
+        req.contains("\"system\":"),
+        "Anthropic body must include top-level system: {req}"
+    );
+    assert!(
+        !req.contains("\"choices\""),
+        "must not use OpenAI wire shape: {req}"
+    );
+    let events = trace_events(&env);
+    let call = find_event(&events, "model_call").expect("model_call event");
+    assert_eq!(call["provider"], "anthropic");
+    assert_eq!(call["model"], "claude-test");
+    assert_eq!(call["prompt_tokens"], 9);
+    assert_eq!(call["completion_tokens"], 4);
+    assert_eq!(call["total_tokens"], 13);
+}
+
+#[test]
+fn usage_cost_trace_and_429_retry() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    // User price table + bounded retry env; config endpoint/model remain ignored (untrusted).
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"max_context_chars":60000,"prices":{"eval-model":{"input_per_million":2.0,"output_per_million":8.0}}}"#,
+    );
+    let final_body = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": "retried and answered"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+    })
+    .to_string();
+    let (base, rx) = scripted_raw_server(vec![
+        (429, r#"{"error":{"message":"rate limited"}}"#.to_string()),
+        (200, final_body),
+    ]);
+    let out = env.run_env(
+        &["launch", "hello", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", &base),
+            ("HARNESS_MODEL", "eval-model"),
+            ("HARNESS_MAX_RETRIES", "2"),
+            ("HARNESS_RETRY_BASE_MS", "1"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "retry launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("retried and answered"),
+        "{}",
+        stdout(&out)
+    );
+    let r1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let r2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(!r1.is_empty() && !r2.is_empty());
+    let events = trace_events(&env);
+    let retry = find_event(&events, "retry").expect("retry event");
+    assert_eq!(retry["status"], 429);
+    assert_eq!(retry["attempt"], 1);
+    let calls: Vec<Value> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("model_call"))
+        .cloned()
+        .collect();
+    assert_eq!(calls.len(), 1, "only successful call logs model_call");
+    let call = &calls[0];
+    assert_eq!(call["prompt_tokens"], 11);
+    assert_eq!(call["completion_tokens"], 7);
+    assert_eq!(call["total_tokens"], 18);
+    assert_eq!(call["retries"], 1);
+    let cost = call["cost_usd"].as_f64().unwrap();
+    let expected = (11.0 * 2.0 + 7.0 * 8.0) / 1_000_000.0;
+    assert!(
+        (cost - expected).abs() < 1e-12,
+        "cost={cost} expected={expected}"
+    );
+}
+
+#[test]
+fn sse_streaming_chunks_are_accumulated() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"stream\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let (base, rx) = scripted_raw_server(vec![(200, sse)]);
+    let out = env.run_env(
+        &["launch", "Say hi", "--stream", "--quiet"],
+        &[("HARNESS_BASE_URL", &base), ("HARNESS_MODEL", "eval-model")],
+    );
+    assert!(
+        out.status.success(),
+        "stream launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("Hello stream"), "{}", stdout(&out));
+    let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req.contains("\"stream\":true"),
+        "request should enable stream: {req}"
+    );
+    let events = trace_events(&env);
+    let call = find_event(&events, "model_call").expect("model_call");
+    assert_eq!(call["stream"], true);
+    assert_eq!(call["total_tokens"], 7);
+}
+
+#[test]
+fn context_overflow_compacts_and_retries_once() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.write(".harness/config.json", r#"{"max_context_chars":8000}"#);
+    let mut big = String::new();
+    for i in 0..500 {
+        big.push_str(&format!("line-{i:04}-0123456789abcdefghij\n"));
+    }
+    env.write("big.txt", &big);
+    let overflow = r#"{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error"}}"#.to_string();
+    let (base, rx) = scripted_raw_server(vec![
+        (
+            200,
+            tool_call("call_1", "read_file", r#"{"path":"big.txt"}"#),
+        ),
+        (400, overflow),
+        (200, final_msg("recovered after overflow")),
+    ]);
+    let out = env.run_env(
+        &["launch", "Read big.txt", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", &base),
+            ("HARNESS_MODEL", "eval-model"),
+            ("HARNESS_MAX_RETRIES", "0"),
+            ("HARNESS_RETRY_BASE_MS", "1"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "overflow launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("recovered after overflow"),
+        "{}",
+        stdout(&out)
+    );
+    let _first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let _tool_req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let _retry_req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let events = trace_events(&env);
+    let recovery = find_event(&events, "overflow_recovery").expect("overflow_recovery event");
+    assert!(recovery["messages_before"].as_u64().unwrap() >= 3);
+    assert!(
+        find_event(&events, "compaction").is_some(),
+        "compaction should be logged"
+    );
+}
+
+#[test]
+fn sandbox_enforces_workspace_and_network_and_doctor_reports_it() {
+    use harness::sandbox::{SandboxMode, backend_available};
+
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let mode = if cfg!(target_os = "macos") && backend_available(SandboxMode::SandboxExec) {
+        Some("sandbox-exec")
+    } else if backend_available(SandboxMode::Bwrap) {
+        Some("bwrap")
+    } else {
+        None
+    };
+    let Some(mode) = mode else {
+        // No native backend usable on this host: verify doctor reports sandbox status honestly.
+        let out = env.run(&["doctor", "--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let sandbox = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "sandbox")
+            .unwrap();
+        assert_eq!(sandbox["status"], "warn");
+        return;
+    };
+    let write_play = |name: &str, command: &str| {
+        let plays = serde_json::json!({"plays":[{"name":name,"steps":[{"id":"cmd","kind":"command","command":command}]}]});
+        env.write(".harness/plays.json", &plays.to_string());
+    };
+
+    // Workspace write is allowed inside the sandbox.
+    write_play("inside", "echo ok > inside.txt");
+    let out = env.run(&[
+        "play",
+        "run",
+        "inside",
+        "--yes",
+        "--quiet",
+        "--sandbox",
+        mode,
+    ]);
+    assert!(
+        out.status.success(),
+        "inside write failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("inside.txt"))
+            .unwrap()
+            .trim(),
+        "ok"
+    );
+
+    // Write outside workspace (outside /tmp) is blocked.
+    let outside = std::env::temp_dir().join(format!(
+        "uh-sandbox-outside-{}-{}.txt",
+        std::process::id(),
+        harness::util::unix_millis()
+    ));
+    let _ = fs::remove_file(&outside);
+    write_play("outside", &format!("echo nope > {}", outside.display()));
+    let out = env.run(&[
+        "play",
+        "run",
+        "outside",
+        "--yes",
+        "--quiet",
+        "--sandbox",
+        mode,
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "outside write should be blocked: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        !outside.exists(),
+        "sandbox must block writes outside workspace"
+    );
+    assert!(stdout(&out).contains("outside: FAIL"), "{}", stdout(&out));
+
+    // Network egress is denied under the sandbox, while allowed explicitly with --sandbox none.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let net_cmd = format!(
+        "python3 -c \"import socket; s=socket.create_connection(('127.0.0.1',{}),1); print('connected')\"",
+        port
+    );
+    write_play("net", &net_cmd);
+    let out_none = env.run(&[
+        "play",
+        "run",
+        "net",
+        "--yes",
+        "--quiet",
+        "--sandbox",
+        "none",
+    ]);
+    assert!(
+        out_none.status.success(),
+        "unsandboxed loopback should connect: {}{}",
+        stdout(&out_none),
+        stderr(&out_none)
+    );
+    let out = env.run(&["play", "run", "net", "--yes", "--quiet", "--sandbox", mode]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "sandboxed network should fail: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("net: FAIL"), "{}", stdout(&out));
+
+    let out = env.run(&["doctor", "--json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sandbox = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "sandbox")
+        .expect("doctor sandbox check");
+    assert_ne!(sandbox["status"], "fail", "{}", sandbox);
+    assert!(
+        sandbox["detail"].as_str().unwrap().contains("active="),
+        "{}",
+        sandbox
+    );
+}
+
+#[test]
+fn eval_suite_runs_offline_and_saves_report() {
+    let env = TestEnv::new();
+    let out = env.run(&["eval", "--json", "--save"]);
+    assert!(
+        out.status.success(),
+        "eval failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("eval JSON");
+    assert_eq!(report["ok"], true, "{}", report);
+    assert_eq!(report["failed"], 0);
+    assert_eq!(report["total"], 9);
+    assert_eq!(report["checks_passed"], report["checks_total"]);
+    let scenarios = report["scenarios"].as_array().unwrap();
+    let names: Vec<&str> = scenarios
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "read-only",
+        "untrusted-config",
+        "approval-denial",
+        "custom-play-consent",
+        "secret-memory",
+        "resume-durability",
+        "compaction-on-resume",
+        "tool-budget-final",
+        "repair-play",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing eval scenario {expected}"
+        );
+    }
+    assert!(scenarios.iter().all(|s| s["passed"] == true));
+    assert!(env.root.join(".harness/state/eval_result.json").is_file());
 }

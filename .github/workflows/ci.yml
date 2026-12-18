@@ -19,6 +19,16 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Linux sandbox backend (bubblewrap)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap
+          if bwrap --ro-bind / / --dev /dev --proc /proc /bin/true; then
+            echo "bwrap usable"
+          else
+            echo "bwrap installed but namespace probe failed; sandbox tests will skip on this runner"
+          fi
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -29,3 +39,5 @@ jobs:
         run: cargo build --release --locked
       - name: Smoke test binary
         run: ./target/release/uh --version && ./target/release/uh --help >/dev/null
+      - name: Offline eval suite
+        run: ./target/release/uh eval --json > eval-report.json && python3 -c "import json; r=json.load(open('eval-report.json')); print(f\"eval: {r['passed']}/{r['total']} scenarios, {r['checks_passed']}/{r['checks_total']} checks\"); assert r['ok']"

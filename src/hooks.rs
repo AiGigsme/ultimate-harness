@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use std::fs;
 
 use crate::config::HarnessPaths;
-use crate::exec::run_shell_full;
 use crate::util::{head_tail_chars, truncate_chars};
 
 pub const ALL_EVENTS: &[&str] = &[
@@ -112,8 +111,26 @@ pub fn save_hooks(paths: &HarnessPaths, file: &HooksFile) -> Result<(), String> 
     crate::util::write_atomic(&paths.hooks, format!("{text}\n").as_bytes())
 }
 
-/// Run all hooks registered for `event`. Never panics and never runs untrusted hooks.
+/// Run hooks with the default unsandboxed context (used by tests and direct callers).
 pub fn run_event(paths: &HarnessPaths, event: &str, extra: &Value, trusted: bool) -> HookOutcome {
+    run_event_in(
+        paths,
+        event,
+        extra,
+        trusted,
+        &crate::sandbox::ResolvedSandbox::unsandboxed(),
+    )
+}
+
+/// Run all hooks registered for `event` inside the given sandbox. Never panics
+/// and never runs untrusted hooks.
+pub fn run_event_in(
+    paths: &HarnessPaths,
+    event: &str,
+    extra: &Value,
+    trusted: bool,
+    sandbox: &crate::sandbox::ResolvedSandbox,
+) -> HookOutcome {
     let mut outcome = HookOutcome::default();
     let file = match load_hooks(paths) {
         Ok(f) => f,
@@ -134,13 +151,14 @@ pub fn run_event(paths: &HarnessPaths, event: &str, extra: &Value, trusted: bool
         });
         let payload_text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
         let timeout = hook.timeout_secs.clamp(1, 600);
-        let out = run_shell_full(
+        let out = crate::exec::run_shell_sandboxed(
             &paths.root,
             &hook.command,
             timeout,
             false,
             Some(&payload_text),
             &[("HARNESS_EVENT", event)],
+            sandbox,
         );
         outcome.results.push(HookResult {
             event: event.to_string(),

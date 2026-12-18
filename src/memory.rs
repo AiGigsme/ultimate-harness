@@ -324,6 +324,14 @@ pub struct SessionSummary {
     pub preview: String,
     pub ended: bool,
     pub exit_reason: String,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
 }
 
 pub fn list_sessions(paths: &HarnessPaths) -> Vec<SessionSummary> {
@@ -380,6 +388,22 @@ pub fn list_sessions(paths: &HarnessPaths) -> Vec<SessionSummary> {
                         }
                     }
                 }
+                "model_call" => {
+                    let p = v.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let c = v
+                        .get("completion_tokens")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    s.prompt_tokens += p;
+                    s.completion_tokens += c;
+                    s.total_tokens += v
+                        .get("total_tokens")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(p + c);
+                    if let Some(cost) = v.get("cost_usd").and_then(|x| x.as_f64()) {
+                        s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + cost);
+                    }
+                }
                 "session_end" => {
                     s.ended = true;
                     s.exit_reason = v
@@ -412,7 +436,7 @@ pub fn format_session_summaries(sessions: &[SessionSummary]) -> String {
     let mut out = String::new();
     for s in sessions {
         out.push_str(&format!(
-            "- {} — {} message(s), model {}, {}{}{}\n",
+            "- {} — {} message(s), model {}, {}{}{}{}{}\n",
             s.id,
             s.messages,
             if s.model.is_empty() { "?" } else { &s.model },
@@ -421,6 +445,19 @@ pub fn format_session_summaries(sessions: &[SessionSummary]) -> String {
                 String::new()
             } else {
                 format!(" ({})", s.exit_reason)
+            },
+            if s.total_tokens > 0 {
+                format!(
+                    ", {} tok ({} in / {} out)",
+                    s.total_tokens, s.prompt_tokens, s.completion_tokens
+                )
+            } else {
+                String::new()
+            },
+            if let Some(c) = s.cost_usd {
+                format!(" · ${c:.6}")
+            } else {
+                String::new()
             },
             if s.preview.is_empty() {
                 String::new()

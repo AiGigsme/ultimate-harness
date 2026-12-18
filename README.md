@@ -11,8 +11,9 @@ rules, skills, hooks, guarded tools, approvals, verification, and observability.
 Agent = Model + Harness
 ```
 
-`uh` supplies the harness. You bring any OpenAI-compatible model — local Ollama by default, or a
-hosted endpoint via environment variables.
+`uh` supplies the harness. You bring the model: local Ollama by default, any OpenAI-compatible
+endpoint, or Anthropic's native Messages API. Swap models and providers with `uh model` — the
+harness, rules, memory, plays, approvals, and traces stay the same.
 
 ## Why it is different
 
@@ -32,9 +33,20 @@ hosted endpoint via environment variables.
 - **Power tools for any agent** — `uh mcp` serves the harness's tools over MCP stdio, so Claude Code,
   Codex, Cursor, or another harness can use project understanding, file reads, literal search,
   memory recall, git inspection, and skills. Writes and command execution are explicit opt-ins.
-- **Safe by default** — workspace-contained paths, symlink-escape refusal, approval prompts before
-  writes/commands, destructive-pattern denial, secret-looking memory rejection, per-user workspace
-  trust for hooks, and API keys read from the environment only.
+- **Swap models, keep the harness** — 13 built-in provider profiles (`ollama`, `lmstudio`,
+  `llamacpp`, `openai`, `anthropic`, `openrouter`, `deepseek`, `groq`, `mistral`, `xai`, `together`,
+  `fireworks`, `gemini`) plus custom OpenAI-compatible endpoints. `uh providers` lists profiles;
+  `uh model <name> --provider <id>` persists a user-level selection. Native Anthropic Messages
+  adapter alongside the OpenAI-compatible transport; provenance (provider/model/endpoint source)
+  is shown in the banner, `/status`, `status`, and `doctor`.
+- **Safe by default and sandboxed** — workspace-contained paths, symlink-escape refusal, approval
+  prompts before writes/commands, destructive-pattern denial, secret-looking memory rejection,
+  per-user workspace trust for hooks, OS-level command sandboxing (`sandbox-exec` on macOS,
+  bubblewrap or Docker on Linux), and API keys read from the environment only.
+- **Observable and measurable** — per-call token usage and optional cost from your price table,
+  bounded retries with backoff for 429/5xx/transport errors, context-overflow recovery, SSE
+  streaming accumulation, JSONL session traces with usage totals, and `uh eval` deterministic
+  offline policy scenarios.
 - **Tiny and portable** — single Rust binary with only `serde`/`serde_json` dependencies. Plain HTTP
   uses std TCP for local models; HTTPS uses the system `curl`. No TLS stack, no Node/Python runtime.
 
@@ -65,21 +77,39 @@ uh launch "fix the failing tests"
 uh run "explain src/main.rs" --read-only
 ```
 
-Auto-select a model from a local endpoint, or point at a specific model / hosted API:
+Swap models while keeping the harness:
+
+```bash
+uh providers                                      # list profiles, env keys, context windows
+uh model                                          # show active provider/model/endpoint resolution
+uh model qwen3-coder:30b --provider ollama        # save user-level selection (local)
+uh model claude-sonnet-4-5 --provider anthropic   # hosted; export ANTHROPIC_API_KEY first
+uh model gpt-4.1-mini --provider openai           # export OPENAI_API_KEY first
+uh model --reset                                  # clear saved selection
+uh launch "review the pending changes"            # uses the saved provider/model
+```
+
+Per-run overrides and environment variables still win over saved selection and config:
 
 ```bash
 # Model id via env (read at request time; never stored)
 HARNESS_MODEL=qwen3-coder:30b uh launch "add a CLI flag for --verbose"
 
 # Hosted OpenAI-compatible endpoint
-HARNESS_BASE_URL=https://api.openai.com/v1 \
-HARNESS_MODEL=gpt-4.1 \
-HARNESS_API_KEY="$OPENAI_API_KEY" \
-uh launch "review the pending changes"
+HARNESS_PROVIDER=openai HARNESS_MODEL=gpt-4.1 uh launch "review the pending changes"
+
+# Native Anthropic provider
+HARNESS_PROVIDER=anthropic HARNESS_MODEL=claude-sonnet-4-5 uh launch "explain the migration"
+
+# Explicit sandbox policy for one run (default auto uses an available native backend)
+uh test --fix --sandbox sandbox-exec
+uh launch "try this cautiously" --sandbox docker
 ```
 
-`HARNESS_API_KEY` (or `OPENAI_API_KEY`) is read from the environment and never written to config,
-memory, logs, or output.
+Provider API keys are environment-only: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`,
+`TOGETHER_API_KEY`, `FIREWORKS_API_KEY`, `GEMINI_API_KEY`; `HARNESS_API_KEY` overrides any provider
+key. Keys are never written to config, memory, logs, or output.
 
 ## Command map
 
@@ -87,7 +117,7 @@ memory, logs, or output.
 |---|---|
 | `uh` | Auto-init if needed, then launch the interactive agent in the current directory |
 | `uh init [path] [--build]` | Scaffold or repair `.harness/`, write `HARNESS.md`, add the `AGENTS.md` managed block, refresh the project map. Idempotent; never overwrites user-owned files |
-| `uh launch [prompt...]` | Durable agent session. No prompt = REPL; prompt = one-shot. Flags: `--workspace/-C`, `--model`, `--base-url`, `--yes/-y`, `--read-only`, `--resume [SESSION]`, `--session ID`, `--new`, `--max-steps N`, `--quiet` |
+| `uh launch [prompt...]` | Durable agent session. No prompt = REPL; prompt = one-shot. Flags: `--workspace/-C`, `--provider ID`, `--model`, `--base-url`, `--yes/-y`, `--read-only`, `--resume [SESSION]`, `--session ID`, `--new`, `--max-steps N`, `--max-retries N`, `--stream`, `--sandbox MODE`, `--sandbox-network`, `--quiet` |
 | `uh understand [--json]` | Deterministic project scan → `.harness/UNDERSTANDING.md`, `.harness/state/project.json`, managed snapshot in `HARNESS.md` |
 | `uh build [--fix]` | Run detected build; `--fix` calls the agent only if the check fails, then re-verifies |
 | `uh test [--fix]` | Run detected tests; `--fix` same repair loop |
@@ -97,25 +127,30 @@ memory, logs, or output.
 | `uh recall [query]` | Lexical search over saved facts |
 | `uh memory list\|add\|search\|compact\|sessions` | Full memory and session listing commands |
 | `uh skill list` / `uh skill show <name>` | Built-in skills (`plan`, `debug`, `verify`, `review`, `refactor`, `ship`, `onboard`) plus `.harness/skills/*.md` with frontmatter |
+| `uh providers [--json]` | List built-in provider profiles: API adapter, base URL, env key (set/unset), context window, local/hosted |
+| `uh model [name] [--provider ID] [--base-url URL] [--reset] [--json]` | Show active resolution or persist a user-level provider/model selection in `~/.ultimate-harness/model.json` |
+| `uh eval [--suite core] [--json] [--save] [--list]` | Run deterministic offline policy/behavior scenarios with scripted local model servers (see [`docs/EVALS.md`](docs/EVALS.md)) |
 | `uh mcp [--allow-write] [--allow-exec] [--print-config]` | Serve tools over MCP stdio (read-only by default) |
 | `uh hooks list` / `uh hooks test <event>` | Inspect hooks or explicitly test one event |
 | `uh trust [--revoke] [--list]` | Per-user workspace trust (stored outside the repo) enabling project hooks |
-| `uh status [--json]` | Configuration, model/endpoint precedence, trust, stack, counts, latest session |
-| `uh doctor [--json]` | Audit config, git/curl, detection, endpoint reachability, model choice, trust, memory, plays, hooks |
+| `uh status [--json]` | Effective provider/model/endpoint provenance, context window, sandbox policy, trust, stack, counts, latest session |
+| `uh doctor [--json]` | Audit config, git/curl, detection, provider/endpoint reachability and model choice, sandbox backend/policy, trust, memory, plays, hooks |
 | `uh trace [session\|latest] [--limit N] [--json]` | List sessions or inspect a session event trace |
 | `uh update [--check] [--apply] [--force] [--json]` | Check GitHub releases; `--apply` downloads, verifies SHA-256, atomically replaces the binary |
 | `uh help` / `uh version` | Help / version |
 
-Common options: `--workspace <path>` / `-C <path>`, `--yes/-y`, `--read-only`, `--quiet`, `--model`,
-`--base-url`, `--help/-h`.
+Common options: `--workspace <path>` / `-C <path>`, `--yes/-y`, `--read-only`, `--quiet`,
+`--provider`, `--model`, `--base-url`, `--stream`, `--sandbox`, `--sandbox-network`, `--help/-h`.
 
 ### Interactive REPL
 
 ```text
 /help                 Slash command help
-/status               Session, model, approval, trust, memory, todos, stack
-/model [name]         Show/change the session model
+/status               Session, provider/model sources, sandbox, context, tokens, memory, todos, stack
+/usage                Session token totals, optional cost, estimated context usage
+/model [name]         Change the session model (persist with `uh model`)
 /approval [mode]      ask | auto | read-only
+/stream [on|off]      Show or toggle SSE streaming for this session
 /understand           Refresh deterministic map + rules snapshot
 /build [--fix]        Run build play
 /test [--fix]         Run test play
@@ -135,7 +170,9 @@ Common options: `--workspace <path>` / `-C <path>`, `--yes/-y`, `--read-only`, `
 
 | Layer | Implementation |
 |---|---|
-| **Loop** | OpenAI-compatible chat completions with tool calls, bounded step budget, forced tool-free final answer at exhaustion, durable JSONL sessions, resume, graceful error events |
+| **Model layer** | Provider seam with built-in profiles + custom OpenAI-compatible endpoints; native Anthropic Messages adapter; user-level model selection; provenance tracking; SSE streaming accumulation |
+| **Loop** | Bounded tool loop, forced tool-free final answer at budget exhaustion, bounded retries for transient errors, context-overflow compact-and-retry, token/cost usage logging, durable JSONL sessions, resume, graceful error events |
+| **Sandbox** | OS-level command wrapping for tools, build/test/lint, play command steps, and hooks: `sandbox-exec` (macOS), `bwrap` (Linux), `docker`, or explicit `none`; network denied by default; writable workspace + temp |
 | **Memory** | `HARNESS.md` rules + searchable facts (`.harness/memory/facts.jsonl`) + session event logs + todo lists + auto-generated project understanding; secret-looking facts rejected |
 | **Rules** | Editable `HARNESS.md`, existing `AGENTS.md`/`CLAUDE.md`/`.cursorrules` preserved and loaded, built-in operating rules, approval gates |
 | **Context** | Compact project snapshot, skills index, recent facts, rules bundle, active todo state; budget-based compaction drops oldest whole turns and logs it |
@@ -283,6 +320,109 @@ again. MCP tool calls do not prompt interactively; enable write/exec flags delib
   running executable. `uh update` currently reports a clear not-published message until a release
   exists for the repository.
 
+## Model providers and swapping models
+
+| Profile id | API adapter | Default base URL | Context window | API key env | Local |
+|---|---|---|---|---|---|
+| `ollama` (default) | OpenAI-compatible | `http://127.0.0.1:11434/v1` | 32k | — | yes |
+| `lmstudio` | OpenAI-compatible | `http://127.0.0.1:1234/v1` | 32k | — | yes |
+| `llamacpp` | OpenAI-compatible | `http://127.0.0.1:8080/v1` | 32k | — | yes |
+| `openai` | OpenAI-compatible | `https://api.openai.com/v1` | 128k | `OPENAI_API_KEY` | no |
+| `anthropic` | **Anthropic Messages (native)** | `https://api.anthropic.com/v1` | 200k | `ANTHROPIC_API_KEY` | no |
+| `openrouter` | OpenAI-compatible | `https://openrouter.ai/api/v1` | 128k | `OPENROUTER_API_KEY` | no |
+| `deepseek` | OpenAI-compatible | `https://api.deepseek.com/v1` | 64k | `DEEPSEEK_API_KEY` | no |
+| `groq` | OpenAI-compatible | `https://api.groq.com/openai/v1` | 131k | `GROQ_API_KEY` | no |
+| `mistral` | OpenAI-compatible | `https://api.mistral.ai/v1` | 128k | `MISTRAL_API_KEY` | no |
+| `xai` | OpenAI-compatible | `https://api.x.ai/v1` | 131k | `XAI_API_KEY` | no |
+| `together` | OpenAI-compatible | `https://api.together.xyz/v1` | 128k | `TOGETHER_API_KEY` | no |
+| `fireworks` | OpenAI-compatible | `https://api.fireworks.ai/inference/v1` | 128k | `FIREWORKS_API_KEY` | no |
+| `gemini` | OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | 128k | `GEMINI_API_KEY` | no |
+| `custom` (inferred for unknown URLs) | OpenAI-compatible | `--base-url` / `HARNESS_BASE_URL` | 128k | optional | — |
+
+Resolution precedence: explicit `--provider` > `HARNESS_PROVIDER` > trusted config `provider` >
+user selection (`model.json`) > inferred from explicit/configured base URL > default `ollama`.
+Model: `--model` > `HARNESS_MODEL` > trusted config `model` > user selection (when its provider
+matches) > auto-detect via the provider's models endpoint; Anthropic uses its native `/models`
+endpoint with `x-api-key` + `anthropic-version`. Base URL: `--base-url` > `HARNESS_BASE_URL` >
+non-default trusted config URL > user selection > profile default. Hosted providers without their
+API key fail with a clear env-var hint before any network request. Untrusted project config cannot
+set provider/model/base URL (see trust policy below). The native Anthropic adapter translates
+tool definitions to `input_schema`, assistant tool calls to `tool_use` blocks, tool results to
+`user` `tool_result` blocks, and maps `stop_reason` to harness finish reasons.
+
+## Sandboxed command execution
+
+```json
+"sandbox": { "mode": "auto", "network": false, "writable": ["."], "image": "ubuntu:24.04" }
+```
+
+Modes: `auto` (default) picks a usable native backend — `sandbox-exec` on macOS, `bwrap` on Linux —
+and falls back to `none` only when neither is usable; `none`, `sandbox-exec`, `bwrap`, and `docker`
+are explicit. Explicitly requested backends fail closed when unavailable. `--sandbox MODE` overrides
+the policy per invocation (`launch`, `build`, `test`, `verify`, `play run`), and `--sandbox-network`
+opts into network access for that run.
+
+- **Wrapped surfaces:** `run_command` tool, `run_build`/`run_test`/`run_lint`, play command steps
+  (including repair verification), and trusted lifecycle hooks (`session_start/end`, `pre/post_tool`,
+  `post_edit`, `pre/post_build`). File reads/searches, edits, MCP, and model HTTP calls are not
+  wrapped.
+- **macOS `sandbox-exec`:** denies network (`deny network*`) and all writes by default, then allows
+  writes only under the workspace, configured writable paths, `/private/tmp` + `/tmp`, and standard
+  `/dev` devices; sets `TMPDIR=/private/tmp`. Verified locally: workspace writes and offline
+  `cargo build` succeed; writes outside the workspace fail with `Operation not permitted`; a
+  loopback TCP connection is blocked.
+- **Linux `bwrap`:** `--unshare-all` (plus `--share-net` only when network is allowed), read-only
+  root, writable bind of the workspace and configured writable paths, tmpfs `/tmp`, `TMPDIR=/tmp`.
+- **Docker:** `docker run --rm` with `--network none` default, bind mount of the workspace at the
+  same path, `-w` workspace, `-i` for stdin payloads, configured `image` (default `ubuntu:24.04`).
+  This backend is for hosts with a working Docker daemon; it requires an image with the toolchain
+  the task needs.
+- `sandbox.network: false` is the default for all command steps; dependency-fetching builds or tests
+  need `"network": true` or `--sandbox-network`. Config is trust-gated: an untrusted repo's sandbox
+  policy is ignored and reset to the default `auto` policy with a warning.
+- `uh doctor` reports active backend/policy and availability of `sandbox-exec`, `bwrap`, and
+  `docker`; `uh status` and the launch banner show the resolved sandbox label.
+
+## Usage, cost, retries, and streaming
+
+- **Usage:** every model call parses `usage` (OpenAI `prompt_tokens`/`completion_tokens`/
+  `total_tokens`; Anthropic `input_tokens`/`output_tokens`) and logs a `model_call` event with
+  tokens, latency, retries, finish reason, model/provider, and stream mode. Session summaries and
+  `uh trace` accumulate/show tokens; the launch footer and REPL `/usage` show turn/session totals.
+- **Cost:** add an optional user price table in `.harness/config.json` (per million tokens):
+  ```json
+  "prices": { "eval-model": { "input_per_million": 2.0, "output_per_million": 8.0 } }
+  ```
+  `model_call` logs `cost_usd` and session totals only when the active model has a price entry.
+- **Retries:** `max_retries` (default 2, env `HARNESS_MAX_RETRIES`, CLI `--max-retries`) bounds
+  retries for transport errors, HTTP 408/409/429, and 5xx responses with exponential backoff (base
+  `HARNESS_RETRY_BASE_MS`, default 200 ms, capped at 2 s). Each attempt is logged as a `retry` event;
+  auth/4xx except 429/408/409 are not retried.
+- **Context windows:** effective char budget is
+  `min(max_context_chars, (context_tokens - max_output_tokens) * 4)` using the provider profile's
+  window unless `context_tokens` is set in config. Compaction drops oldest whole turns at the budget;
+  `/compact` forces it. A provider-reported context overflow (HTTP 413 or overflow-shaped 400/422)
+  triggers one recovery: drop prior turns, or truncate oversized current-turn tool/user messages,
+  log `overflow_recovery`, and retry once.
+- **Streaming:** `--stream`, `HARNESS_STREAM=1`, config `"stream": true`, or REPL `/stream on`
+  sends `stream: true` and accumulates SSE deltas for both OpenAI-compatible and Anthropic wire
+  formats, including fragmented tool-call arguments/tool-use input JSON, final finish reason, and
+  trailing usage chunks. The built-in HTTP transport still buffers the response body before
+  rendering; streaming here means protocol-level incremental accumulation, not token-by-token
+  terminal painting.
+
+## Evaluations (`uh eval`)
+
+`uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
+isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
+Current suite `core` has **9 scenarios / 52 checks**: `read-only`, `untrusted-config`,
+`approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
+`compaction-on-resume`, `tool-budget-final`, `repair-play`. `--json` emits a stable report
+(version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
+`.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
+Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
+[`benchmarks/terminal-bench/README.md`](benchmarks/terminal-bench/README.md).
+
 ## Security model and honest limits
 
 - Workspace containment: tool paths are normalized against the canonical workspace; existing
@@ -299,12 +439,14 @@ again. MCP tool calls do not prompt interactively; enable write/exec flags delib
   scans stay available. When a session actually starts (for example `uh launch --read-only`), the
   harness scaffold may be auto-created on first use and session/audit logs append under `.harness/`.
 - Project config trust: while a workspace is **untrusted**, `.harness/config.json` can only tighten
-  limits. Its `base_url`, `model`, `auto` approval, and larger `max_steps`/`max_context_chars` are
-  ignored (warnings are printed and logged as a `config_warning` event); the local default endpoint
-  plus auto-detection are used unless the user supplies `HARNESS_BASE_URL`, `HARNESS_MODEL`, or CLI
-  flags. A cloned repository therefore cannot redirect prompts to its own endpoint. After `uh trust`,
-  the project's endpoint/model/budgets/approval config apply. `uh status` and `uh doctor` show the
-  effective values and any ignored-config warnings.
+  limits. Its `provider`, `base_url`, `model`, `auto` approval, streaming/retry settings, sandbox
+  policy, and larger `max_steps`/`max_context_chars` are ignored (warnings are printed and logged as
+  a `config_warning` event); the local default endpoint plus auto-detection are used unless the
+  user supplies `HARNESS_PROVIDER`, `HARNESS_BASE_URL`, `HARNESS_MODEL`, or CLI flags. A cloned
+  repository therefore cannot redirect prompts to its own endpoint or disable the sandbox. After
+  `uh trust`, the project's endpoint/provider/model/budgets/approval/sandbox config apply. User-level
+  `uh model` selection and env/CLI flags are always user-controlled. `uh status` and `uh doctor`
+  show effective values and any ignored-config warnings.
 - Custom play commands: command steps from `.harness/plays.json` (including custom plays that
   override a built-in name) require explicit consent in `ask` mode on an untrusted workspace — the
   prompt shows the play, step, and exact command — are denied in `--read-only`, run under an explicit
@@ -312,12 +454,20 @@ again. MCP tool calls do not prompt interactively; enable write/exec flags delib
   affected.
 - Command guard: destructive patterns such as `rm -rf /`, `rm -rf ~`, `sudo`, `mkfs`, `diskutil
   erase`, raw `dd`, fork bombs, `shutdown`/`reboot`, and writes to `/dev/sd*` are refused before any
-  approval prompt. This is a best-effort blocklist, **not** a sandbox.
-- **There is no OS-level sandbox.** Approved shell commands, detected build/test commands, and
-  project hooks run with your user's permissions via `sh -c`. Build/test commands execute
-  project-defined code (for example Cargo build scripts); run `uh` only on projects you trust to be
-  built. `run_build`/`run_test`/`run_lint` are allowed without an extra prompt in `ask` mode as
-  first-class verification; `--read-only` disables them.
+  approval prompt. This is a best-effort blocklist that complements the sandbox.
+- **OS-level sandbox:** by default (`auto`) commands run inside the best usable native backend:
+  `sandbox-exec` on macOS, bubblewrap on Linux; explicit `--sandbox sandbox-exec|bwrap|docker`
+  fails closed if that backend is unavailable, and `--sandbox none` is the explicit unsandboxed
+  opt-out. The sandbox denies network by default (opt in with config `sandbox.network: true` or
+  `--sandbox-network`), denies writes outside the workspace/configured writable paths/temp, and
+  wraps tools, build/test/lint, play command steps, and trusted hooks. **Limits:** the sandbox is
+  not a VM boundary — allowed paths and environment inherit read access, Docker requires a working
+  daemon and an image with the needed toolchain, bubblewrap requires user namespaces, `sandbox-exec`
+  is a macOS platform facility, and unsandboxed `none`/auto-fallback (when no native backend is
+  usable) leaves commands with your user permissions. Build/test commands execute project-defined
+  code (for example Cargo build scripts); run `uh` only on projects you trust to build.
+  `run_build`/`run_test`/`run_lint` are allowed without an extra prompt in `ask` mode as first-class
+  verification; `--read-only` disables them. `uh doctor` reports the active backend and availability.
 - Hooks run only after explicit `uh trust`, which is stored outside the repository. Trusting enables
   hook commands, project endpoint/model/budget config, custom-play pre-approval, and trusted project
   `auto` approval config; it does not disable approvals in `ask` mode or command-risk blocks.
@@ -325,12 +475,18 @@ again. MCP tool calls do not prompt interactively; enable write/exec flags delib
   secret markers, long high-entropy tokens) — heuristics are not perfect. Never store secrets.
 - Session logs, checkpoints, and state can contain project file contents. `.harness/.gitignore`
   ignores them by default; review before sharing a workspace.
-- Context compaction drops oldest whole turns when over `max_context_chars` and logs a `compaction`
-  event; the full transcript stays in the session log. It is not semantic summarization.
+- Context compaction drops oldest whole turns when over the effective token-derived char budget (or
+  `max_context_chars`) and logs a `compaction` event; overflow recovery truncates oversized
+  current-turn messages if no prior turn can be dropped. The full transcript stays in the session
+  log. It is not semantic summarization.
 - HTTPS and update checks shell out to `curl`; plain HTTP uses std TCP. No TLS library is linked.
 - `uh mcp` defaults to read-only tools with a side-effect-free `project_map`; with `--allow-write`
   and `--allow-exec` the MCP client has the same filesystem/command access as your user, with no
-  interactive prompts, and `project_map` saves its report.
+  interactive prompts, `project_map` saves its report, and command tools run under the resolved
+  sandbox policy (default `auto`, trusted-config/CLI-independent).
+- **Streaming transport note:** SSE streaming support (`--stream`) accumulates deltas/tool-call
+  fragments from the response body; the HTTP client currently buffers the body before rendering, so
+  it is not token-by-token terminal output.
 
 ## Configuration
 
@@ -339,23 +495,32 @@ again. MCP tool calls do not prompt interactively; enable write/exec flags delib
 ```json
 {
   "version": 1,
+  "provider": "",
   "model": "",
   "base_url": "http://127.0.0.1:11434/v1",
   "max_steps": 16,
   "approval": "ask",
-  "max_context_chars": 60000
+  "max_context_chars": 60000,
+  "context_tokens": 0,
+  "max_output_tokens": 4096,
+  "max_retries": 2,
+  "stream": false,
+  "prices": {},
+  "sandbox": { "mode": "auto", "network": false, "writable": ["."], "image": "ubuntu:24.04" }
 }
 ```
 
-`model: ""` means auto-detect from the endpoint (preferring coding-capable installed models and
-skipping embeddings). Precedence: CLI flag > environment variable > config file > auto-detect for
-model; CLI flag > `HARNESS_BASE_URL` > config for base URL. **Project config is trust-gated:** an
-untrusted workspace's `base_url`/`model` are ignored, budgets are capped at defaults, and `auto`
-approval is downgraded to `ask`; `uh trust` opts into the project's endpoint/model/budgets/approval.
-API keys are environment-only: `HARNESS_API_KEY` or `OPENAI_API_KEY`; they are never stored.
+`provider: ""`/`model: ""` mean infer from base URL/selection and auto-detect from the endpoint
+(preferring coding-capable installed models and skipping embeddings). Precedence is documented in
+[Model providers](#model-providers-and-swapping-models). **Project config is trust-gated:** an
+untrusted workspace's `provider`/`base_url`/`model`, budgets, `stream`, retries, and `sandbox` policy
+are ignored/reset to safe defaults, and `auto` approval is downgraded to `ask`; `uh trust` opts into
+the project's config. User-level `uh model` selection lives in `~/.ultimate-harness/model.json` and
+is not affected by the trust gate. API keys are environment-only and never stored.
 
-Environment variables: `HARNESS_BASE_URL`, `HARNESS_MODEL`, `HARNESS_API_KEY` / `OPENAI_API_KEY`,
-`HARNESS_TIMEOUT_SECS`, `HARNESS_HOME`, `HARNESS_UPDATE_REPO`, `HARNESS_NO_COLOR` / `NO_COLOR`.
+Environment variables: `HARNESS_PROVIDER`, `HARNESS_BASE_URL`, `HARNESS_MODEL`, `HARNESS_STREAM`,
+`HARNESS_MAX_RETRIES`, `HARNESS_RETRY_BASE_MS`, `HARNESS_TIMEOUT_SECS`, provider API keys (or
+`HARNESS_API_KEY`), `HARNESS_HOME`, `HARNESS_UPDATE_REPO`, `HARNESS_NO_COLOR` / `NO_COLOR`.
 
 ## Development
 
@@ -367,28 +532,41 @@ cargo build --release
 ```
 
 Test layout: unit tests live beside modules (detection, containment, memory, skills, hooks, tools,
-play gating, agent loop against a scripted fake OpenAI-compatible server, MCP RPC, update parsing,
-config/trust); `tests/cli.rs` drives the real `uh` binary end-to-end for init/understand/build/test/
-verify/custom plays, launch auto-init + real tool loop + resume + trace, read-only denial across
-tools/plays/build/verify, custom play consent/trust, untrusted config endpoint isolation, MCP stdio
-side-effect checks with and without flags, REPL slash commands, memory/skills/hooks/trust/status, and
-doctor health checks.
+play gating, provider profiles/request bodies/Anthropic + OpenAI SSE parsing, sandbox wrappers, agent
+loop against scripted servers, MCP RPC, update parsing, config/trust, eval registry); `tests/cli.rs`
+drives the real `uh` binary end-to-end for init/understand/build/test/verify/custom plays, launch
+auto-init + tool loop + resume + trace, read-only denial across tools/plays/build/verify, custom play
+consent/trust, untrusted config isolation, Anthropic provider scripted round-trip, usage/cost/429
+retry, SSE accumulation, context-overflow recovery, sandbox enforcement (workspace writes + network
+blocking + doctor reporting), MCP stdio side-effect checks, REPL slash commands,
+memory/skills/hooks/trust/status, doctor checks, and the offline `uh eval` suite.
 
 Architecture details and design decisions are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-The prioritized action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
+Evaluations and benchmark adapter notes are in [`docs/EVALS.md`](docs/EVALS.md). The prioritized
+action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Version `0.1.1` — safety hotfix on top of the first complete 0.1.0 build (see [`AIB.md`](AIB.md) P0).
-It enforces `--read-only` across plays/build/test/verify, blocks untrusted project config from
-redirecting the model endpoint, makes read-only/MCP `project_map` side-effect-free, and requires
-consent or trust for custom-play commands in untrusted workspaces. Verified locally on macOS (arm64)
-with Rust 1.100.1: 59 unit tests + 12 end-to-end CLI tests (71 total) passing, Clippy clean with
-`-D warnings`, `cargo fmt --check` clean, and live checks against Ollama `gpt-oss:20b` including
-tool-calling `read_file`, durable session resume, `uh test --fix --yes` repairing a failing Rust test
-(edit → verify → re-run, ~8s), and the 0.1.1 read-only smoke. The GitHub release/self-update apply
-path is unit-tested for version/asset/checksum logic but has not been exercised against a published
-release yet (no release exists for the default repo).
+Version `0.2.0` — P1 delivery on top of the 0.1.1 safety hotfix (see [`AIB.md`](AIB.md) P0/P1). Adds
+the provider seam + 13 built-in profiles + native Anthropic adapter + `uh providers`/`uh model`,
+per-call usage/cost tracing, bounded 429/5xx/transport retries, token-aware context budgeting and
+overflow recovery, SSE streaming accumulation, an OS-level sandbox layer (`sandbox-exec` / `bwrap` /
+`docker` / explicit `none`) across tools, build/test/lint, play command steps, and hooks, plus the
+offline `uh eval` suite (9 scenarios / 52 checks) and a Terminal-Bench/Harbor adapter recipe.
+Verified locally on macOS (arm64) with Rust 1.100.1: 68 unit tests + 19 end-to-end CLI tests (87
+total) passing, `uh eval --json` 9/9 scenarios (52/52 checks), Clippy clean with `-D warnings`,
+`cargo fmt --check` clean, and live checks against Ollama `gpt-oss:20b`:
+`providers` listed 13 profiles, `doctor` passed provider/endpoint/model/sandbox checks with
+`sandbox-exec (network denied)` active, and `uh launch ... --read-only` made a real `read_file` tool
+call and answered in 9.15s while logging 5,652 total tokens across two `model_call` events
+(`uh status --json` showed provider `ollama`, 32,768-token window, sandbox `sandbox-exec`); source
+hash stayed unchanged and no `target/` directory was created. 0.1.1 live read_file/resume/`test
+--fix` evidence also remains applicable. The native Anthropic adapter is covered by scripted
+OpenAI/Anthropic-format tests and request-shape tests (no live Anthropic key was available); Docker
+and Linux bubblewrap sandbox wrappers are unit-tested, with live enforcement verified on macOS
+`sandbox-exec` and CI set up to probe Linux `bwrap`. The GitHub release/self-update apply path is
+unit-tested for version/asset/checksum logic but has not been exercised against a published release
+yet (no release exists for the default repo).
 
 ## License
 

@@ -15,6 +15,8 @@ use crate::init;
 use crate::mcp;
 use crate::memory;
 use crate::plays::{self, PlayRunOptions};
+use crate::provider::{self, ApiKind, TargetRequest, UserSelection};
+use crate::sandbox::{self, ResolvedSandbox, SandboxMode};
 use crate::skills;
 use crate::tools::{self, ApprovalMode};
 use crate::ui;
@@ -127,6 +129,11 @@ CORE
   test [--fix]                    Run detected tests; --fix lets the agent repair failures
   verify [--fix]                  Build + tests + optional lint
   play list | run <name>          List or run deterministic play graphs (custom: .harness/plays.json)
+  providers [--json]              List built-in provider profiles (Ollama, OpenAI, Anthropic, ...)
+  model [name] [--provider ID] [--reset] [--json]
+                                  Show or persist user-level model/provider selection
+  eval [--suite NAME] [--json] [--save]
+                                  Run deterministic offline policy/behavior evaluation scenarios
 
 MEMORY & SKILLS
   remember <text> [--tags a,b]    Save a durable project fact
@@ -150,15 +157,22 @@ COMMON OPTIONS
   --workspace <path>, -C <path>   Project directory (default: current directory)
   --yes, -y                       Auto-approve mutating tools for this run (use deliberately)
   --read-only                     Deny writes and command execution (plan/inspect mode)
-  --model <name>                  Model id (else HARNESS_MODEL, config, or auto-detect)
-  --base-url <url>                OpenAI-compatible API root (default http://127.0.0.1:11434/v1)
+  --provider <id>                 Provider profile (else HARNESS_PROVIDER, config, user selection, inference)
+  --model <name>                  Model id (else HARNESS_MODEL, config, user selection, or auto-detect)
+  --base-url <url>                OpenAI-compatible or Anthropic API root (overrides profile URL)
+  --stream                        Enable SSE streaming responses (also HARNESS_STREAM=1 / config)
+  --sandbox <mode>                auto | none | sandbox-exec | bwrap | docker (also config sandbox.mode)
+  --sandbox-network               Allow network inside sandboxed commands (default denied)
   --quiet                         Suppress progress output (still prints final summary/answer)
   --resume [SESSION]              Resume latest or named session (launch)
   --help, -h                      Show help
 
 ENVIRONMENT
-  HARNESS_BASE_URL, HARNESS_MODEL, HARNESS_API_KEY (or OPENAI_API_KEY), HARNESS_TIMEOUT_SECS
-  HARNESS_HOME (trust store, default ~/.ultimate-harness), HARNESS_UPDATE_REPO (owner/repo)
+  HARNESS_PROVIDER, HARNESS_BASE_URL, HARNESS_MODEL, HARNESS_STREAM, HARNESS_MAX_RETRIES
+  Provider API keys: ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY,
+  GROQ_API_KEY, MISTRAL_API_KEY, XAI_API_KEY, TOGETHER_API_KEY, FIREWORKS_API_KEY, GEMINI_API_KEY
+  (HARNESS_API_KEY overrides any provider key), HARNESS_TIMEOUT_SECS, HARNESS_RETRY_BASE_MS
+  HARNESS_HOME (trust + user model selection, default ~/.ultimate-harness), HARNESS_UPDATE_REPO
   HARNESS_NO_COLOR=1 / NO_COLOR  Disable ANSI colors
 
 NOTES
@@ -206,6 +220,37 @@ fn load_project_for_mode(
 
 fn effective_mode(cfg: &Config, trusted: bool, yes: bool, read_only: bool) -> ApprovalMode {
     tools::effective_approval(&cfg.approval, trusted, yes, read_only)
+}
+
+fn sandbox_mode_from(p: &Parsed) -> Result<Option<SandboxMode>, String> {
+    p.value("--sandbox").map(SandboxMode::parse).transpose()
+}
+
+fn play_opts_from_flags(
+    p: &Parsed,
+    cfg: Config,
+    info: crate::detect::ProjectInfo,
+    approval: ApprovalMode,
+    quiet: bool,
+    custom_play: bool,
+) -> Result<PlayRunOptions, String> {
+    Ok(PlayRunOptions {
+        config: cfg,
+        project: info,
+        approval,
+        model: p.value("--model").map(|s| s.to_string()),
+        provider: p.value("--provider").map(|s| s.to_string()),
+        base_url: p.value("--base-url").map(|s| s.to_string()),
+        quiet,
+        stream: if p.flag("--stream") { Some(true) } else { None },
+        sandbox_mode: sandbox_mode_from(p)?,
+        sandbox_network: if p.flag("--sandbox-network") {
+            Some(true)
+        } else {
+            None
+        },
+        custom_play,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -284,8 +329,12 @@ fn cmd_init(args: &[String]) -> i32 {
             project: info,
             approval: ApprovalMode::ReadOnly,
             model: None,
+            provider: None,
             base_url: None,
             quiet,
+            stream: None,
+            sandbox_mode: None,
+            sandbox_network: None,
             custom_play: false,
         };
         match plays::run_play(&play, &paths, &opts) {
@@ -375,8 +424,16 @@ fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
             ("--yes", "-y"),
             ("--read-only", ""),
             ("--quiet", ""),
+            ("--stream", ""),
+            ("--sandbox-network", ""),
         ],
-        &[("--workspace", "-C"), ("--model", ""), ("--base-url", "")],
+        &[
+            ("--workspace", "-C"),
+            ("--model", ""),
+            ("--provider", ""),
+            ("--base-url", ""),
+            ("--sandbox", ""),
+        ],
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -436,14 +493,12 @@ fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
             return 1;
         }
     };
-    let opts = PlayRunOptions {
-        config: cfg,
-        project: info,
-        approval,
-        model: p.value("--model").map(|s| s.to_string()),
-        base_url: p.value("--base-url").map(|s| s.to_string()),
-        quiet,
-        custom_play: false,
+    let opts = match play_opts_from_flags(&p, cfg, info, approval, quiet, false) {
+        Ok(o) => o,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
     };
     match plays::run_play(&play, &paths, &opts) {
         Ok(report) => {
@@ -468,8 +523,16 @@ fn cmd_verify(args: &[String]) -> i32 {
             ("--yes", "-y"),
             ("--read-only", ""),
             ("--quiet", ""),
+            ("--stream", ""),
+            ("--sandbox-network", ""),
         ],
-        &[("--workspace", "-C"), ("--model", ""), ("--base-url", "")],
+        &[
+            ("--workspace", "-C"),
+            ("--model", ""),
+            ("--provider", ""),
+            ("--base-url", ""),
+            ("--sandbox", ""),
+        ],
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -509,14 +572,12 @@ fn cmd_verify(args: &[String]) -> i32 {
     };
     let trusted = config::is_trusted(&paths.root);
     let approval = effective_mode(&cfg, trusted, p.flag("--yes"), read_only);
-    let opts = PlayRunOptions {
-        config: cfg,
-        project: info.clone(),
-        approval,
-        model: p.value("--model").map(|s| s.to_string()),
-        base_url: p.value("--base-url").map(|s| s.to_string()),
-        quiet,
-        custom_play: false,
+    let opts = match play_opts_from_flags(&p, cfg, info.clone(), approval, quiet, false) {
+        Ok(o) => o,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
     };
     if p.flag("--fix") {
         let build = info.primary().and_then(|s| s.build.clone());
@@ -591,8 +652,16 @@ fn cmd_play(args: &[String]) -> i32 {
             ("--yes", "-y"),
             ("--read-only", ""),
             ("--quiet", ""),
+            ("--stream", ""),
+            ("--sandbox-network", ""),
         ],
-        &[("--workspace", "-C"), ("--model", ""), ("--base-url", "")],
+        &[
+            ("--workspace", "-C"),
+            ("--model", ""),
+            ("--provider", ""),
+            ("--base-url", ""),
+            ("--sandbox", ""),
+        ],
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -672,14 +741,12 @@ fn cmd_play(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let opts = PlayRunOptions {
-                config: cfg,
-                project: info,
-                approval,
-                model: p.value("--model").map(|s| s.to_string()),
-                base_url: p.value("--base-url").map(|s| s.to_string()),
-                quiet,
-                custom_play,
+            let opts = match play_opts_from_flags(&p, cfg, info, approval, quiet, custom_play) {
+                Ok(o) => o,
+                Err(e) => {
+                    ui::err(&e);
+                    return 2;
+                }
             };
             match plays::run_play(&play, &paths, &opts) {
                 Ok(report) => {
@@ -722,8 +789,18 @@ fn build_launch_options(
         ),
         None => None,
     };
+    let sandbox_mode = sandbox_mode_from(p)?;
+    let max_retries = match p.value("--max-retries") {
+        Some(v) => Some(
+            v.parse::<u32>()
+                .map_err(|_| format!("--max-retries must be an integer 0-10 (got `{v}`)"))?
+                .clamp(0, 10),
+        ),
+        None => None,
+    };
     Ok(AgentOptions {
         model: p.value("--model").map(|s| s.to_string()),
+        provider: p.value("--provider").map(|s| s.to_string()),
         base_url: p.value("--base-url").map(|s| s.to_string()),
         api_key: None,
         max_steps,
@@ -732,6 +809,15 @@ fn build_launch_options(
         resume,
         quiet,
         timeout_secs: None,
+        stream: if p.flag("--stream") { Some(true) } else { None },
+        max_retries,
+        retry_base_ms: None,
+        sandbox_mode,
+        sandbox_network: if p.flag("--sandbox-network") {
+            Some(true)
+        } else {
+            None
+        },
         project: None,
     })
 }
@@ -741,8 +827,21 @@ fn print_launch_banner(session: &AgentSession, interactive: bool) {
         "Ultimate Harness v{} — {}",
         VERSION, session.project.name
     ));
-    ui::key_value("model", &session.model);
-    ui::key_value("endpoint", &session.base_url);
+    ui::key_value(
+        "provider",
+        &format!(
+            "{} ({}) [{}]",
+            session.provider_name, session.provider_id, session.provider_source
+        ),
+    );
+    ui::key_value(
+        "model",
+        &format!("{} ({})", session.model, session.model_source),
+    );
+    ui::key_value(
+        "endpoint",
+        &format!("{} ({})", session.base_url, session.base_url_source),
+    );
     ui::key_value(
         "session",
         &format!(
@@ -754,8 +853,10 @@ fn print_launch_banner(session: &AgentSession, interactive: bool) {
     ui::key_value(
         "mode",
         &format!(
-            "approval={} · workspace={} · hooks={}",
+            "approval={} · sandbox={} · stream={} · workspace={} · hooks={}",
             session.approval.label(),
+            session.sandbox.label(),
+            if session.stream { "on" } else { "off" },
             if session.trusted {
                 "trusted"
             } else {
@@ -799,7 +900,7 @@ fn print_launch_banner(session: &AgentSession, interactive: bool) {
 
 fn print_repl_help() {
     println!(
-        "{}\n  /help                 Show this help\n  /status               Session, model, approval, memory, todos, stack\n  /model [name]         Show or change the model for this session\n  /approval [mode]      Show or set approval mode: ask | auto | read-only\n  /understand           Refresh deterministic project map + rules snapshot\n  /build [--fix]        Run build play (optionally with agent repair)\n  /test [--fix]         Run test play (optionally with agent repair)\n  /verify               Run build + tests + optional lint\n  /memory [query]       Search project facts (empty = recent)\n  /remember <text>      Save a durable project fact\n  /skills               List skills\n  /skill <name>         Load a skill\n  /todo                 Show session todo list\n  /compact              Drop earlier turns from active context (log is preserved)\n  /new                  Start a fresh session\n  /resume [session]     Resume latest or named session\n  /exit, /quit          End session and exit",
+        "{}\n  /help                 Show this help\n  /status               Session, provider/model sources, sandbox, context, memory, todos, stack\n  /usage                Session token totals, optional cost, estimated context usage\n  /model [name]         Change the model for this session (persist with `uh model`)\n  /approval [mode]      Show or set approval mode: ask | auto | read-only\n  /stream [on|off]      Show or toggle SSE streaming for this session\n  /understand           Refresh deterministic project map + rules snapshot\n  /build [--fix]        Run build play (optionally with agent repair)\n  /test [--fix]         Run test play (optionally with agent repair)\n  /verify               Run build + tests + optional lint\n  /memory [query]       Search project facts (empty = recent)\n  /remember <text>      Save a durable project fact\n  /skills               List skills\n  /skill <name>         Load a skill\n  /todo                 Show session todo list\n  /compact              Drop earlier turns from active context (log is preserved)\n  /new                  Start a fresh session\n  /resume [session]     Resume latest or named session\n  /exit, /quit          End session and exit",
         ui::bold("Slash commands:")
     );
 }
@@ -814,9 +915,46 @@ fn print_repl_status(session: &AgentSession) {
             if session.resumed { " (resumed)" } else { "" }
         ),
     );
-    ui::key_value("model", &session.model);
-    ui::key_value("endpoint", &session.base_url);
+    ui::key_value(
+        "provider",
+        &format!(
+            "{} ({}) [{}]",
+            session.provider_name, session.provider_id, session.provider_source
+        ),
+    );
+    ui::key_value(
+        "model",
+        &format!("{} ({})", session.model, session.model_source),
+    );
+    ui::key_value(
+        "endpoint",
+        &format!("{} ({})", session.base_url, session.base_url_source),
+    );
     ui::key_value("approval", session.approval.label());
+    ui::key_value(
+        "sandbox",
+        &format!(
+            "{} · stream={} · retries={}",
+            session.sandbox.label(),
+            if session.stream { "on" } else { "off" },
+            session.max_retries
+        ),
+    );
+    ui::key_value(
+        "tokens",
+        &format!(
+            "{} prompt + {} completion = {} · est context ~{}/{} tok (budget {} chars)",
+            session.total_prompt_tokens,
+            session.total_completion_tokens,
+            session.total_prompt_tokens + session.total_completion_tokens,
+            session.estimated_context_tokens(),
+            session.context_tokens,
+            session.context_budget_chars
+        ),
+    );
+    if session.cost_known {
+        ui::key_value("cost", &format!("${:.6}", session.total_cost_usd));
+    }
     ui::key_value(
         "trust",
         if session.trusted {
@@ -864,8 +1002,12 @@ fn repl_play(session: &mut AgentSession, play_name: &str) -> Result<bool, String
         project: info,
         approval: session.approval,
         model: Some(session.model.clone()),
+        provider: Some(session.provider_id.clone()),
         base_url: Some(session.base_url.clone()),
         quiet: false,
+        stream: Some(session.stream),
+        sandbox_mode: Some(session.sandbox.backend),
+        sandbox_network: Some(session.sandbox.network),
         custom_play: false,
     };
     let report = plays::run_play(&play, &paths, &opts)?;
@@ -905,7 +1047,10 @@ fn handle_slash(session: &mut AgentSession, line: &str) -> ReplAction {
                 ));
             } else {
                 session.set_model(arg.trim());
-                ui::ok(&format!("Session model set to {}.", session.model));
+                ui::ok(&format!(
+                    "Session model set to {}. Use `uh model` to persist across sessions.",
+                    session.model
+                ));
             }
         }
         "/approval" => {
@@ -922,6 +1067,40 @@ fn handle_slash(session: &mut AgentSession, line: &str) -> ReplAction {
                 }
             }
         }
+        "/usage" => {
+            println!(
+                "tokens: {} prompt + {} completion = {} total{}",
+                session.total_prompt_tokens,
+                session.total_completion_tokens,
+                session.total_prompt_tokens + session.total_completion_tokens,
+                if session.cost_known {
+                    format!(" · cost ${:.6}", session.total_cost_usd)
+                } else {
+                    String::new()
+                }
+            );
+            println!(
+                "context: estimated ~{} / {} tokens (effective char budget {})",
+                session.estimated_context_tokens(),
+                session.context_tokens,
+                session.context_budget_chars
+            );
+        }
+        "/stream" => match arg.trim().to_ascii_lowercase().as_str() {
+            "" => ui::info(&format!(
+                "streaming: {}",
+                if session.stream { "on" } else { "off" }
+            )),
+            "on" | "true" | "1" | "yes" => {
+                session.stream = true;
+                ui::ok("Streaming enabled for this session.");
+            }
+            "off" | "false" | "0" | "no" => {
+                session.stream = false;
+                ui::ok("Streaming disabled for this session.");
+            }
+            _ => ui::warn("usage: /stream [on|off]"),
+        },
         "/understand" => match repl_play(session, "understand") {
             Ok(_) => {}
             Err(e) => ui::err(&e),
@@ -1025,13 +1204,18 @@ fn cmd_launch(args: &[String]) -> i32 {
             ("--resume", ""),
             ("--new", ""),
             ("--quiet", ""),
+            ("--stream", ""),
+            ("--sandbox-network", ""),
         ],
         &[
             ("--workspace", "-C"),
             ("--model", ""),
+            ("--provider", ""),
             ("--base-url", ""),
             ("--max-steps", ""),
+            ("--max-retries", ""),
             ("--session", ""),
+            ("--sandbox", ""),
         ],
     ) {
         Ok(p) => p,
@@ -1044,8 +1228,8 @@ fn cmd_launch(args: &[String]) -> i32 {
         println!(
             "USAGE: uh launch [prompt...] [options]\n\n\
 Launch the durable agent harness. With no prompt it starts an interactive REPL; with a prompt it runs one turn and exits. If the workspace has no harness yet, it is auto-initialized.\n\n\
-OPTIONS:\n  --workspace PATH, -C PATH   Project directory\n  --model NAME                Model id (else HARNESS_MODEL, config, auto-detect)\n  --base-url URL              OpenAI-compatible API root\n  --yes, -y                   Auto-approve writes/commands for this run\n  --read-only                 Deny writes/commands (inspect/plan mode)\n  --resume [SESSION]          Resume latest or named session\n  --session ID                Resume a specific session id\n  --new                       Force a new session even if resuming\n  --max-steps N               Tool model-call budget per user turn (default 16)\n  --quiet                     Suppress banner/progress; single-shot prints only the answer\n\n\
-Interactive slash commands: /help /status /model /approval /understand /build /test /verify /memory /remember /skills /skill /todo /compact /new /resume /exit"
+OPTIONS:\n  --workspace PATH, -C PATH   Project directory\n  --provider ID               Provider profile id (see `uh providers`; else HARNESS_PROVIDER / config / user selection)\n  --model NAME                Model id (else HARNESS_MODEL / config / user selection / auto-detect)\n  --base-url URL              OpenAI-compatible or Anthropic API root (overrides profile URL)\n  --yes, -y                   Auto-approve writes/commands for this run\n  --read-only                 Deny writes/commands (inspect/plan mode)\n  --resume [SESSION]          Resume latest or named session\n  --session ID                Resume a specific session id\n  --new                       Force a new session even if resuming\n  --max-steps N               Tool model-call budget per user turn (default 16)\n  --max-retries N             Retries for transient HTTP 429/5xx/transport errors (0-10)\n  --stream                    Enable SSE streaming responses (also HARNESS_STREAM=1 / config stream)\n  --sandbox MODE              auto | none | sandbox-exec | bwrap | docker\n  --sandbox-network           Allow network inside sandboxed commands (default denied)\n  --quiet                     Suppress banner/progress; single-shot prints only the answer\n\n\
+Interactive slash commands: /help /status /usage /model /approval /stream /understand /build /test /verify /memory /remember /skills /skill /todo /compact /new /resume /exit"
         );
         return 0;
     }
@@ -1120,10 +1304,15 @@ Interactive slash commands: /help /status /model /approval /understand /build /t
                     println!(
                         "{}",
                         ui::dim(&format!(
-                            "\n  [session {} · {} step(s) · {} tool call(s){}{}]",
+                            "\n  [session {} · {} step(s) · {} tool call(s) · {} tok{}{}{}]",
                             session.session_id,
                             outcome.steps,
                             outcome.tool_calls,
+                            outcome.total_tokens,
+                            outcome
+                                .cost_usd
+                                .map(|c| format!(" · ${c:.6}"))
+                                .unwrap_or_default(),
                             if outcome.budget_exhausted {
                                 " · final answer after step budget"
                             } else {
@@ -1481,7 +1670,16 @@ Commands run via `sh -c` with event JSON on stdin and HARNESS_EVENT / HARNESS_WO
                 return 2;
             }
             let trusted = config::is_trusted(&paths.root);
-            let out = hooks::run_event(&paths, event, &json!({"manual": true}), true);
+            let (effective_cfg, _) = paths.load_config().effective_for_trust(trusted);
+            let sandbox =
+                match ResolvedSandbox::resolve(&effective_cfg.sandbox, None, None, &paths.root) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                };
+            let out = hooks::run_event_in(&paths, event, &json!({"manual": true}), true, &sandbox);
             if let Some(err) = out.error {
                 ui::err(&err);
                 return 1;
@@ -1622,13 +1820,24 @@ fn cmd_mcp(args: &[String]) -> i32 {
     mcp::run_stdio(&root, p.flag("--allow-write"), p.flag("--allow-exec"))
 }
 
-fn env_or_config(env_name: &str, cfg_value: &str) -> String {
-    if let Ok(v) = std::env::var(env_name) {
-        if !v.trim().is_empty() {
-            return v.trim().to_string();
-        }
-    }
-    cfg_value.to_string()
+fn resolve_target_for(
+    cfg: &Config,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    base_url_override: Option<&str>,
+    selection: &UserSelection,
+) -> Result<provider::ResolvedTarget, String> {
+    let get = |key: &str| std::env::var(key).ok();
+    provider::resolve_target(
+        &TargetRequest {
+            provider_override,
+            model_override,
+            base_url_override,
+            config: cfg,
+            selection,
+        },
+        &get,
+    )
 }
 
 fn cmd_status(args: &[String]) -> i32 {
@@ -1645,7 +1854,7 @@ fn cmd_status(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh status [--json] [--workspace PATH]\n\nShow harness version, configuration, model/endpoint precedence, trust and approval mode, latest session, memory/skills counts, hooks, and detected stack."
+            "USAGE: uh status [--json] [--workspace PATH]\n\nShow harness version, configuration, provider/model/endpoint provenance, sandbox policy, trust and approval mode, latest session, memory/skills counts, hooks, and detected stack."
         );
         return 0;
     }
@@ -1662,8 +1871,50 @@ fn cmd_status(args: &[String]) -> i32 {
     let (cfg, cfg_warnings) = paths.load_config().effective_for_trust(trusted);
     let info = detect::load_project_state(&paths).or_else(|| detect::scan_project(&root).ok());
     let approval = effective_mode(&cfg, trusted, false, false);
-    let model_setting = env_or_config("HARNESS_MODEL", &cfg.model);
-    let base_url = agent::normalize_base_url(&env_or_config("HARNESS_BASE_URL", &cfg.base_url));
+    let selection = provider::load_selection();
+    let target = resolve_target_for(&cfg, None, None, None, &selection);
+    let model_setting = target
+        .as_ref()
+        .ok()
+        .and_then(|t| t.explicit_model.clone())
+        .unwrap_or_default();
+    let base_url = target
+        .as_ref()
+        .map(|t| t.base_url.clone())
+        .unwrap_or_else(|_| agent::normalize_base_url(&cfg.base_url));
+    let provider_id = target
+        .as_ref()
+        .map(|t| t.provider_id.clone())
+        .unwrap_or_else(|_| "?".into());
+    let provider_name = target
+        .as_ref()
+        .map(|t| t.provider_name.clone())
+        .unwrap_or_else(|_| "?".into());
+    let provider_source = target
+        .as_ref()
+        .map(|t| t.provider_source.clone())
+        .unwrap_or_default();
+    let base_url_source = target
+        .as_ref()
+        .map(|t| t.base_url_source.clone())
+        .unwrap_or_default();
+    let model_source = target
+        .as_ref()
+        .map(|t| t.model_source.clone())
+        .unwrap_or_default();
+    let context_tokens = target
+        .as_ref()
+        .map(|t| {
+            if cfg.context_tokens > 0 {
+                cfg.context_tokens
+            } else {
+                t.context_tokens
+            }
+        })
+        .unwrap_or(0);
+    let sandbox_label = ResolvedSandbox::resolve(&cfg.sandbox, None, None, &root)
+        .map(|s| s.label())
+        .unwrap_or_else(|e| format!("error: {e}"));
     let sessions = memory::list_sessions(&paths);
     let latest = sessions.first().map(|s| s.id.clone());
     let facts = memory::load_facts(&paths).len();
@@ -1689,9 +1940,17 @@ fn cmd_status(args: &[String]) -> i32 {
             "rules": paths.rules,
             "trusted": trusted,
             "approval_mode": approval.label(),
+            "provider": provider_id,
+            "provider_name": provider_name,
+            "provider_source": provider_source,
             "model": if model_setting.is_empty() { Value::Null } else { Value::String(model_setting) },
-            "model_source": if std::env::var("HARNESS_MODEL").map(|v| !v.trim().is_empty()).unwrap_or(false) { "env" } else if !cfg.model.is_empty() { "config" } else { "auto-detect" },
+            "model_source": model_source,
             "base_url": base_url,
+            "base_url_source": base_url_source,
+            "context_tokens": context_tokens,
+            "sandbox": sandbox_label,
+            "stream": cfg.stream,
+            "max_retries": cfg.max_retries,
             "config_warnings": cfg_warnings,
             "primary_stack": primary,
             "facts": facts,
@@ -1735,15 +1994,37 @@ fn cmd_status(args: &[String]) -> i32 {
         "approval",
         &format!("{} (effective default)", approval.label()),
     );
+    if let Ok(t) = target.as_ref() {
+        ui::key_value(
+            "provider",
+            &format!(
+                "{} ({}) · {} [{}]",
+                t.provider_name,
+                t.provider_id,
+                t.provider_source,
+                t.api.label()
+            ),
+        );
+    } else if let Err(e) = &target {
+        ui::warn(e);
+    }
     ui::key_value(
         "model",
         &if model_setting.is_empty() {
             "(auto-detect at launch)".to_string()
         } else {
-            model_setting
+            format!("{model_setting} ({model_source})")
         },
     );
-    ui::key_value("endpoint", &base_url);
+    ui::key_value("endpoint", &format!("{base_url} ({base_url_source})"));
+    ui::key_value(
+        "context",
+        &format!(
+            "{context_tokens} tokens window · stream={} · retries={}",
+            cfg.stream, cfg.max_retries
+        ),
+    );
+    ui::key_value("sandbox", &sandbox_label);
     if let Some(s) = primary.as_ref() {
         ui::key_value(
             "stack",
@@ -1781,6 +2062,281 @@ fn cmd_status(args: &[String]) -> i32 {
         );
     }
     0
+}
+
+fn cmd_providers(args: &[String]) -> i32 {
+    let p = match parse_args(args, &[("--help", "-h"), ("--json", "")], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh providers [--json]\n\nList built-in model provider profiles (id, API adapter, default base URL, context window, API key env var, local/hosted). Select one with `uh model [name] --provider ID` or `--provider` / HARNESS_PROVIDER."
+        );
+        return 0;
+    }
+    let selection = provider::load_selection();
+    let profiles: Vec<serde_json::Value> = provider::builtin_profiles()
+        .into_iter()
+        .map(|pr| {
+            let key_set = !pr.env_key.is_empty()
+                && std::env::var(pr.env_key)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+            json!({
+                "id": pr.id,
+                "name": pr.name,
+                "api": pr.api.label(),
+                "base_url": pr.base_url,
+                "env_key": pr.env_key,
+                "env_key_set": key_set,
+                "local": pr.local,
+                "context_tokens": pr.context_tokens,
+                "default_model": pr.default_model,
+                "note": pr.note,
+            })
+        })
+        .collect();
+    if p.flag("--json") {
+        let v = json!({
+            "providers": profiles,
+            "api_adapters": ["openai_compatible", "anthropic"],
+            "selection": selection,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into())
+        );
+        return 0;
+    }
+    ui::header(&format!("Ultimate Harness v{VERSION} — provider profiles"));
+    println!(
+        "  {:<11} {:<9} {:<28} {:<10} {:<18} KEY",
+        "ID", "API", "BASE URL", "CONTEXT", "ENV KEY"
+    );
+    for pr in provider::builtin_profiles() {
+        let key_mark = if pr.env_key.is_empty() {
+            "-".to_string()
+        } else if std::env::var(pr.env_key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            format!("{} (set)", pr.env_key)
+        } else {
+            format!("{} (unset)", pr.env_key)
+        };
+        println!(
+            "  {:<11} {:<9} {:<28} {:<10} {:<18} {}",
+            pr.id,
+            if pr.api == ApiKind::Anthropic {
+                "anthropic"
+            } else {
+                "openai"
+            },
+            pr.base_url,
+            format!("{}k", pr.context_tokens / 1000),
+            if pr.env_key.is_empty() {
+                "-"
+            } else {
+                pr.env_key
+            },
+            key_mark
+        );
+    }
+    if !selection.provider.is_empty()
+        || !selection.model.is_empty()
+        || !selection.base_url.is_empty()
+    {
+        ui::key_value(
+            "selection",
+            &format!(
+                "{} · model={} · base_url={}",
+                if selection.provider.is_empty() {
+                    "(inferred)"
+                } else {
+                    &selection.provider
+                },
+                if selection.model.is_empty() {
+                    "(auto)"
+                } else {
+                    &selection.model
+                },
+                if selection.base_url.is_empty() {
+                    "(profile)"
+                } else {
+                    &selection.base_url
+                }
+            ),
+        );
+    } else {
+        ui::key_value("selection", "(none — using env/config/default)");
+    }
+    ui::info(
+        "Select with: uh model <name> --provider <id>   (saved in ~/.ultimate-harness/model.json)",
+    );
+    0
+}
+
+fn cmd_model(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", ""), ("--reset", "")],
+        &[
+            ("--provider", ""),
+            ("--base-url", ""),
+            ("--workspace", "-C"),
+        ],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh model [name] [--provider ID] [--base-url URL] [--reset] [--json] [--workspace PATH]\n\nWith no arguments, show the active provider/model/endpoint resolution for the workspace. With arguments, persist a user-level selection in ~/.ultimate-harness/model.json (HARNESS_HOME overrides the directory):\n  uh model gpt-4.1-mini --provider openai   # hosted profile (export OPENAI_API_KEY first)\n  uh model claude-sonnet-4-5 --provider anthropic\n  uh model deepseek-chat --provider deepseek\n  uh model qwen3-coder:30b --provider ollama\n  uh model --reset                         # clear saved selection\nPrecedence: CLI flags > HARNESS_* env vars > trusted project config > user selection > provider profile / auto-detect."
+        );
+        return 0;
+    }
+    let changing = p.flag("--reset")
+        || p.value("--provider").is_some()
+        || p.value("--base-url").is_some()
+        || !p.positionals.is_empty();
+    let mut selection = provider::load_selection();
+    if changing {
+        if p.flag("--reset") {
+            selection = UserSelection::default();
+        } else {
+            let old_provider = selection.provider.clone();
+            if let Some(prov_raw) = p.value("--provider") {
+                let prov = prov_raw.trim().to_ascii_lowercase();
+                if prov.is_empty()
+                    || (prov != "custom" && provider::provider_by_id(&prov).is_none())
+                {
+                    ui::err(&format!(
+                        "unknown provider `{prov_raw}`. Run `uh providers` to list built-in ids."
+                    ));
+                    return 2;
+                }
+                if old_provider.to_ascii_lowercase() != prov {
+                    selection.provider = prov.clone();
+                    if p.value("--base-url").is_none() {
+                        selection.base_url.clear();
+                    }
+                    if p.positionals.is_empty() {
+                        selection.model.clear();
+                    }
+                }
+            }
+            if let Some(url) = p.value("--base-url") {
+                selection.base_url = agent::normalize_base_url(url);
+            }
+            if let Some(name) = p.positionals.first() {
+                if !name.trim().is_empty() {
+                    selection.model = name.trim().to_string();
+                }
+            }
+        }
+        if let Err(e) = provider::save_selection(&selection) {
+            ui::err(&e);
+            return 1;
+        }
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let trusted = config::is_trusted(&paths.root);
+    let (cfg, cfg_warnings) = paths.load_config().effective_for_trust(trusted);
+    let target = resolve_target_for(&cfg, None, None, None, &selection);
+    if p.flag("--json") {
+        let v = match &target {
+            Ok(t) => json!({
+                "ok": true,
+                "saved": changing,
+                "selection": selection,
+                "provider": t.provider_id,
+                "provider_name": t.provider_name,
+                "provider_source": t.provider_source,
+                "api": t.api.label(),
+                "model": t.explicit_model,
+                "model_source": t.model_source,
+                "base_url": t.base_url,
+                "base_url_source": t.base_url_source,
+                "context_tokens": if cfg.context_tokens > 0 { cfg.context_tokens } else { t.context_tokens },
+                "config_warnings": cfg_warnings,
+            }),
+            Err(e) => {
+                json!({"ok": false, "saved": changing, "selection": selection, "error": e, "config_warnings": cfg_warnings})
+            }
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into())
+        );
+        return if target.is_ok() { 0 } else { 1 };
+    }
+    if changing {
+        ui::ok(&format!(
+            "Saved user model selection to {}.",
+            crate::util::harness_home().join("model.json").display()
+        ));
+    }
+    for warning in &cfg_warnings {
+        ui::warn(warning);
+    }
+    match target {
+        Ok(t) => {
+            ui::key_value(
+                "provider",
+                &format!(
+                    "{} ({}) · {} [{}]",
+                    t.provider_name,
+                    t.provider_id,
+                    t.provider_source,
+                    t.api.label()
+                ),
+            );
+            ui::key_value(
+                "model",
+                &format!(
+                    "{} ({})",
+                    t.explicit_model
+                        .as_deref()
+                        .unwrap_or("(auto-detect at launch)"),
+                    t.model_source
+                ),
+            );
+            ui::key_value(
+                "endpoint",
+                &format!("{} ({})", t.base_url, t.base_url_source),
+            );
+            ui::key_value(
+                "context",
+                &format!(
+                    "{} tokens window",
+                    if cfg.context_tokens > 0 {
+                        cfg.context_tokens
+                    } else {
+                        t.context_tokens
+                    }
+                ),
+            );
+            0
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
 }
 
 fn check_value(name: &str, status: &str, detail: &str) -> serde_json::Value {
@@ -1930,69 +2486,144 @@ fn cmd_doctor(args: &[String]) -> i32 {
         )),
     }
 
-    let base = agent::normalize_base_url(&env_or_config("HARNESS_BASE_URL", &cfg.base_url));
-    let api_key = agent::resolve_api_key(&AgentOptions::default());
-    let explicit_env_model = std::env::var("HARNESS_MODEL")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let configured_model = explicit_env_model
-        .clone()
-        .unwrap_or_else(|| cfg.model.clone());
-    match agent::list_remote_models(&base, api_key.as_deref(), 6) {
-        Ok(models) => {
-            checks.push(check_value(
-                "endpoint",
-                "pass",
-                &format!("{base} reachable — {} model(s) listed", models.len()),
-            ));
-            if !configured_model.trim().is_empty() {
-                let listed = models.iter().any(|m| {
-                    m == &configured_model || m.starts_with(&format!("{configured_model}:"))
-                });
-                checks.push(check_value(
-                    "model",
-                    if listed { "pass" } else { "warn" },
-                    &format!(
-                        "configured model `{configured_model}`{}{}",
-                        if listed {
-                            " is available"
-                        } else {
-                            " is not listed at the endpoint (it may still be pullable or remote)"
-                        },
-                        if explicit_env_model.is_some() {
-                            " via HARNESS_MODEL"
-                        } else {
-                            " from config.json"
-                        }
-                    ),
-                ));
-            } else {
-                match agent::pick_model(&models) {
-                    Some(m) => checks.push(check_value(
-                        "model",
-                        "pass",
-                        &format!("auto-selected `{m}` (override with HARNESS_MODEL or --model)"),
-                    )),
-                    None => checks.push(check_value(
-                        "model",
-                        "warn",
-                        "no chat model found at the endpoint; pull a model or set HARNESS_MODEL",
-                    )),
-                }
-            }
-        }
+    let selection = provider::load_selection();
+    let target_res = resolve_target_for(&cfg, None, None, None, &selection);
+    match target_res {
         Err(e) => {
+            checks.push(check_value("provider", "fail", &e));
             checks.push(check_value(
                 "endpoint",
-                "fail",
-                &format!("{base} unreachable: {e}"),
+                "warn",
+                "skipped endpoint check because provider resolution failed",
             ));
             checks.push(check_value(
                 "model",
                 "warn",
-                "skipped model check because the endpoint is unreachable",
+                "skipped model check because provider resolution failed",
             ));
         }
+        Ok(target) => {
+            checks.push(check_value(
+                "provider",
+                "pass",
+                &format!(
+                    "{} ({}) from {} · API {}",
+                    target.provider_id,
+                    target.provider_name,
+                    target.provider_source,
+                    target.api.label()
+                ),
+            ));
+            let get = |key: &str| std::env::var(key).ok();
+            let api_key = match provider::resolve_api_key_for_target(None, &target, &get) {
+                Ok(k) => k,
+                Err(e) => {
+                    checks.push(check_value("auth", "fail", &e));
+                    None
+                }
+            };
+            let configured_model = target.explicit_model.clone();
+            match provider::list_models(target.api, &target.base_url, api_key.as_deref(), 6) {
+                Ok(models) => {
+                    checks.push(check_value(
+                        "endpoint",
+                        "pass",
+                        &format!(
+                            "{} reachable — {} model(s) listed [{}; api {}]",
+                            target.base_url,
+                            models.len(),
+                            target.base_url_source,
+                            target.api.label()
+                        ),
+                    ));
+                    if let Some(model) = configured_model {
+                        let listed = models
+                            .iter()
+                            .any(|m| m == &model || m.starts_with(&format!("{model}:")));
+                        checks.push(check_value(
+                            "model",
+                            if listed { "pass" } else { "warn" },
+                            &format!(
+                                "configured model `{model}`{} (provider {}; source {})",
+                                if listed {
+                                    " is available"
+                                } else {
+                                    " is not listed at the endpoint (it may still be pullable or remote)"
+                                },
+                                target.provider_id,
+                                target.model_source
+                            ),
+                        ));
+                    } else {
+                        match agent::pick_model(&models) {
+                            Some(m) => checks.push(check_value(
+                                "model",
+                                "pass",
+                                &format!(
+                                    "auto-selected `{m}` (provider {}; override with `uh model`, HARNESS_MODEL or --model)",
+                                    target.provider_id
+                                ),
+                            )),
+                            None => checks.push(check_value(
+                                "model",
+                                "warn",
+                                "no chat model found at the endpoint; run `uh model <name> --provider ...` or set HARNESS_MODEL",
+                            )),
+                        }
+                    }
+                }
+                Err(e) => {
+                    checks.push(check_value(
+                        "endpoint",
+                        "fail",
+                        &format!("{} unreachable: {e}", target.base_url),
+                    ));
+                    checks.push(check_value(
+                        "model",
+                        "warn",
+                        "skipped model check because the endpoint is unreachable",
+                    ));
+                }
+            }
+        }
+    }
+
+    match ResolvedSandbox::resolve(&cfg.sandbox, None, None, &root) {
+        Ok(sb) => {
+            let availability = sandbox::backend_status_line();
+            if sb.backend == SandboxMode::None {
+                if cfg.sandbox.mode == SandboxMode::Auto {
+                    checks.push(check_value(
+                        "sandbox",
+                        "warn",
+                        &format!(
+                            "auto: no native backend usable; commands run unsandboxed ({availability})"
+                        ),
+                    ));
+                } else {
+                    checks.push(check_value(
+                        "sandbox",
+                        "pass",
+                        &format!(
+                            "active=none (explicit); commands run unsandboxed ({availability})"
+                        ),
+                    ));
+                }
+            } else {
+                checks.push(check_value(
+                    "sandbox",
+                    "pass",
+                    &format!(
+                        "active={} [mode {}; {} writable path(s)]; {}",
+                        sb.label(),
+                        cfg.sandbox.mode.label(),
+                        sb.writable.len(),
+                        availability
+                    ),
+                ));
+            }
+        }
+        Err(e) => checks.push(check_value("sandbox", "fail", &e)),
     }
 
     checks.push(if trusted {
@@ -2320,6 +2951,101 @@ fn format_trace_event(e: &serde_json::Value) -> String {
             "[{ts}] error: {}",
             e.get("error").and_then(|d| d.as_str()).unwrap_or("")
         ),
+        "model_call" => format!(
+            "[{ts}] model_call {}/{} in={} out={} total={}{}{} retries={} finish={} {}ms{}",
+            e.get("provider").and_then(|d| d.as_str()).unwrap_or("?"),
+            e.get("model").and_then(|d| d.as_str()).unwrap_or("?"),
+            e.get("prompt_tokens").and_then(|d| d.as_u64()).unwrap_or(0),
+            e.get("completion_tokens")
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0),
+            e.get("total_tokens").and_then(|d| d.as_u64()).unwrap_or(0),
+            e.get("cost_usd")
+                .and_then(|d| d.as_f64())
+                .map(|c| format!(" cost=${c:.6}"))
+                .unwrap_or_default(),
+            if e.get("retries").and_then(|d| d.as_u64()).unwrap_or(0) > 0 {
+                format!(
+                    " (retried {})",
+                    e.get("retries").and_then(|d| d.as_u64()).unwrap_or(0)
+                )
+            } else {
+                String::new()
+            },
+            e.get("retries").and_then(|d| d.as_u64()).unwrap_or(0),
+            e.get("finish_reason")
+                .and_then(|d| d.as_str())
+                .unwrap_or(""),
+            e.get("duration_ms").and_then(|d| d.as_u64()).unwrap_or(0),
+            if e.get("stream").and_then(|d| d.as_bool()).unwrap_or(false) {
+                " stream"
+            } else {
+                ""
+            },
+        ),
+        "retry" => format!(
+            "[{ts}] retry attempt={}/{} {} delay={}ms{}",
+            e.get("attempt").and_then(|d| d.as_u64()).unwrap_or(0),
+            e.get("max_attempts").and_then(|d| d.as_u64()).unwrap_or(0),
+            match e.get("status").and_then(|d| d.as_u64()) {
+                Some(st) => format!("status={st}"),
+                None => format!(
+                    "transport_error={}",
+                    e.get("transport_error")
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                ),
+            },
+            e.get("delay_ms").and_then(|d| d.as_u64()).unwrap_or(0),
+            e.get("reason")
+                .and_then(|d| d.as_str())
+                .map(|r| format!(" reason={}", clip(r, 120)))
+                .unwrap_or_default(),
+        ),
+        "overflow_recovery" => format!(
+            "[{ts}] overflow_recovery messages {}→{} budget={} chars: {}",
+            e.get("messages_before")
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0),
+            e.get("messages_after")
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0),
+            e.get("context_budget_chars")
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0),
+            clip(e.get("error").and_then(|d| d.as_str()).unwrap_or(""), 160),
+        ),
+        "runtime_config" => format!(
+            "[{ts}] runtime provider={} (src {}) model={} (src {}) endpoint={} (src {}) stream={} retries={} context={} chars/{} tok sandbox={}",
+            e.get("provider").and_then(|d| d.as_str()).unwrap_or("?"),
+            e.get("provider_source")
+                .and_then(|d| d.as_str())
+                .unwrap_or("?"),
+            e.get("model").and_then(|d| d.as_str()).unwrap_or("?"),
+            e.get("model_source")
+                .and_then(|d| d.as_str())
+                .unwrap_or("?"),
+            e.get("base_url").and_then(|d| d.as_str()).unwrap_or("?"),
+            e.get("base_url_source")
+                .and_then(|d| d.as_str())
+                .unwrap_or("?"),
+            e.get("stream").and_then(|d| d.as_bool()).unwrap_or(false),
+            e.get("max_retries").and_then(|d| d.as_u64()).unwrap_or(0),
+            e.get("context_budget_chars")
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0),
+            e.get("context_tokens")
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0),
+            e.get("sandbox").and_then(|d| d.as_str()).unwrap_or("?"),
+        ),
+        "config_warning" => format!(
+            "[{ts}] config_warning {}",
+            e.get("warnings")
+                .and_then(|d| d.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        ),
         other => format!("[{ts}] {other}"),
     }
 }
@@ -2449,6 +3175,9 @@ pub fn run(args: Vec<String>) -> i32 {
         "test" => cmd_build_like("test", rest),
         "verify" => cmd_verify(rest),
         "play" | "plays" => cmd_play(rest),
+        "providers" | "provider" => cmd_providers(rest),
+        "model" => cmd_model(rest),
+        "eval" => crate::eval::run_cli(rest),
         "memory" => cmd_memory(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];

@@ -11,8 +11,9 @@ use std::time::Instant;
 use crate::agent::{self, AgentOptions};
 use crate::config::{Config, HarnessPaths};
 use crate::detect::{self, ProjectInfo};
-use crate::exec::run_shell;
+use crate::exec::run_shell_sandboxed;
 use crate::hooks;
+use crate::sandbox::{ResolvedSandbox, SandboxMode};
 use crate::tools::ApprovalMode;
 use crate::ui;
 use crate::util::{head_tail_chars, truncate_chars, utc_now_iso, write_atomic};
@@ -110,8 +111,12 @@ pub struct PlayRunOptions {
     pub project: ProjectInfo,
     pub approval: ApprovalMode,
     pub model: Option<String>,
+    pub provider: Option<String>,
     pub base_url: Option<String>,
     pub quiet: bool,
+    pub stream: Option<bool>,
+    pub sandbox_mode: Option<SandboxMode>,
+    pub sandbox_network: Option<bool>,
     /// True when the play came from `.harness/plays.json` (repository-controlled)
     /// rather than the built-in detector-generated play set.
     pub custom_play: bool,
@@ -428,6 +433,7 @@ pub fn render_play_list(info: &ProjectInfo, paths: &HarnessPaths) -> Result<Stri
     Ok(lines.join("\n"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_command_step(
     paths: &HarnessPaths,
     play: &str,
@@ -436,14 +442,16 @@ fn run_command_step(
     timeout_secs: u64,
     quiet: bool,
     trusted: bool,
+    sandbox: &ResolvedSandbox,
 ) -> (bool, String, Option<i32>, String, u128) {
     let start = Instant::now();
     if trusted {
-        let pre = hooks::run_event(
+        let pre = hooks::run_event_in(
             paths,
             "pre_build",
             &json!({"play": play, "step": step.id, "command": command}),
             true,
+            sandbox,
         );
         if pre.blocked() {
             return (
@@ -455,15 +463,24 @@ fn run_command_step(
             );
         }
     }
-    let out = run_shell(&paths.root, command, timeout_secs, !quiet);
+    let out = run_shell_sandboxed(
+        &paths.root,
+        command,
+        timeout_secs,
+        !quiet,
+        None,
+        &[],
+        sandbox,
+    );
     let combined = out.combined();
     let mut message = format!("$ {command} — {}", out.summary_line());
     if trusted {
-        let post = hooks::run_event(
+        let post = hooks::run_event_in(
             paths,
             "post_build",
             &json!({"play": play, "step": step.id, "command": command, "ok": out.success(), "exit_code": out.exit_code}),
             true,
+            sandbox,
         );
         if post.ran() {
             message.push_str(&format!("\nhooks: {}", post.format_results()));
@@ -492,6 +509,12 @@ pub fn run_play(
     let mut outputs: HashMap<String, String> = HashMap::new();
     let mut results: Vec<StepResult> = Vec::new();
     let trusted = crate::config::is_trusted(&paths.root);
+    let sandbox = ResolvedSandbox::resolve(
+        &opts.config.sandbox,
+        opts.sandbox_mode,
+        opts.sandbox_network,
+        &paths.root,
+    )?;
 
     if !opts.quiet {
         ui::header(&format!("Play: {} — {}", play.name, play.description));
@@ -651,6 +674,7 @@ pub fn run_play(
                         let timeout = step.timeout_secs.unwrap_or(300).clamp(1, 3600);
                         let (ok, msg, code, tail, _ms) = run_command_step(
                             paths, &play.name, step, &command, timeout, opts.quiet, trusted,
+                            &sandbox,
                         );
                         passed = ok;
                         message = msg;
@@ -670,6 +694,7 @@ pub fn run_play(
                 }
                 let agent_opts = AgentOptions {
                     model: opts.model.clone(),
+                    provider: opts.provider.clone(),
                     base_url: opts.base_url.clone(),
                     api_key: None,
                     max_steps: None,
@@ -678,6 +703,11 @@ pub fn run_play(
                     resume: false,
                     quiet: opts.quiet,
                     timeout_secs: None,
+                    stream: opts.stream,
+                    max_retries: None,
+                    retry_base_ms: None,
+                    sandbox_mode: opts.sandbox_mode,
+                    sandbox_network: opts.sandbox_network,
                     project: None,
                 };
                 match agent::AgentSession::new(&paths.root, opts.config.clone(), agent_opts) {
@@ -707,6 +737,7 @@ pub fn run_play(
                                         step.timeout_secs.unwrap_or(600).clamp(1, 3600),
                                         opts.quiet,
                                         trusted,
+                                        &sandbox,
                                     );
                                     passed = ok;
                                     message = format!("{message}; verify: {vmsg}");
@@ -879,8 +910,12 @@ mod tests {
             project: info,
             approval: ApprovalMode::Auto,
             model: Some("fake".into()),
+            provider: None,
             base_url: Some("http://127.0.0.1:9/v1".into()),
             quiet: true,
+            stream: None,
+            sandbox_mode: Some(SandboxMode::None),
+            sandbox_network: None,
             custom_play: false,
         }
     }

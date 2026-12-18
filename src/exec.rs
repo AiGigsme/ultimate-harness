@@ -111,10 +111,47 @@ pub fn run_shell_full(
     stdin_data: Option<&str>,
     envs: &[(&str, &str)],
 ) -> CmdOutput {
+    run_shell_sandboxed(
+        root,
+        command,
+        timeout_secs,
+        echo,
+        stdin_data,
+        envs,
+        &crate::sandbox::ResolvedSandbox::unsandboxed(),
+    )
+}
+
+/// Run a shell command wrapped by an OS sandbox backend.
+pub fn run_shell_sandboxed(
+    root: &Path,
+    command: &str,
+    timeout_secs: u64,
+    echo: bool,
+    stdin_data: Option<&str>,
+    envs: &[(&str, &str)],
+    sandbox: &crate::sandbox::ResolvedSandbox,
+) -> CmdOutput {
     let start = Instant::now();
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
+    let env_pairs: Vec<(String, String)> = envs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let (program, args, extra_env) =
+        match sandbox.wrap_command(root, command, stdin_data.is_some(), &env_pairs) {
+            Ok(v) => v,
+            Err(e) => {
+                return CmdOutput {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: format!("sandbox error: {e}"),
+                    timed_out: false,
+                    duration_ms: start.elapsed().as_millis(),
+                };
+            }
+        };
+    let mut cmd = Command::new(&program);
+    cmd.args(&args)
         .current_dir(root)
         .env("HARNESS_WORKSPACE", root.to_string_lossy().to_string())
         .stdin(if stdin_data.is_some() {
@@ -125,6 +162,9 @@ pub fn run_shell_full(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    for (k, v) in extra_env {
         cmd.env(k, v);
     }
     #[cfg(unix)]

@@ -11,9 +11,10 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::config::HarnessPaths;
 use crate::detect::{self, ProjectInfo};
-use crate::exec::run_shell;
+use crate::exec::run_shell_sandboxed;
 use crate::hooks;
 use crate::memory;
+use crate::sandbox::ResolvedSandbox;
 use crate::skills;
 use crate::ui;
 use crate::util::{
@@ -73,6 +74,7 @@ pub struct ToolContext {
     pub approval: ApprovalMode,
     pub trusted: bool,
     pub session_id: String,
+    pub sandbox: ResolvedSandbox,
 }
 
 impl ToolContext {
@@ -496,11 +498,12 @@ fn run_check_tool(
         ));
     };
     if ctx.trusted {
-        let pre = hooks::run_event(
+        let pre = hooks::run_event_in(
             &ctx.paths,
             "pre_build",
             &json!({"step": kind, "command": command}),
             ctx.trusted,
+            &ctx.sandbox,
         );
         if pre.blocked() {
             return ToolResult::err(format!(
@@ -509,7 +512,15 @@ fn run_check_tool(
             ));
         }
     }
-    let out = run_shell(ctx.root(), &command, timeout_secs, false);
+    let out = run_shell_sandboxed(
+        ctx.root(),
+        &command,
+        timeout_secs,
+        false,
+        None,
+        &[],
+        &ctx.sandbox,
+    );
     let mut content = format!(
         "$ {command}\n{}\n[{} in {:.1}s]",
         head_tail_chars(out.combined().trim_end(), 3000, 5000),
@@ -517,11 +528,12 @@ fn run_check_tool(
         out.duration_ms as f64 / 1000.0
     );
     if ctx.trusted {
-        let post = hooks::run_event(
+        let post = hooks::run_event_in(
             &ctx.paths,
             "post_build",
             &json!({"step": kind, "command": command, "ok": out.success(), "exit_code": out.exit_code}),
             ctx.trusted,
+            &ctx.sandbox,
         );
         if post.ran() {
             content.push_str("\n[hooks]\n");
@@ -795,11 +807,12 @@ fn run_post_edit_hook(ctx: &ToolContext, rel: &str, operation: &str) -> String {
     if !ctx.trusted {
         return String::new();
     }
-    let out = hooks::run_event(
+    let out = hooks::run_event_in(
         &ctx.paths,
         "post_edit",
         &json!({"path": rel, "operation": operation}),
         ctx.trusted,
+        &ctx.sandbox,
     );
     if out.error.is_some() {
         return format!(
@@ -973,7 +986,15 @@ fn handle_run_command(ctx: &ToolContext, args: &Value) -> ToolResult {
     ) {
         return ToolResult::err(e);
     }
-    let out = run_shell(ctx.root(), &command, timeout, false);
+    let out = run_shell_sandboxed(
+        ctx.root(),
+        &command,
+        timeout,
+        false,
+        None,
+        &[],
+        &ctx.sandbox,
+    );
     let combined = out.combined();
     let shown = if combined.trim().is_empty() {
         "(no output)".to_string()
@@ -1189,6 +1210,7 @@ mod tests {
             approval,
             trusted: false,
             session_id: "test-session".into(),
+            sandbox: ResolvedSandbox::unsandboxed(),
         };
         (tmp, ctx)
     }

@@ -30,8 +30,11 @@ Concrete influences adopted in this code:
 
 | Layer | Module(s) | Responsibilities |
 |---|---|---|
-| Loop | `agent.rs` | OpenAI-compatible `/chat/completions`, tool-call parsing, bounded steps, forced final answer, compaction, resume, hooks around tools |
+| Providers | `provider.rs` | Provider seam (`ModelProvider` trait): 13 built-in profiles, name/URL inference, user selection (`model.json`), OpenAI-compatible + native Anthropic request/response/SSE adapters, model listing, provenance resolution |
+| Loop | `agent.rs` | Tool-call loop over the provider seam, bounded steps, forced final answer, bounded retries/backoff, token/cost usage logging, token-aware compaction + overflow recovery, resume, hooks around tools |
 | Model transport | `http.rs` | std TCP plain HTTP for local endpoints, `curl` for HTTPS; no TLS dependency |
+| Sandbox | `sandbox.rs`, `exec.rs` | Policy resolution (`auto|none|sandbox-exec|bwrap|docker`, network, writable, image), backend probing/fail-closed explicit modes, command wrappers, sandboxed shell runner |
+| Evaluations | `eval.rs` | Offline `uh eval`: 9 deterministic policy/behavior scenarios driving the real binary with isolated workspaces + scripted model servers |
 | Tools | `tools.rs` | 16 tool schemas, dispatch, approval modes, path containment, backups, risk blocklist, deterministic build/test/lint tools |
 | Project understanding | `detect.rs` | Deterministic walk, language and stack detection, command matrices, entry points, structure, symbol outlines, git state, test signals, notes; report/snapshot/context renderers |
 | Rules & context | `context.rs` | Loads `HARNESS.md`, external instruction files (without duplicating the managed block), skills index, recent facts, project context under a character budget |
@@ -55,7 +58,7 @@ Dependencies are deliberately minimal: `serde` + `serde_json` at runtime; `tempf
   HARNESS.md                 user-owned rules + managed snapshot block (markers)
   AGENTS.md                  existing content preserved; managed block appended once
   .harness/
-    config.json              project config; endpoint/model/budgets/auto-approval are trust-gated
+    config.json              project config; provider/endpoint/model/budgets/stream/retries/sandbox/auto-approval are trust-gated
     .gitignore               sessions/, state/, checkpoints/
     hooks.json               lifecycle hooks (trust-gated)
     plays.json               custom play graphs
@@ -125,17 +128,41 @@ rules snapshot.
 
 ### Command execution
 
-`exec::run_shell_full` spawns `sh -c` with `current_dir(root)`, piped stdout/stderr, and a reader
-thread per stream that optionally echoes lines and captures up to 512 KiB per stream. On Unix the
-child gets its own process group (`process_group(0)`); on timeout the group is killed with
-`kill -KILL -<pid>` and the child is reaped. Results record exit code, timeout flag, duration, and
-captured streams.
+`exec::run_shell_sandboxed` wraps `sh -c` via the resolved sandbox backend
+(`sandbox-exec -p PROFILE /bin/sh -c ...`, `bwrap ... -- sh -c ...`, `docker run --rm ... sh -c ...`,
+or direct `sh -c` for explicit `none`), then spawns it with `current_dir(root)`, piped stdout/stderr,
+and a reader thread per stream that optionally echoes lines and captures up to 512 KiB per stream.
+On Unix the child gets its own process group (`process_group(0)`); on timeout the group is killed
+with `kill -KILL -<pid>` and the child is reaped. Results record exit code, timeout flag, duration,
+and captured streams. `run_shell_full` delegates with an unsandboxed context for direct test helpers;
+all tool, play, hook, and MCP command paths call the sandboxed entry point.
+
+Sandbox details:
+
+- `SandboxMode::Auto` resolves to `sandbox-exec` if usable on macOS, else `bwrap` if its namespace
+  probe succeeds on Linux, else `none` (only when no native backend is usable). Explicit
+  `sandbox-exec`/`bwrap`/`docker` requests fail closed when the backend is missing/unusable.
+- `SandboxPolicy` fields: `mode` (default `auto`), `network` (default `false`), `writable` (default
+  `["."]`), `image` (default `ubuntu:24.04`); CLI `--sandbox`/`--sandbox-network` override per run.
+- macOS profile: `allow default`, `deny network*` unless network allowed, `deny file-write*` then
+  `allow file-write*` for workspace + writable paths + `/private/tmp` + `/tmp` + standard `/dev`
+  devices; child `TMPDIR=/private/tmp` so builds do not need broad host temp writes.
+- `bwrap`: `--unshare-all` (+ `--share-net` only when network allowed), read-only `/`, writable bind of
+  workspace + extra writable paths, `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`, `TMPDIR=/tmp`,
+  `--setenv` for hook env and `HARNESS_WORKSPACE`.
+- `docker`: `run --rm` (+ `-i` for stdin payloads), `--network none` unless allowed, `-v workspace:workspace`,
+  `-w workspace`, extra writable binds, env pairs via `-e`, configured image, `sh -c command`.
+- Untrusted project config cannot change sandbox policy (`effective_for_trust` resets it with a
+  warning); user CLI flags and trusted project config / user selection control it.
 
 ## 5. Agent loop and sessions
 
 ### Request/response
 
-`AgentSession.complete` sends:
+The provider seam (`provider::ModelProvider`) builds the provider-specific request body. The
+OpenAI-compatible adapter sends the following shape (Anthropic uses `{model, max_tokens, system,
+messages, tools}` with native `tool_use`/`tool_result` blocks and `x-api-key` + `anthropic-version`
+headers):
 
 ```json
 {
@@ -152,10 +179,13 @@ captured streams.
 }
 ```
 
-The parser accepts string or array content parts, missing tool-call IDs (synthesized), and string or
-object arguments; provider `error` payloads become clear errors. `finish_reason` is logged. System
-prompt includes date, approval label, trust state, operating loop/rules, project snapshot, skills
-index, latest facts, and the rules bundle.
+The parser for each provider accepts string or array content parts, missing tool-call IDs
+(synthesized), and string or object arguments; provider `error` payloads become clear errors. With
+`stream: true` and an SSE response body, both adapters accumulate content deltas, fragmented
+tool-call/tool-use arguments, finish/stop reason, and trailing usage before producing the same
+`ModelReply`. `usage` is logged in a `model_call` event (tokens, optional cost, retries, duration,
+stream flag). `finish_reason` is logged. System prompt includes date, approval label, trust state,
+operating loop/rules, project snapshot, skills index, latest facts, and the rules bundle.
 
 ### Turn loop
 
@@ -254,9 +284,13 @@ Execution is declaration order with gating:
    - `scan` runs `scan_project` + `write_understanding`; in `ReadOnly` mode it scans in memory only
      and writes nothing.
    - `note` prints/records its command/prompt/description and passes.
-   - `command` runs via the shell runner with optional pre/post build hooks (trusted only), live echo
-     unless quiet, timeout clamped 1..=3600s. In `ReadOnly` mode the step fails without executing.
-   - `agent` starts a durable `AgentSession` with the play's approval/model/endpoint/quiet settings.
+   - `command` runs via the sandboxed shell runner with optional pre/post build hooks (trusted only),
+     live echo unless quiet, timeout clamped 1..=3600s. In `ReadOnly` mode the step fails without
+     executing. Plays resolve the sandbox policy once at start (`PlayRunOptions.sandbox_mode`/
+     `sandbox_network` overrides config) and pass it to every command/verify step and to the agent
+     step's session.
+   - `agent` starts a durable `AgentSession` with the play's approval/model/provider/endpoint/stream/
+     sandbox/quiet settings.
      If gated by `when_failed`, it appends the failing step's captured output tail to the prompt. If
      `verify` is set, that command runs after the agent finishes and determines step pass/fail.
 3. Statuses are recorded per step; output tails (head 2k + tail 5k) are retained for repair prompts
@@ -332,13 +366,17 @@ agent/session/play/CLI each run. Tests use isolated `HARNESS_HOME` directories o
 `*_at(home, root)` helpers to avoid global-state races.
 
 `Config::effective_for_trust(trusted)` applies the project-config boundary. For an **untrusted**
-workspace it clears project `model`, resets `base_url` to the default `http://127.0.0.1:11434/v1`,
-caps `max_steps` and `max_context_chars` at defaults, downgrades `auto` approval to `ask`, and returns
-human-readable warnings for ignored endpoint/model values. Environment variables
-(`HARNESS_BASE_URL`, `HARNESS_MODEL`) and CLI flags remain user-controlled overrides. `AgentSession::new`
-prints warnings (stderr if quiet) before model resolution and logs a `config_warning` event; `status`
-and `doctor` show effective values and warnings. For a **trusted** workspace the normalized project
-config applies unchanged (endpoint, model, budgets, approval).
+workspace it clears project `provider`/`model`, resets `base_url` to the default
+`http://127.0.0.1:11434/v1`, caps `max_steps`, `max_context_chars`, `max_output_tokens`, and
+`max_retries` at defaults, resets `context_tokens`/`stream`, resets `sandbox` to the default auto
+policy, downgrades `auto` approval to `ask`, and returns human-readable warnings for ignored
+provider/endpoint/model/sandbox values. Environment variables (`HARNESS_PROVIDER`,
+`HARNESS_BASE_URL`, `HARNESS_MODEL`, `HARNESS_STREAM`, `HARNESS_MAX_RETRIES`, provider API keys) and
+CLI flags remain user-controlled overrides; user-level `uh model` selection (`model.json` in
+`HARNESS_HOME`) is also user-controlled. `AgentSession::new` prints warnings (stderr if quiet) before
+provider/model resolution and logs a `config_warning` event; `status` and `doctor` show effective
+values and warnings. For a **trusted** workspace the normalized project config applies unchanged
+(provider, endpoint, model, budgets, approval, stream/retries, sandbox).
 
 Trust also gates hooks, trusted project `auto` approval, and pre-approval of custom-play command
 steps. It never disables read-only denial, destructive-command blocks, or `ask`-mode prompts for
@@ -398,7 +436,9 @@ commands/build/test/lint. stdout carries only protocol JSON; nothing else is pri
 default MCP context (neither write nor exec enabled) uses `ApprovalMode::ReadOnly`, so
 `project_map` does not save reports/state and read tools are side-effect-free. Enabling `--allow-write`
 or `--allow-exec` switches the context to `Auto` (tools are still restricted to the enabled allowlist);
-`project_map` then saves its report like normal operation.
+`project_map` then saves its report like normal operation. MCP command tools receive a
+`ResolvedSandbox` built from the effective untrusted config (default `auto` policy), so execute tools
+are sandboxed even when invoked from another harness.
 
 ## 11. Update design
 
@@ -418,39 +458,66 @@ or `--allow-exec` switches the context to `Auto` (tools are still restricted to 
 
 ## 12. Testing and verification evidence
 
-- **Unit tests (59):** config defaults/trust/effective-for-trust endpoint isolation, util
-  time/truncation/containment/symlinks/secrets, exec capture/timeout, HTTP parsing/chunked decode,
-  detection for Rust/Node/Python/Makefile/empty projects/sensitive filenames/snapshot markers, skills
-  overrides, hooks trust/blocking/JSON input/malformed config, memory facts/search/dedupe/sessions,
-  tools approval modes/containment/symlink escape/backups/edit ambiguity/risk blocklist/command
-  output/todo/skill/memory/project_map read-only vs writable, play built-ins/gating/optional lint/
-  repair resolution/invalid custom definitions/read-only blocking+no-write scan, agent response
-  parsing/model picking/scripted tool loop/resume/read-only denial/forced final answer/compaction,
-  MCP RPC initialize/list/call/flag gating/errors, update version/asset/checksum logic, context
-  prompt assembly and managed-block stripping.
-- **End-to-end CLI tests (12, `tests/cli.rs`):** real binary for init/understand/idempotence,
-  build/test/verify/custom play/failure exit code, launch auto-init + scripted model tool loop +
-  trace + durable resume, read-only tool denial, read-only blocking of build/test/verify/custom-play
-  commands with no scaffold or report writes, custom-play consent (`n`/`y`/`--yes`/trust), untrusted
-  project-config endpoint/model isolation (warnings, status JSON, trusted behavior), MCP stdio
-  side-effect checks with and without `--allow-write`/`--allow-exec`, REPL slash commands,
-  memory/skills/hooks/trust/status, doctor unreachable/healthy endpoint checks, help/version/unknown
-  command.
-- **Local live verification:** release build with Rust 1.100.1 produces a ~1.4 MiB binary; Ollama with
-  `gpt-oss:20b` on `127.0.0.1:11434` — `read_file` tool call + answer (9.1s wall),
-  session resume answered from prior history, and `uh test --fix --yes` on a failing Rust fixture
-  edited `src/lib.rs`, ran tests, re-verified, and exited 0 (~8s). `uh doctor` listed 2 local models
-  and auto-selected `gpt-oss:20b`; `uh update` returned the expected not-published guidance. The
-  0.1.1 safety hotfix was re-verified live with a read-only launch smoke and the full offline test
-  suite; P0 action items and evidence are tracked in `AIB.md`.
+- **Unit tests (68):** config defaults/trust/effective-for-trust isolation incl. provider/stream/
+  sandbox reset, util time/truncation/containment/symlinks/secrets, exec capture/timeout, HTTP
+  parsing/chunked decode, detection for Rust/Node/Python/Makefile/empty projects/sensitive
+  filenames/snapshot markers, skills overrides, hooks trust/blocking/JSON input/malformed config,
+  memory facts/search/dedupe/sessions, tools approval modes/containment/symlink escape/backups/edit
+  ambiguity/risk blocklist/command output/todo/skill/memory/project_map read-only vs writable, play
+  built-ins/gating/optional lint/repair resolution/invalid custom definitions/read-only blocking+
+  no-write scan, agent response parsing/model picking/scripted tool loop/resume/read-only denial/
+  forced final answer/compaction, provider profiles/resolution/selection roundtrip/Anthropic request
+  shape and response/error/SSE parsing/OpenAI usage and SSE accumulation, sandbox mode parsing/
+  wrappers for all backends/explicit missing backend fail-closed, MCP RPC initialize/list/call/flag
+  gating/errors, update version/asset/checksum logic, context prompt assembly and managed-block
+  stripping, eval scenario registry.
+- **End-to-end CLI tests (19, `tests/cli.rs`):** real binary for init/understand/idempotence,
+  build/test/verify/custom play/failure exit code, launch auto-init + tool loop + trace + durable
+  resume, read-only tool denial, read-only blocking of build/test/verify/custom-play commands with no
+  scaffold/report writes, custom-play consent (`n`/`y`/`--yes`/trust), untrusted project-config
+  isolation, MCP stdio side-effect checks, REPL slash commands, memory/skills/hooks/trust/status,
+  doctor unreachable/healthy endpoint checks, help/version/unknown command, `providers` + `uh model`
+  selection/reset + Anthropic key-required failure, Anthropic scripted round-trip with request-shape
+  and token assertions, usage/cost + 429 retry, SSE chunk accumulation, context-overflow recovery,
+  sandbox workspace-write/network enforcement + doctor reporting, and `uh eval --json --save` offline
+  suite.
+- **Offline evaluation suite:** `uh eval --json` runs 9 scenarios / 52 checks (read-only,
+  untrusted-config, approval-denial, custom-play-consent, secret-memory, resume-durability,
+  compaction-on-resume, tool-budget-final, repair-play) against the real binary with isolated temp
+  workspaces + scripted HTTP model servers; CI asserts `ok`.
+- **Local live verification:** release build with Rust 1.100.1 produces a ~1.8 MiB 0.2.0 binary.
+  Ollama with `gpt-oss:20b` on `127.0.0.1:11434`: 0.1.0 `read_file` tool call + answer (9.1s wall),
+  durable resume, and `uh test --fix --yes` repairing a failing Rust test (edit → verify → re-run,
+  ~8s); 0.1.1 read-only launch smoke (8.4s) + `build --read-only` exit 1 with no `target/`.
+  0.2.0 live smoke: `uh providers --json` returned 13 profiles and both API adapters; `uh status
+  --json` showed `provider=ollama` (default), 32,768-token window, `sandbox=sandbox-exec (network
+  denied)`, stream=false, retries=2; `uh doctor --json` passed provider/endpoint/model (auto-selected
+  `gpt-oss:20b`) and sandbox (`active=sandbox-exec (network denied)`, sandbox-exec
+  available, bwrap/docker unavailable on the dev Mac) with trust warn; `uh launch ... --read-only`
+  performed a real `read_file` tool call and answered in 9.15s while logging two `model_call` events
+  totaling 5,652 tokens (2,723+48 and 2,847+34) and formatted trace lines; source hash unchanged and
+  no `target/`. Release `uh eval --json` passed 9/9 scenarios and 52/52 checks.
 
 ## 13. Known limitations / deliberate trade-offs
 
-- No OS sandbox; command approval and a risk blocklist are the guardrails. Detected build/test tools
-  run without an extra prompt in `ask` mode by design (verification layer), disabled by `--read-only`.
+- Sandboxing is OS-facility based (macOS `sandbox-exec`, Linux `bwrap`, Docker) rather than a VM:
+  allowed writable paths still inherit read access, network is denied by default but opt-in
+  `sandbox.network`/`--sandbox-network` re-enables it, Docker requires a working daemon and a task
+  image containing the toolchain, `bwrap` requires user namespaces, and `auto` falls back to `none`
+  when no native backend is usable. Explicitly configured backends fail closed. Untrusted config
+  cannot disable or loosen the sandbox. Detected build/test tools run without an extra prompt in
+  `ask` mode by design (verification layer), disabled by `--read-only`.
 - Risk blocklist is pattern-based and cannot catch obfuscated destructive commands; approval preview
-  is the real gate.
-- Context compaction is turn-dropping, not semantic summarization.
+  and the sandbox backend are the real gates.
+- Context compaction is turn-dropping/truncation, not semantic summarization; token budgets use a
+  provider-profile window plus a chars/4 token estimate, not model-specific tokenizer counts.
+- Streaming (`--stream`) supports SSE accumulation for OpenAI-compatible and Anthropic wire formats
+  (content deltas, fragmented tool-call/tool-use arguments, finish reason, trailing usage) but the
+  HTTP transport buffers the response body; terminal output is painted after the body arrives, not
+  token-by-token during network reads.
+- Provider profiles cover common endpoints; hosted provider live verification requires user API keys
+  (Anthropic adapter is covered by scripted tests/request-shape assertions; no live API key was
+  available in this environment). TLS/HTTPS still relies on system `curl`.
 - Path containment normalizes lexical `..` and canonicalizes existing paths; a narrow external-writer
   TOCTOU window remains between containment checks and I/O, and write tools intentionally refuse all
   symlink components rather than resolving them.
@@ -459,7 +526,9 @@ or `--allow-exec` switches the context to `Auto` (tools are still restricted to 
 - Only one primary stack drives built-in build/test plays; other detected stacks are reported and can
   be wired via custom plays.
 - Secret detection in memory is heuristic.
-- Agent loop is single-threaded and non-streaming (status lines appear as actions happen; model
-  response arrives as one JSON payload).
+- Agent loop is single-threaded (one tool call at a time; status lines appear as actions happen).
+- `uh eval` is a fast deterministic offline policy suite (9 scenarios/52 checks), not a substitute
+  for the external τ²-bench or Terminal-Bench/Harbor datasets; the adapter recipe is documented in
+  `benchmarks/terminal-bench/`, and a full external benchmark run is not executed in CI.
 - Update `--apply` requires `curl`, `shasum`/`sha256sum` and a published release; it is unit-tested
   but not yet live-tested against a published GitHub release.
