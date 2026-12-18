@@ -189,9 +189,9 @@ impl ResolvedSandbox {
             SandboxMode::None => Ok(("sh".into(), vec!["-c".into(), command.into()], Vec::new())),
             SandboxMode::Auto => Err("unresolved auto sandbox backend".to_string()),
             SandboxMode::SandboxExec => {
-                if !Path::new("/usr/bin/sandbox-exec").is_file() {
-                    return Err("sandbox-exec backend is not available on this system".to_string());
-                }
+                // Resolution/probing (`ResolvedSandbox::resolve`) fails closed when this
+                // backend is unavailable; wrapping itself is platform-independent so
+                // wrapper construction can be unit-tested on any host.
                 let profile = sandbox_exec_profile(&root, &self.writable, self.network);
                 let tmpdir = if Path::new("/private/tmp").is_dir() {
                     "/private/tmp"
