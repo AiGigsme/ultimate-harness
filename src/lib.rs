@@ -1,0 +1,25 @@
+//! Ultimate Harness: a universal, plug-and-play agent harness.
+//!
+//! The harness wraps any model with durable sessions, layered memory, rules,
+//! skills, hooks, deterministic play graphs, guarded tools, verification, and
+//! observability. See `docs/ARCHITECTURE.md` for the layer map.
+
+pub mod agent;
+pub mod cli;
+pub mod config;
+pub mod context;
+pub mod detect;
+pub mod exec;
+pub mod hooks;
+pub mod http;
+pub mod init;
+pub mod mcp;
+pub mod memory;
+pub mod plays;
+pub mod skills;
+pub mod tools;
+pub mod ui;
+pub mod update;
+pub mod util;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

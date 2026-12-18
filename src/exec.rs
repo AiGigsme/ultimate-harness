@@ -1,0 +1,217 @@
+//! Shell command execution with captured + optional streamed output, output
+//! caps, and a hard timeout that kills the child process group on Unix.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const CAPTURE_CAP: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct CmdOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub duration_ms: u128,
+}
+
+impl CmdOutput {
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.exit_code == Some(0)
+    }
+
+    /// Combined output, with stderr emphasized when stdout is empty.
+    pub fn combined(&self) -> String {
+        match (self.stdout.trim().is_empty(), self.stderr.trim().is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => self.stdout.clone(),
+            (true, false) => self.stderr.clone(),
+            (false, false) => format!("{}\n{}", self.stdout.trim_end(), self.stderr.trim_end()),
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.timed_out {
+            format!("timed out after {:.1}s", self.duration_ms as f64 / 1000.0)
+        } else {
+            match self.exit_code {
+                Some(c) => format!("exit {c}"),
+                None => "terminated by signal".to_string(),
+            }
+        }
+    }
+}
+
+fn drain<R: Read + Send + 'static>(reader: R, echo: bool, to_stderr: bool) -> JoinHandle<String> {
+    thread::spawn(move || {
+        let mut buf = BufReader::new(reader);
+        let mut line = Vec::new();
+        let mut out = String::new();
+        loop {
+            line.clear();
+            match buf.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let s = String::from_utf8_lossy(&line);
+                    if echo {
+                        if to_stderr {
+                            let mut h = std::io::stderr().lock();
+                            let _ = h.write_all(s.as_bytes());
+                            let _ = h.flush();
+                        } else {
+                            let mut h = std::io::stdout().lock();
+                            let _ = h.write_all(s.as_bytes());
+                            let _ = h.flush();
+                        }
+                    }
+                    if out.len() < CAPTURE_CAP {
+                        out.push_str(&s);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    })
+}
+
+#[cfg(unix)]
+fn kill_group(child: &mut std::process::Child) {
+    if let Some(pid) = Some(child.id()) {
+        // Negative PID targets the whole process group (created via process_group(0)).
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+}
+
+/// Run a shell command in `root`. `timeout_secs` is clamped to at least 1s.
+pub fn run_shell(root: &Path, command: &str, timeout_secs: u64, echo: bool) -> CmdOutput {
+    run_shell_full(root, command, timeout_secs, echo, None, &[])
+}
+
+/// Like `run_shell`, optionally feeding stdin and extra environment variables.
+pub fn run_shell_full(
+    root: &Path,
+    command: &str,
+    timeout_secs: u64,
+    echo: bool,
+    stdin_data: Option<&str>,
+    envs: &[(&str, &str)],
+) -> CmdOutput {
+    let start = Instant::now();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(root)
+        .env("HARNESS_WORKSPACE", root.to_string_lossy().to_string())
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return CmdOutput {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: format!("failed to spawn shell: {e}"),
+                timed_out: false,
+                duration_ms: start.elapsed().as_millis(),
+            };
+        }
+    };
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data.as_bytes());
+        }
+    }
+    let out_handle = child.stdout.take().map(|r| drain(r, echo, false));
+    let err_handle = child.stderr.take().map(|r| drain(r, echo, true));
+
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let mut timed_out = false;
+    let mut exit_code = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_group(&mut child);
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    CmdOutput {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        duration_ms: start.elapsed().as_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captures_and_echo_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_shell(
+            tmp.path(),
+            "printf hello; printf oops >&2; exit 3",
+            5,
+            false,
+        );
+        assert_eq!(out.exit_code, Some(3));
+        assert_eq!(out.stdout, "hello");
+        assert_eq!(out.stderr, "oops");
+        assert!(!out.success());
+        assert!(!out.timed_out);
+    }
+
+    #[test]
+    fn timeout_kills_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_shell(tmp.path(), "sleep 5", 1, false);
+        assert!(out.timed_out);
+        assert!(out.duration_ms < 4500);
+    }
+}

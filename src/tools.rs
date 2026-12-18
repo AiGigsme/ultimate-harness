@@ -1,0 +1,1394 @@
+//! Tool registry and guarded execution pipeline.
+//!
+//! Pipeline: approval mode -> risk/containment checks -> (agent hooks) ->
+//! implementation -> result. File mutations are workspace-contained, reject
+//! symlinks, and keep a last-write backup under .harness/checkpoints/<session>/.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::config::HarnessPaths;
+use crate::detect::{self, ProjectInfo};
+use crate::exec::run_shell;
+use crate::hooks;
+use crate::memory;
+use crate::skills;
+use crate::ui;
+use crate::util::{
+    head_tail_chars, rel_display, resolve_existing_dir, resolve_existing_file, resolve_for_write,
+    run_git, tail_chars, truncate_chars, write_atomic,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalMode {
+    Ask,
+    Auto,
+    ReadOnly,
+}
+
+impl ApprovalMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "yes" | "allow" | "yolo" => ApprovalMode::Auto,
+            "read-only" | "readonly" | "plan" | "deny" => ApprovalMode::ReadOnly,
+            _ => ApprovalMode::Ask,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::Auto => "auto",
+            ApprovalMode::ReadOnly => "read-only",
+        }
+    }
+}
+
+/// Combine CLI flags, config, and workspace trust into the effective mode.
+/// An untrusted project config may tighten approvals but never loosen them.
+pub fn effective_approval(
+    config_value: &str,
+    trusted: bool,
+    yes: bool,
+    read_only: bool,
+) -> ApprovalMode {
+    if read_only {
+        return ApprovalMode::ReadOnly;
+    }
+    if yes {
+        return ApprovalMode::Auto;
+    }
+    let configured = ApprovalMode::parse(config_value);
+    if configured == ApprovalMode::Auto && !trusted {
+        return ApprovalMode::Ask;
+    }
+    configured
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolContext {
+    pub paths: HarnessPaths,
+    pub approval: ApprovalMode,
+    pub trusted: bool,
+    pub session_id: String,
+}
+
+impl ToolContext {
+    pub fn root(&self) -> &Path {
+        &self.paths.root
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TodoItem {
+    pub text: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolResult {
+    pub content: String,
+    pub is_error: bool,
+    pub todo_items: Option<Vec<TodoItem>>,
+    pub mutated: bool,
+}
+
+impl ToolResult {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            todo_items: None,
+            mutated: false,
+        }
+    }
+
+    pub fn err(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+            todo_items: None,
+            mutated: false,
+        }
+    }
+
+    pub fn mutated(mut self) -> Self {
+        self.mutated = true;
+        self
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+fn def(name: &str, description: &str, input_schema: Value) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description: description.to_string(),
+        input_schema,
+    }
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+/// Complete tool registry (used by the agent and MCP server).
+pub fn tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        def(
+            "project_map",
+            "Refresh the deterministic project scan (languages, stacks, build/test commands, entrypoints, symbols, git state) and return a compact map.",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "list_files",
+            "List workspace files under a directory, respecting ignored build/vendor directories.",
+            obj(
+                json!({
+                    "path": {"type": "string", "description": "Workspace-relative directory (default '.')"},
+                    "depth": {"type": "integer", "description": "Maximum recursion depth (default 3, max 8)"},
+                    "max_entries": {"type": "integer", "description": "Maximum entries to return (default 300, max 1000)"}
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "read_file",
+            "Read a workspace text file with 1-based line numbers. Defaults to the first 400 lines; use start_line/end_line to page.",
+            obj(
+                json!({
+                    "path": {"type": "string", "description": "Workspace-relative file path"},
+                    "start_line": {"type": "integer", "description": "First line to return (1-based, default 1)"},
+                    "end_line": {"type": "integer", "description": "Last line to return (inclusive, max 800 lines per call)"}
+                }),
+                &["path"],
+            ),
+        ),
+        def(
+            "search_files",
+            "Literal text search across workspace files. Returns path:line: matching line, up to a cap.",
+            obj(
+                json!({
+                    "query": {"type": "string", "description": "Literal text to search for (non-empty)"},
+                    "path": {"type": "string", "description": "Optional workspace-relative directory or file to limit search"},
+                    "case_sensitive": {"type": "boolean", "description": "Match case exactly (default false)"},
+                    "max_results": {"type": "integer", "description": "Maximum matching lines (default 80, max 200)"}
+                }),
+                &["query"],
+            ),
+        ),
+        def(
+            "write_file",
+            "Create or overwrite a workspace file with full content. Requires approval unless --yes. Keeps a backup of existing files.",
+            obj(
+                json!({
+                    "path": {"type": "string", "description": "Workspace-relative file path"},
+                    "content": {"type": "string", "description": "Complete new file content"},
+                    "reason": {"type": "string", "description": "Short reason for the change"}
+                }),
+                &["path", "content"],
+            ),
+        ),
+        def(
+            "edit_file",
+            "Replace exact text in an existing workspace file. `old` must match uniquely unless replace_all is true. Requires approval unless --yes. Keeps a backup.",
+            obj(
+                json!({
+                    "path": {"type": "string", "description": "Workspace-relative file path"},
+                    "old": {"type": "string", "description": "Exact existing text to replace"},
+                    "new": {"type": "string", "description": "Replacement text"},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"},
+                    "reason": {"type": "string", "description": "Short reason for the change"}
+                }),
+                &["path", "old", "new"],
+            ),
+        ),
+        def(
+            "run_command",
+            "Run a shell command in the workspace root. Always needs human approval (unless --yes); destructive patterns are denied outright. Prefer run_build/run_test/run_lint.",
+            obj(
+                json!({
+                    "command": {"type": "string", "description": "Shell command executed with `sh -c`"},
+                    "timeout_secs": {"type": "integer", "description": "Timeout in seconds (default 120, max 600)"}
+                }),
+                &["command"],
+            ),
+        ),
+        def(
+            "run_build",
+            "Run the detected build command for the primary stack and return its exit status and output.",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "run_test",
+            "Run the detected test command for the primary stack and return its exit status and output.",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "run_lint",
+            "Run the detected lint command for the primary stack, if one is configured.",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "git_status",
+            "Show short git status (branch and changed files) for the workspace.",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "git_diff",
+            "Show the git diff for the workspace or one workspace-relative file (unified context, capped).",
+            obj(
+                json!({
+                    "path": {"type": "string", "description": "Optional workspace-relative file path"},
+                    "staged": {"type": "boolean", "description": "Show staged changes instead of unstaged (default false)"}
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "remember",
+            "Save a durable project fact or correction to project memory. Never store secrets.",
+            obj(
+                json!({
+                    "text": {"type": "string", "description": "Concise durable fact (max 4000 chars)"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional lowercase tags"}
+                }),
+                &["text"],
+            ),
+        ),
+        def(
+            "recall",
+            "Search project memory for relevant durable facts. Empty query returns the most recent facts.",
+            obj(
+                json!({
+                    "query": {"type": "string", "description": "Search terms (optional)"},
+                    "limit": {"type": "integer", "description": "Maximum facts (default 6, max 20)"}
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "todo_write",
+            "Replace the session todo list. Use for multi-step tasks; statuses are pending, in_progress, or done.",
+            obj(
+                json!({
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done"]}
+                            },
+                            "required": ["text", "status"],
+                            "additionalProperties": false
+                        }
+                    }
+                }),
+                &["items"],
+            ),
+        ),
+        def(
+            "load_skill",
+            "Load the full instructions for a named skill listed in the system prompt's skills index.",
+            obj(
+                json!({"name": {"type": "string", "description": "Skill name, e.g. plan, debug, verify, review, project"}}),
+                &["name"],
+            ),
+        ),
+    ]
+}
+
+/// Tools safe to expose over MCP by default (read-only + deterministic scan).
+pub fn mcp_read_tools() -> Vec<&'static str> {
+    vec![
+        "project_map",
+        "list_files",
+        "read_file",
+        "search_files",
+        "git_status",
+        "git_diff",
+        "recall",
+        "load_skill",
+    ]
+}
+
+pub fn mcp_write_tools() -> Vec<&'static str> {
+    vec!["write_file", "edit_file", "remember"]
+}
+
+pub fn mcp_exec_tools() -> Vec<&'static str> {
+    vec!["run_command", "run_build", "run_test", "run_lint"]
+}
+
+fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("missing or invalid string argument `{key}`"))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str())
+}
+
+fn opt_usize(args: &Value, key: &str) -> Option<usize> {
+    args.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
+}
+
+fn opt_bool(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(|v| v.as_bool())
+}
+
+fn root_canon(ctx: &ToolContext) -> Result<PathBuf, String> {
+    fs::canonicalize(ctx.root()).map_err(|e| format!("cannot open workspace: {e}"))
+}
+
+fn approve(ctx: &ToolContext, action: &str, detail: &str, deny_reason: &str) -> Result<(), String> {
+    match ctx.approval {
+        ApprovalMode::Auto => Ok(()),
+        ApprovalMode::ReadOnly => Err(format!("{deny_reason} (approval mode is read-only)")),
+        ApprovalMode::Ask => {
+            ui::warn(&format!("Approval required: {action}"));
+            if !detail.trim().is_empty() {
+                println!("{}", ui::dim(&truncate_chars(detail.trim(), 2500)));
+            }
+            if ui::confirm(&format!("Allow {action}?")) {
+                Ok(())
+            } else {
+                Err(format!("User denied {action}"))
+            }
+        }
+    }
+}
+
+fn backup_before_write(ctx: &ToolContext, abs: &Path, rel: &str) -> Result<Option<String>, String> {
+    if !abs.is_file() {
+        return Ok(None);
+    }
+    let session = if ctx.session_id.is_empty() {
+        "default"
+    } else {
+        &ctx.session_id
+    };
+    let backup = ctx.paths.checkpoints.join(session).join(rel);
+    let bytes = fs::read(abs).map_err(|e| format!("read existing file for backup: {e}"))?;
+    write_atomic(&backup, &bytes)?;
+    Ok(Some(rel_display(&ctx.paths.root, &backup)))
+}
+
+fn safe_relative_subpath(input: &str) -> Result<String, String> {
+    let p = Path::new(input);
+    if p.is_absolute() {
+        return Err("path must be workspace-relative".to_string());
+    }
+    for c in p.components() {
+        match c {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            _ => return Err(format!("path must stay inside the workspace: {input}")),
+        }
+    }
+    Ok(input.to_string())
+}
+
+/// Reject unambiguously destructive shell commands before any approval prompt.
+pub fn command_risk(command: &str) -> Result<(), String> {
+    let c = command.to_ascii_lowercase();
+    let compact: String = c.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let denied: &[(&str, &str)] = &[
+        ("rm -rf /", "recursive delete of the filesystem root"),
+        ("rm -fr /", "recursive delete of the filesystem root"),
+        ("rm -rf /*", "recursive delete of the filesystem root"),
+        ("rm -rf ~", "recursive delete of the home directory"),
+        ("rm -rf $home", "recursive delete of the home directory"),
+        ("mkfs", "filesystem formatting"),
+        ("diskutil erase", "disk erasure"),
+        ("dd if=", "raw block-device write (dd)"),
+        (":(){", "fork bomb pattern"),
+        ("chmod -r 777 /", "recursive permission change on root"),
+        ("shutdown", "system shutdown"),
+        ("reboot", "system reboot"),
+        ("poweroff", "system power-off"),
+        ("halt", "system halt"),
+        ("kill -9 -1", "killing all processes"),
+        ("> /dev/sd", "writing directly to a block device"),
+        ("mv /*", "moving the filesystem root"),
+    ];
+    for (pat, why) in denied {
+        let pat_compact: String = pat.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if compact.contains(&pat_compact) {
+            return Err(format!(
+                "refused destructive command ({why}): matches `{pat}`"
+            ));
+        }
+    }
+    let tokens: Vec<&str> = c.split_whitespace().collect();
+    if tokens.first() == Some(&"sudo") || compact.contains(";sudo") || compact.contains("&&sudo") {
+        return Err("refused command: privilege escalation via sudo is not allowed".to_string());
+    }
+    if compact.contains("rm-rf/") || compact.contains("rm-fr/") {
+        return Err("refused destructive command: recursive delete at absolute root".to_string());
+    }
+    Ok(())
+}
+
+fn render_todos(items: &[TodoItem]) -> String {
+    if items.is_empty() {
+        return "Todo list cleared.".to_string();
+    }
+    items
+        .iter()
+        .map(|t| {
+            let mark = match t.status.as_str() {
+                "done" => "[x]",
+                "in_progress" => "[~]",
+                _ => "[ ]",
+            };
+            format!("{mark} {}", t.text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn log_todos(ctx: &ToolContext, items: &[TodoItem]) {
+    let _ = memory::log_event(
+        &ctx.paths,
+        &ctx.session_id,
+        json!({"type": "todo", "items": items}),
+    );
+}
+
+fn run_check_tool(
+    ctx: &ToolContext,
+    kind: &str,
+    label: &str,
+    pick: fn(&ProjectInfo) -> Option<String>,
+    timeout_secs: u64,
+) -> ToolResult {
+    if ctx.approval == ApprovalMode::ReadOnly {
+        return ToolResult::err(format!("{label} is disabled in read-only mode"));
+    }
+    let info = match detect::scan_project(ctx.root()) {
+        Ok(i) => i,
+        Err(e) => return ToolResult::err(e),
+    };
+    let Some(primary) = info.primary() else {
+        return ToolResult::err(format!(
+            "{label}: no recognized build manifest / primary stack; add a custom play in .harness/plays.json"
+        ));
+    };
+    let Some(command) = pick(&info) else {
+        return ToolResult::err(format!(
+            "{label}: no {kind} command detected for stack `{}`",
+            primary.kind
+        ));
+    };
+    if ctx.trusted {
+        let pre = hooks::run_event(
+            &ctx.paths,
+            "pre_build",
+            &json!({"step": kind, "command": command}),
+            ctx.trusted,
+        );
+        if pre.blocked() {
+            return ToolResult::err(format!(
+                "pre_build hook blocked {label}:\n{}",
+                pre.format_results()
+            ));
+        }
+    }
+    let out = run_shell(ctx.root(), &command, timeout_secs, false);
+    let mut content = format!(
+        "$ {command}\n{}\n[{} in {:.1}s]",
+        head_tail_chars(out.combined().trim_end(), 3000, 5000),
+        out.summary_line(),
+        out.duration_ms as f64 / 1000.0
+    );
+    if ctx.trusted {
+        let post = hooks::run_event(
+            &ctx.paths,
+            "post_build",
+            &json!({"step": kind, "command": command, "ok": out.success(), "exit_code": out.exit_code}),
+            ctx.trusted,
+        );
+        if post.ran() {
+            content.push_str("\n[hooks]\n");
+            content.push_str(&post.format_results());
+        }
+    }
+    if out.success() {
+        ToolResult::ok(format!("{label} passed.\n{content}"))
+    } else {
+        ToolResult::err(format!("{label} failed.\n{content}"))
+    }
+}
+
+fn handle_project_map(ctx: &ToolContext) -> ToolResult {
+    match detect::scan_project(ctx.root()) {
+        Ok(info) => {
+            let _ = detect::write_understanding(&ctx.paths, &info);
+            ToolResult::ok(format!(
+                "{}\n\nFull report saved to .harness/UNDERSTANDING.md",
+                detect::render_context(&info)
+            ))
+        }
+        Err(e) => ToolResult::err(e),
+    }
+}
+
+fn list_walk(
+    root_canon: &Path,
+    dir: &Path,
+    level: usize,
+    max_depth: usize,
+    out: &mut Vec<String>,
+    cap: usize,
+) {
+    if out.len() >= cap || level > max_depth {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if out.len() >= cap {
+            break;
+        }
+        let Ok(ft) = e.file_type() else { continue };
+        let name = e.file_name().to_string_lossy().to_string();
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = e.path();
+        let rel = rel_display(root_canon, &path);
+        if ft.is_dir() {
+            if crate::util::is_ignored_dir(&name) {
+                continue;
+            }
+            out.push(format!("{rel}/"));
+            if level < max_depth {
+                list_walk(root_canon, &path, level + 1, max_depth, out, cap);
+            }
+        } else if ft.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
+fn handle_list_files(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let root_canon = match root_canon(ctx) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::err(e),
+    };
+    let rel_in = opt_str(args, "path").unwrap_or(".");
+    let base = match resolve_existing_dir(ctx.root(), &root_canon, rel_in) {
+        Ok((p, _)) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    let depth = opt_usize(args, "depth").unwrap_or(3).clamp(1, 8);
+    let cap = opt_usize(args, "max_entries").unwrap_or(300).clamp(1, 1000);
+    let mut out = Vec::new();
+    list_walk(&root_canon, &base, 1, depth, &mut out, cap + 1);
+    let truncated = out.len() > cap;
+    out.truncate(cap);
+    let mut text = if out.is_empty() {
+        "(empty directory)".to_string()
+    } else {
+        out.join("\n")
+    };
+    if truncated {
+        text.push_str(&format!("\n… [truncated at {cap} entries]"));
+    }
+    ToolResult::ok(text)
+}
+
+fn handle_read_file(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let path_in = match require_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    let root_canon = match root_canon(ctx) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::err(e),
+    };
+    let (abs, rel) = match resolve_existing_file(ctx.root(), &root_canon, path_in) {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(e),
+    };
+    let bytes = match fs::read(&abs) {
+        Ok(b) => b,
+        Err(e) => return ToolResult::err(format!("read {rel}: {e}")),
+    };
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        return ToolResult::err(format!(
+            "{rel} looks like a binary file (contains NUL bytes); not reading as text"
+        ));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return ToolResult::ok(format!("{rel} (empty file)"));
+    }
+    let start = opt_usize(args, "start_line").unwrap_or(1).max(1);
+    if start > total {
+        return ToolResult::err(format!(
+            "start_line {start} is beyond end of file (total {total} lines)"
+        ));
+    }
+    let end_req = opt_usize(args, "end_line").unwrap_or(start + 399);
+    let end = end_req.max(start).min(start + 799).min(total);
+    let mut out = format!("{rel} (lines {start}-{end} of {total})\n");
+    for (idx, line) in lines.iter().enumerate().take(end).skip(start - 1) {
+        out.push_str(&format!("{:>5} | {}\n", idx + 1, line));
+    }
+    if end < total {
+        out.push_str(&format!(
+            "… {} more line(s); continue with start_line={}\n",
+            total - end,
+            end + 1
+        ));
+    }
+    ToolResult::ok(truncate_chars(&out, 45_000))
+}
+
+fn collect_files(base: &Path, out: &mut Vec<PathBuf>, cap: usize) {
+    if out.len() >= cap {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(base) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if out.len() >= cap {
+            break;
+        }
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if ft.is_dir() {
+            if crate::util::is_ignored_dir(&name) {
+                continue;
+            }
+            collect_files(&e.path(), out, cap);
+        } else if ft.is_file() {
+            out.push(e.path());
+        }
+    }
+}
+
+fn handle_search_files(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let query = match require_str(args, "query") {
+        Ok(q) if !q.trim().is_empty() => q.to_string(),
+        Ok(_) => return ToolResult::err("query must not be empty"),
+        Err(e) => return ToolResult::err(e),
+    };
+    let root_canon = match root_canon(ctx) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::err(e),
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    let path_in = opt_str(args, "path");
+    match path_in {
+        Some(p) => {
+            let joined = root_canon.join(p);
+            if joined.is_file() {
+                if let Ok((abs, _)) = resolve_existing_file(ctx.root(), &root_canon, p) {
+                    files.push(abs);
+                } else {
+                    return ToolResult::err(format!(
+                        "path is not an accessible workspace file: {p}"
+                    ));
+                }
+            } else if let Ok((base, _)) = resolve_existing_dir(ctx.root(), &root_canon, p) {
+                collect_files(&base, &mut files, 20_000);
+            } else {
+                return ToolResult::err(format!(
+                    "path is not an accessible workspace directory: {p}"
+                ));
+            }
+        }
+        None => collect_files(&root_canon, &mut files, 20_000),
+    }
+    let case_sensitive = opt_bool(args, "case_sensitive").unwrap_or(false);
+    let max_results = opt_usize(args, "max_results").unwrap_or(80).clamp(1, 200);
+    let needle = if case_sensitive {
+        query.clone()
+    } else {
+        query.to_lowercase()
+    };
+    let mut hits: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
+    let mut skipped_big = 0usize;
+    'outer: for file in files {
+        let Ok(meta) = fs::metadata(&file) else {
+            continue;
+        };
+        if meta.len() > 1024 * 1024 {
+            skipped_big += 1;
+            continue;
+        }
+        let Ok(bytes) = fs::read(&file) else { continue };
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            continue;
+        }
+        scanned += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        let rel = rel_display(&root_canon, &file);
+        for (idx, line) in text.lines().enumerate() {
+            let matched = if case_sensitive {
+                line.contains(&needle)
+            } else {
+                line.to_lowercase().contains(&needle)
+            };
+            if matched {
+                let trimmed = line.trim();
+                let shown = if trimmed.chars().count() > 240 {
+                    format!("{}…", trimmed.chars().take(240).collect::<String>())
+                } else {
+                    trimmed.to_string()
+                };
+                hits.push(format!("{}:{}: {}", rel, idx + 1, shown));
+                if hits.len() >= max_results {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        let mut msg = format!("No matches for `{query}` in {scanned} scanned text file(s).");
+        if skipped_big > 0 {
+            msg.push_str(&format!(" ({skipped_big} file(s) over 1 MiB skipped)"));
+        }
+        return ToolResult::ok(msg);
+    }
+    let mut out = hits.join("\n");
+    if hits.len() >= max_results {
+        out.push_str(&format!(
+            "\n… [stopped at {max_results} matches; narrow the query or path]"
+        ));
+    }
+    ToolResult::ok(truncate_chars(&out, 28_000))
+}
+
+fn run_post_edit_hook(ctx: &ToolContext, rel: &str, operation: &str) -> String {
+    if !ctx.trusted {
+        return String::new();
+    }
+    let out = hooks::run_event(
+        &ctx.paths,
+        "post_edit",
+        &json!({"path": rel, "operation": operation}),
+        ctx.trusted,
+    );
+    if out.error.is_some() {
+        return format!(
+            "\nWarning: could not load hooks: {}",
+            out.error.unwrap_or_default()
+        );
+    }
+    if out.ran() {
+        format!("\n[post_edit hooks]\n{}", out.format_results())
+    } else {
+        String::new()
+    }
+}
+
+fn handle_write_file(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let path_in = match require_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    let content = match require_str(args, "content") {
+        Ok(c) => c,
+        Err(e) => return ToolResult::err(e),
+    };
+    if content.len() > 1024 * 1024 {
+        return ToolResult::err("content is too large for write_file (max 1 MiB)");
+    }
+    let reason = opt_str(args, "reason").unwrap_or("");
+    let root_canon = match root_canon(ctx) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::err(e),
+    };
+    let (abs, rel) = match resolve_for_write(ctx.root(), &root_canon, path_in) {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(e),
+    };
+    let exists = abs.is_file();
+    let preview: String = content.lines().take(14).collect::<Vec<_>>().join("\n");
+    let detail = format!(
+        "{} {}\nreason: {}\nnew size: {} bytes, {} lines, {}",
+        if exists { "overwrite" } else { "create" },
+        rel,
+        if reason.is_empty() { "(none)" } else { reason },
+        content.len(),
+        content.lines().count(),
+        if content.lines().count() > 14 {
+            "first 14 lines:\n"
+        } else {
+            "content:\n"
+        }
+    ) + &preview;
+    if let Err(e) = approve(ctx, &format!("write {rel}"), &detail, "write_file") {
+        return ToolResult::err(e);
+    }
+    match backup_before_write(ctx, &abs, &rel) {
+        Ok(_) => {}
+        Err(e) => return ToolResult::err(e),
+    }
+    if let Err(e) = write_atomic(&abs, content.as_bytes()) {
+        return ToolResult::err(e);
+    }
+    let mut out = format!("Wrote {} bytes to {rel}.", content.len());
+    out.push_str(&run_post_edit_hook(ctx, &rel, "write"));
+    ToolResult::ok(out).mutated()
+}
+
+fn handle_edit_file(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let path_in = match require_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    let old = match require_str(args, "old") {
+        Ok(s) => s,
+        Err(e) => return ToolResult::err(e),
+    };
+    let new = match require_str(args, "new") {
+        Ok(s) => s,
+        Err(e) => return ToolResult::err(e),
+    };
+    if old.is_empty() {
+        return ToolResult::err("`old` must not be empty; use write_file to create a file");
+    }
+    if old == new {
+        return ToolResult::err("`old` and `new` are identical; nothing to change");
+    }
+    let replace_all = opt_bool(args, "replace_all").unwrap_or(false);
+    let reason = opt_str(args, "reason").unwrap_or("");
+    let root_canon = match root_canon(ctx) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::err(e),
+    };
+    let (abs, rel) = match resolve_for_write(ctx.root(), &root_canon, path_in) {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(e),
+    };
+    if !abs.is_file() {
+        return ToolResult::err(format!(
+            "file does not exist: {rel} (use write_file to create it)"
+        ));
+    }
+    let bytes = match fs::read(&abs) {
+        Ok(b) => b,
+        Err(e) => return ToolResult::err(format!("read {rel}: {e}")),
+    };
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        return ToolResult::err(format!("{rel} looks binary; refusing to edit"));
+    }
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let count = text.match_indices(old).count();
+    if count == 0 {
+        return ToolResult::err(format!(
+            "`old` text was not found in {rel}; read the file and copy the exact text"
+        ));
+    }
+    if count > 1 && !replace_all {
+        return ToolResult::err(format!(
+            "`old` text occurs {count} times in {rel}; include more surrounding context or set replace_all=true"
+        ));
+    }
+    let replaced = if replace_all {
+        text.replace(old, new)
+    } else {
+        text.replacen(old, new, 1)
+    };
+    let detail = format!(
+        "edit {rel}\nreason: {}\nreplacements: {}\n--- old ({} chars) ---\n{}\n--- new ({} chars) ---\n{}",
+        if reason.is_empty() { "(none)" } else { reason },
+        if replace_all { count } else { 1 },
+        old.len(),
+        truncate_chars(old, 1200),
+        new.len(),
+        truncate_chars(new, 1200),
+    );
+    if let Err(e) = approve(ctx, &format!("edit {rel}"), &detail, "edit_file") {
+        return ToolResult::err(e);
+    }
+    if let Err(e) = backup_before_write(ctx, &abs, &rel) {
+        return ToolResult::err(e);
+    }
+    if let Err(e) = write_atomic(&abs, replaced.as_bytes()) {
+        return ToolResult::err(e);
+    }
+    let mut out = format!(
+        "Edited {rel}: replaced {} occurrence(s) ({} -> {} bytes).",
+        if replace_all { count } else { 1 },
+        text.len(),
+        replaced.len()
+    );
+    out.push_str(&run_post_edit_hook(ctx, &rel, "edit"));
+    ToolResult::ok(out).mutated()
+}
+
+fn handle_run_command(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let command = match require_str(args, "command") {
+        Ok(c) if !c.trim().is_empty() => c.to_string(),
+        Ok(_) => return ToolResult::err("command must not be empty"),
+        Err(e) => return ToolResult::err(e),
+    };
+    let timeout = opt_usize(args, "timeout_secs").unwrap_or(120).clamp(1, 600) as u64;
+    if let Err(risk) = command_risk(&command) {
+        return ToolResult::err(risk);
+    }
+    let detail = format!(
+        "cwd: {}\ncommand: {command}\ntimeout: {timeout}s\nnote: runs with your user permissions via `sh -c`",
+        ctx.root().display()
+    );
+    if let Err(e) = approve(
+        ctx,
+        &format!("run command `{command}`"),
+        &detail,
+        "run_command",
+    ) {
+        return ToolResult::err(e);
+    }
+    let out = run_shell(ctx.root(), &command, timeout, false);
+    let combined = out.combined();
+    let shown = if combined.trim().is_empty() {
+        "(no output)".to_string()
+    } else {
+        head_tail_chars(combined.trim_end(), 2500, 4500)
+    };
+    let text = format!(
+        "$ {command}\n{shown}\n[{} in {:.1}s]",
+        out.summary_line(),
+        out.duration_ms as f64 / 1000.0
+    );
+    if out.success() {
+        ToolResult::ok(text)
+    } else {
+        ToolResult::err(text)
+    }
+}
+
+fn handle_git_status(ctx: &ToolContext) -> ToolResult {
+    match run_git(
+        ctx.root(),
+        &["status", "--short", "--branch", "--untracked-files=all"],
+    ) {
+        Some(s) if !s.trim().is_empty() => ToolResult::ok(s),
+        Some(_) => ToolResult::ok("Working tree clean.".to_string()),
+        None => ToolResult::ok("Not a git repository (or git is unavailable).".to_string()),
+    }
+}
+
+fn handle_git_diff(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let staged = opt_bool(args, "staged").unwrap_or(false);
+    let mut git_args: Vec<String> = vec![
+        "diff".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+        "--no-color".into(),
+        "--unified=2".into(),
+    ];
+    if staged {
+        git_args.push("--cached".into());
+    }
+    if let Some(p) = opt_str(args, "path") {
+        if let Err(e) = safe_relative_subpath(p) {
+            return ToolResult::err(e);
+        }
+        git_args.push("--".into());
+        git_args.push(p.to_string());
+    }
+    let refs: Vec<&str> = git_args.iter().map(|s| s.as_str()).collect();
+    match run_git(ctx.root(), &refs) {
+        Some(s) if !s.trim().is_empty() => ToolResult::ok(format!(
+            "[diff capped]\n{}",
+            head_tail_chars(&s, 5000, 7000)
+        )),
+        Some(_) => ToolResult::ok(if staged {
+            "No staged changes.".to_string()
+        } else {
+            "No unstaged changes.".to_string()
+        }),
+        None => ToolResult::ok("Not a git repository (or git is unavailable).".to_string()),
+    }
+}
+
+fn handle_remember(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let text = match require_str(args, "text") {
+        Ok(t) => t,
+        Err(e) => return ToolResult::err(e),
+    };
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(arr) = args.get("tags").and_then(|v| v.as_array()) {
+        for t in arr {
+            if let Some(s) = t.as_str() {
+                tags.push(s.to_string());
+            }
+        }
+    }
+    match memory::add_fact(&ctx.paths, text, &tags, "agent") {
+        Ok(f) => ToolResult::ok(format!("Remembered ({}): {}", f.id, f.text)).mutated(),
+        Err(e) => ToolResult::err(e),
+    }
+}
+
+fn handle_recall(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let query = opt_str(args, "query").unwrap_or("");
+    let limit = opt_usize(args, "limit").unwrap_or(6).clamp(1, 20);
+    let facts = memory::search_facts(&ctx.paths, query, limit);
+    if facts.is_empty() {
+        if query.trim().is_empty() {
+            ToolResult::ok("No saved facts yet.".to_string())
+        } else {
+            ToolResult::ok(format!("No matching facts for `{query}`."))
+        }
+    } else {
+        ToolResult::ok(memory::format_facts(&facts))
+    }
+}
+
+fn handle_todo_write(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let Some(arr) = args.get("items").and_then(|v| v.as_array()) else {
+        return ToolResult::err("`items` must be an array of {text, status} objects");
+    };
+    if arr.len() > 30 {
+        return ToolResult::err("todo list is too long (max 30 items)");
+    }
+    let mut items = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(text) = item.get("text").and_then(|v| v.as_str()) else {
+            return ToolResult::err(format!("items[{idx}].text must be a string"));
+        };
+        if text.trim().is_empty() || text.chars().count() > 300 {
+            return ToolResult::err(format!("items[{idx}].text must be 1-300 characters"));
+        }
+        let status = item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending");
+        if !["pending", "in_progress", "done"].contains(&status) {
+            return ToolResult::err(format!(
+                "items[{idx}].status must be pending, in_progress, or done"
+            ));
+        }
+        items.push(TodoItem {
+            text: text.trim().to_string(),
+            status: status.to_string(),
+        });
+    }
+    log_todos(ctx, &items);
+    let mut res = ToolResult::ok(format!("Todo list updated:\n{}", render_todos(&items)));
+    res.todo_items = Some(items);
+    res
+}
+
+fn handle_load_skill(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let name = match require_str(args, "name") {
+        Ok(n) => n,
+        Err(e) => return ToolResult::err(e),
+    };
+    match skills::load_skill(&ctx.paths, name) {
+        Some(skill) => ToolResult::ok(truncate_chars(&skills::render_skill(&skill), 14_000)),
+        None => {
+            let names: Vec<String> = skills::list_skills(&ctx.paths)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            ToolResult::err(format!(
+                "Unknown skill `{name}`. Available skills: {}",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// Execute one tool call. Never panics; all failures return a ToolResult error.
+pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
+    let empty = json!({});
+    let args = if args.is_object() { args } else { &empty };
+    match name {
+        "project_map" => handle_project_map(ctx),
+        "list_files" => handle_list_files(ctx, args),
+        "read_file" => handle_read_file(ctx, args),
+        "search_files" => handle_search_files(ctx, args),
+        "write_file" => handle_write_file(ctx, args),
+        "edit_file" => handle_edit_file(ctx, args),
+        "run_command" => handle_run_command(ctx, args),
+        "run_build" => run_check_tool(
+            ctx,
+            "build",
+            "Build",
+            |i| i.primary().and_then(|s| s.build.clone()),
+            300,
+        ),
+        "run_test" => run_check_tool(
+            ctx,
+            "test",
+            "Tests",
+            |i| i.primary().and_then(|s| s.test.clone()),
+            600,
+        ),
+        "run_lint" => run_check_tool(
+            ctx,
+            "lint",
+            "Lint",
+            |i| i.primary().and_then(|s| s.lint.clone()),
+            300,
+        ),
+        "git_status" => handle_git_status(ctx),
+        "git_diff" => handle_git_diff(ctx, args),
+        "remember" => handle_remember(ctx, args),
+        "recall" => handle_recall(ctx, args),
+        "todo_write" => handle_todo_write(ctx, args),
+        "load_skill" => handle_load_skill(ctx, args),
+        other => ToolResult::err(format!("Unknown tool `{other}`")),
+    }
+}
+
+/// Convenience used by tests and CLI: format tool output content.
+pub fn tail_output(s: &str, max: usize) -> String {
+    tail_chars(s, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::init;
+
+    fn setup(approval: ApprovalMode) -> (tempfile::TempDir, ToolContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        let ctx = ToolContext {
+            paths,
+            approval,
+            trusted: false,
+            session_id: "test-session".into(),
+        };
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn read_search_and_path_containment() {
+        let (tmp, ctx) = setup(ApprovalMode::ReadOnly);
+        fs::create_dir_all(ctx.root().join("src")).unwrap();
+        fs::write(
+            ctx.root().join("src/lib.rs"),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .unwrap();
+        let r = execute_tool(
+            &ctx,
+            "read_file",
+            &json!({"path":"src/lib.rs","start_line":2,"end_line":2}),
+        );
+        assert!(!r.is_error);
+        assert!(r.content.contains("2 | pub fn beta"));
+        assert!(!r.content.contains("alpha"));
+        let r = execute_tool(&ctx, "search_files", &json!({"query":"alpha"}));
+        assert!(!r.is_error);
+        assert!(r.content.contains("src/lib.rs:1"));
+        let r = execute_tool(&ctx, "list_files", &json!({}));
+        assert!(r.content.contains("src/lib.rs"));
+        let r = execute_tool(&ctx, "read_file", &json!({"path":"../outside.txt"}));
+        assert!(r.is_error);
+        let r = execute_tool(&ctx, "read_file", &json!({"path":"/etc/passwd"}));
+        assert!(r.is_error);
+        let _ = tmp;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_refused_for_reads_and_writes() {
+        use std::os::unix::fs::symlink;
+        let (tmp, ctx) = setup(ApprovalMode::Auto);
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "top secret").unwrap();
+        symlink(outside.path(), ctx.root().join("escape")).unwrap();
+        assert!(execute_tool(&ctx, "read_file", &json!({"path":"escape/secret.txt"})).is_error);
+        assert!(
+            execute_tool(
+                &ctx,
+                "write_file",
+                &json!({"path":"escape/new.txt","content":"x"})
+            )
+            .is_error
+        );
+        assert!(!outside.path().join("new.txt").exists());
+        let _ = tmp;
+    }
+
+    #[test]
+    fn write_and_edit_require_permission_and_backup() {
+        let (tmp, read_only) = setup(ApprovalMode::ReadOnly);
+        let r = execute_tool(
+            &read_only,
+            "write_file",
+            &json!({"path":"notes.txt","content":"hello"}),
+        );
+        assert!(r.is_error);
+        assert!(!read_only.root().join("notes.txt").exists());
+
+        let auto = ToolContext {
+            approval: ApprovalMode::Auto,
+            ..read_only
+        };
+        let r = execute_tool(
+            &auto,
+            "write_file",
+            &json!({"path":"notes.txt","content":"hello world\n"}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.mutated);
+        assert_eq!(
+            fs::read_to_string(auto.root().join("notes.txt")).unwrap(),
+            "hello world\n"
+        );
+
+        let r = execute_tool(
+            &auto,
+            "edit_file",
+            &json!({"path":"notes.txt","old":"world","new":"harness"}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(
+            fs::read_to_string(auto.root().join("notes.txt")).unwrap(),
+            "hello harness\n"
+        );
+        // Backup from the edit contains the pre-edit content.
+        let backup = auto
+            .paths
+            .checkpoints
+            .join("test-session")
+            .join("notes.txt");
+        assert_eq!(fs::read_to_string(backup).unwrap(), "hello world\n");
+
+        // Ambiguous edit is refused instead of guessing.
+        fs::write(auto.root().join("dup.txt"), "x x").unwrap();
+        let r = execute_tool(
+            &auto,
+            "edit_file",
+            &json!({"path":"dup.txt","old":"x","new":"y"}),
+        );
+        assert!(r.is_error);
+        assert!(r.content.contains("occurs 2 times"));
+        let r = execute_tool(
+            &auto,
+            "edit_file",
+            &json!({"path":"dup.txt","old":"x","new":"y","replace_all":true}),
+        );
+        assert!(!r.is_error);
+        assert_eq!(
+            fs::read_to_string(auto.root().join("dup.txt")).unwrap(),
+            "y y"
+        );
+        let _ = tmp;
+    }
+
+    #[test]
+    fn command_risk_blocks_destructive_patterns() {
+        assert!(command_risk("rm -rf /").is_err());
+        assert!(command_risk("sudo rm file").is_err());
+        assert!(command_risk("echo hi; sudo ls").is_err());
+        assert!(command_risk("mkfs.ext4 /dev/sda").is_err());
+        assert!(command_risk("git push --force").is_ok());
+        assert!(command_risk("cargo test").is_ok());
+    }
+
+    #[test]
+    fn run_command_auto_reports_output_and_exit() {
+        let (tmp, ctx) = setup(ApprovalMode::Auto);
+        let r = execute_tool(&ctx, "run_command", &json!({"command":"printf hi; exit 2"}));
+        assert!(r.is_error);
+        assert!(r.content.contains("hi"));
+        assert!(r.content.contains("exit 2"));
+        let r = execute_tool(&ctx, "run_command", &json!({"command":"rm -rf /"}));
+        assert!(r.is_error);
+        assert!(r.content.contains("refused destructive"));
+        let _ = tmp;
+    }
+
+    #[test]
+    fn memory_todo_and_skill_tools() {
+        let (tmp, ctx) = setup(ApprovalMode::ReadOnly);
+        let r = execute_tool(
+            &ctx,
+            "remember",
+            &json!({"text":"Build artifacts live in target/","tags":["build"]}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        let r = execute_tool(
+            &ctx,
+            "recall",
+            &json!({"query":"where are build artifacts"}),
+        );
+        assert!(r.content.contains("target/"));
+        let r = execute_tool(
+            &ctx,
+            "remember",
+            &json!({"text":"key sk-abcdefghijklmnopqrstuvwxyz"}),
+        );
+        assert!(r.is_error);
+        let r = execute_tool(
+            &ctx,
+            "todo_write",
+            &json!({"items":[{"text":"inspect","status":"done"},{"text":"fix","status":"in_progress"}]}),
+        );
+        assert!(!r.is_error);
+        let todos = r.todo_items.unwrap();
+        assert_eq!(todos.len(), 2);
+        assert!(r.content.contains("[x] inspect"));
+        let r = execute_tool(&ctx, "load_skill", &json!({"name":"debug"}));
+        assert!(!r.is_error);
+        assert!(r.content.contains("Skill: debug"));
+        let r = execute_tool(&ctx, "load_skill", &json!({"name":"nope"}));
+        assert!(r.is_error);
+        let r = execute_tool(&ctx, "project_map", &json!({}));
+        assert!(!r.is_error);
+        assert!(ctx.paths.understanding_md.is_file());
+        let _ = tmp;
+    }
+
+    #[test]
+    fn untrusted_config_cannot_loosen_approval() {
+        assert_eq!(
+            effective_approval("auto", false, false, false),
+            ApprovalMode::Ask
+        );
+        assert_eq!(
+            effective_approval("auto", true, false, false),
+            ApprovalMode::Auto
+        );
+        assert_eq!(
+            effective_approval("read-only", true, false, false),
+            ApprovalMode::ReadOnly
+        );
+        assert_eq!(
+            effective_approval("auto", false, true, false),
+            ApprovalMode::Auto
+        );
+        assert_eq!(
+            effective_approval("auto", true, true, true),
+            ApprovalMode::ReadOnly
+        );
+    }
+}

@@ -1,0 +1,413 @@
+# Ultimate Harness Architecture
+
+This document describes how `uh` turns a model into a durable, verified coding agent around any
+repository, and records the design decisions behind the code.
+
+## 1. Design inputs
+
+The harness follows the agent-harness model in the attached research notes: `Agent = Model +
+Harness`, where the harness is everything around the model that makes multi-step work reliable.
+
+Concrete influences adopted in this code:
+
+- **HarnessMM-style deterministic graphs.** Repeated mechanics are checked steps; the model is called
+  for real decisions or repairs, not to rediscover how to run a build every time. Built-in `fix` /
+  `fix-tests` plays run the check first and only start an agent session when it fails, then
+  re-verify.
+- **Memory File as one layer, not the whole harness.** `HARNESS.md` is the disciplined
+  rules/procedural-memory layer, paired with searchable facts, session logs, todos, project
+  understanding, skills, approvals, verification, and traces.
+- **Plugin/seam thinking from DeepSeek Harness and similar systems.** Capabilities are separated
+  behind small interfaces: model transport, tool definitions/execution, skills, hooks, plays,
+  context assembly, memory, MCP transport, and update logic. The difference here is a single
+  zero-config Rust binary that installs the same seams around any repository rather than requiring
+  a plugin tree to be assembled first.
+- **Universal plug-and-play goals.** `uh init` (and implicit auto-init by `uh launch`, `build`, etc.)
+  detects the stack and writes a working harness. A per-user trust store keeps a cloned repository
+  from self-trusting its hooks.
+
+## 2. Layer map
+
+| Layer | Module(s) | Responsibilities |
+|---|---|---|
+| Loop | `agent.rs` | OpenAI-compatible `/chat/completions`, tool-call parsing, bounded steps, forced final answer, compaction, resume, hooks around tools |
+| Model transport | `http.rs` | std TCP plain HTTP for local endpoints, `curl` for HTTPS; no TLS dependency |
+| Tools | `tools.rs` | 16 tool schemas, dispatch, approval modes, path containment, backups, risk blocklist, deterministic build/test/lint tools |
+| Project understanding | `detect.rs` | Deterministic walk, language and stack detection, command matrices, entry points, structure, symbol outlines, git state, test signals, notes; report/snapshot/context renderers |
+| Rules & context | `context.rs` | Loads `HARNESS.md`, external instruction files (without duplicating the managed block), skills index, recent facts, project context under a character budget |
+| Memory | `memory.rs` | Append-only facts JSONL with secret rejection + lexical search; append-only session JSONL; session summaries; fact dedupe/compaction |
+| Skills | `skills.rs` | Seven built-ins + project `.harness/skills/*.md` with frontmatter; project skills override built-ins by name |
+| Hooks | `hooks.rs` | `.harness/hooks.json` event matching, stdin JSON, timeout/capture, trust gate, block/observe semantics |
+| Deterministic plays | `plays.rs` | Built-in graphs (`understand`, `build`, `test`, `verify`, `fix`, `fix-tests`, `review`), custom JSON graphs, gating, repair resolution, report persistence |
+| Scaffold | `init.rs` | Idempotent directory/file scaffold, generated rules/project skill/MCP snippet, managed `AGENTS.md` block, snapshot updates |
+| Config & trust | `config.rs` | `.harness` paths and `Config` defaults/roundtrip; per-user `trust.json` with private permissions |
+| Interop | `mcp.rs` | MCP stdio server: JSON-RPC 2.0 newline protocol, read-only default tool set, explicit write/exec flags |
+| Update | `update.rs` | Version compare, GitHub release parsing, asset selection, checksum lookup, secure binary replacement |
+| CLI/REPL | `cli.rs` | Manual argument parser per command, human/JSON output, interactive slash commands, banner/status/doctor/trace |
+| Shared utilities | `util.rs`, `exec.rs`, `ui.rs` | Time/ISO formatting, path normalization/containment, atomic writes, git helpers, command execution with timeout/process-group kill, ANSI UI |
+
+Dependencies are deliberately minimal: `serde` + `serde_json` at runtime; `tempfile` for tests.
+
+## 3. Workspace layout and ownership
+
+```text
+<project>/
+  HARNESS.md                 user-owned rules + managed snapshot block (markers)
+  AGENTS.md                  existing content preserved; managed block appended once
+  .harness/
+    config.json              user config; auto-approval needs trust to take effect
+    .gitignore               sessions/, state/, checkpoints/
+    hooks.json               lifecycle hooks (trust-gated)
+    plays.json               custom play graphs
+    mcp.json                 MCP client snippet (not auto-merged into other tools' configs)
+    skills/*.md              project skills
+    memory/facts.jsonl       durable facts, one JSON per line
+    sessions/<id>.jsonl      append-only session event logs
+    state/project.json       last deterministic scan
+    state/last_play.json     last play report
+    checkpoints/<session>/   pre-edit copies of files (relative paths preserved)
+    UNDERSTANDING.md         human-readable deterministic scan
+```
+
+Per-user state lives outside the repo:
+
+```text
+~/.ultimate-harness/trust.json   canonical workspace paths explicitly trusted
+```
+
+`HarnessPaths::new` canonicalizes the workspace. `HARNESS_HOME` relocates the per-user directory for
+isolation/tests.
+
+## 4. Tool pipeline
+
+The agent receives OpenAI function schemas from `tools::tool_definitions()` (also filtered for MCP).
+A tool call passes through:
+
+1. **Argument decoding** — invalid JSON becomes an error tool message returned to the model.
+2. **Pre-tool hooks** (trusted workspaces only) — stdin JSON `{event, workspace, data:{tool,
+   arguments, session}}`; any non-zero exit blocks the tool with a message.
+3. **Approval mode / risk checks** — inside `tools::execute_tool`:
+   - `read-only`: inspection tools, memory writes, todos, skill loading allowed; write/edit/shell and
+     build/test/lint return errors.
+   - `ask`: write/edit/run_command print a preview or command and call `ui::confirm`; EOF/non-yes denies.
+   - `auto`: mutating tools execute without prompt. Destructive command patterns are still denied.
+4. **Implementation** — workspace containment, symlink checks, size/line caps, output caps and
+   timeouts; writes are atomic and existing files are backed up first.
+5. **Post-edit hook** (inside write/edit) and **post-tool hooks** (agent loop) — results are appended
+   to the tool output and logged; post-hook failures do not undo already-applied changes.
+6. **Tool message** — `role: "tool"` with `tool_call_id` is appended to conversation, logged as a
+   `message` event, and becomes model-visible on the next request.
+
+### Path safety
+
+- `resolve_existing_file` / `resolve_existing_dir`: normalize `.` and `..` lexically, require the
+  path to be under the canonical root (also accepting the opened non-canonical root alias such as
+  `/var` vs `/private/var` on macOS), then canonicalize and re-check containment. A symlink inside
+  the workspace pointing outside is rejected.
+- `resolve_for_write`: rejects escapes and walks every existing component with `symlink_metadata` so
+  **any** symlink in the target path is refused, not only escaping ones. This intentionally refuses
+  writes through symlinked directories to avoid TOCTOU ambiguity. Directories cannot be written as
+  files.
+- `read_file` refuses NUL-containing/binary data; `search_files` skips files over 1 MiB and binary
+  files; the project walker skips symlinks and ignored build/vendor dirs.
+
+### Tool list
+
+Inspection: `project_map`, `list_files`, `read_file`, `search_files`, `git_status`, `git_diff`.
+Mutation: `write_file`, `edit_file` (unique exact replacement unless `replace_all`), `run_command`.
+Verification: `run_build`, `run_test`, `run_lint` (detected primary-stack commands).
+State: `remember`, `recall`, `todo_write`, `load_skill`.
+
+### Command execution
+
+`exec::run_shell_full` spawns `sh -c` with `current_dir(root)`, piped stdout/stderr, and a reader
+thread per stream that optionally echoes lines and captures up to 512 KiB per stream. On Unix the
+child gets its own process group (`process_group(0)`); on timeout the group is killed with
+`kill -KILL -<pid>` and the child is reaped. Results record exit code, timeout flag, duration, and
+captured streams.
+
+## 5. Agent loop and sessions
+
+### Request/response
+
+`AgentSession.complete` sends:
+
+```json
+{
+  "model": "...",
+  "messages": [
+    {"role": "system", "content": "..."},
+    {"role": "user", "content": "..."},
+    {"role": "assistant", "content": null, "tool_calls": [...]},
+    {"role": "tool", "tool_call_id": "...", "content": "..."}
+  ],
+  "temperature": 0.2,
+  "stream": false,
+  "tools": [{"type": "function", "function": {"name": "...", "description": "...", "parameters": {...}}}]
+}
+```
+
+The parser accepts string or array content parts, missing tool-call IDs (synthesized), and string or
+object arguments; provider `error` payloads become clear errors. `finish_reason` is logged. System
+prompt includes date, approval label, trust state, operating loop/rules, project snapshot, skills
+index, latest facts, and the rules bundle.
+
+### Turn loop
+
+```text
+user message -> log
+for step in 1..=max_steps:
+  compact_if_needed()
+  request with tools
+  log assistant message (content + tool_calls)
+  if no tool_calls: log turn_end, return
+  for each tool call: run pipeline, log tool message
+budget exhausted:
+  compact_if_needed()
+  request with no tools + transient budget note (not persisted as user message)
+  log final assistant message, turn_end(budget_exhausted=true), return
+```
+
+`max_steps` is clamped 1..=64 (config default 16; CLI `--max-steps`). A failing final-answer request
+is surfaced as an error and logged. Errors from HTTP/model calls are logged as `error` events with
+the step number.
+
+### Session event log
+
+Each session is `.harness/sessions/<id>.jsonl`, one JSON object per line, with `ts` and `type`:
+
+| Type | Payload / purpose |
+|---|---|
+| `session_start` | `model`, `workspace`, `resumed:false` |
+| `session_resume` | `model`, `workspace` when reopening an existing log |
+| `message` | Serialized model-visible message: `role`, `content?`, `tool_calls?`, `tool_call_id?` |
+| `todo` | Last full todo array; resume restores it |
+| `compaction` | `dropped_messages`, `remaining_messages`, `reason`, note |
+| `turn_end` | `steps`, `tool_calls`, `finish_reason` or `budget_exhausted` |
+| `error` | Model/transport error text and optional `step` |
+| `file_mutated` | Tool name that changed a file |
+| `hook` / `hook_error` / `hooks_skipped` | Hook lifecycle observability |
+| `session_end` | `reason` (`exit`, `error`, `new-session`, `play-complete`, ...) |
+
+**Model-visible means logged:** every user, assistant, and tool message is appended to the event log
+before/at the point it enters `messages`; resume reconstructs messages only from `message` events.
+This makes session logs sufficient for replay/trace and matches the durability principle in the
+research notes.
+
+### Resume
+
+`AgentSession::new` with `resume` chooses the explicit session id (erroring if missing) or the newest
+session by `updated_at` (starting new only if none exist). It loads message events and the last todo
+event, logs `session_resume`, and leaves the session ready for another turn. No session files are
+duplicated. CLI syntax: one-shot `uh launch --resume "prompt"` or `--resume <known-id> "prompt"` /
+`--session <id> "prompt"`; REPL `/resume [id]`; `uh trace` lists ids.
+
+### Context compaction
+
+Budget is `config.max_context_chars` (8k..400k, default 60k) including system prompt. When exceeded,
+the oldest whole turns are dropped: cut points advance to the next `user` message so assistant/tool
+call pairs stay intact; the latest user turn is always retained. A `compaction` event records counts.
+`/compact` forces dropping everything before the latest user turn. The full transcript remains in the
+JSONL log. This is deterministic budget trimming, not model summarization.
+
+## 6. Project understanding
+
+`detect::scan_project` walks at most 30,000 files and depth 14, skipping symlinks and ignored
+directories (`.git`, `target`, `node_modules`, virtualenvs, caches, build outputs, `.harness`, ...).
+It produces:
+
+- Language histogram (files + bytes) and source-file count.
+- Stack detection with command matrices (Rust/Cargo, Node, Python, Go, CMake, Maven, Gradle, .NET,
+  Zig, Makefile fallback). Node uses lockfiles for package manager and reads `scripts`; Python
+  chooses pytest/unittest and optional ruff/black; CMake enables ctest when tests are referenced.
+- Entry points (`src/main.rs`, `main.py`, `index.ts`, `main.go`, ...), top-level structure counts,
+  README title/summary, git branch/head/dirty count/last commit.
+- Key files (entry points first, then shallow source files) with up to 10 extracted symbols each:
+  Rust (`fn`, `struct`, `enum`, `trait`, `impl`, `mod`), Python (`def`, `class`), JS/TS
+  (`function`, `class`, `interface`, `type`, `enum`), Go (`func`, `type`).
+- Test signals by path patterns, instructions present, and notes: no manifest, no test files by path
+  (inline tests may exist), multiple ecosystems, sensitive filenames present (values never read),
+  large files, scan cap hit.
+
+Scanning is deterministic and local; no model is used. `uh understand` writes
+`.harness/UNDERSTANDING.md` + `state/project.json` and refreshes only the marked snapshot block in
+`HARNESS.md`.
+
+## 7. Play engine
+
+A play is `{name, description, steps}`. Each step has an `id`, optional `description`, a `kind`, and
+kind-specific fields plus `needs`, `when_failed`, `optional`, and `timeout_secs`.
+
+Validation (built-in and custom) rejects empty names/steps, duplicate IDs, references to steps that
+are not defined earlier, command steps without a command, and agent steps without a prompt.
+
+Execution is declaration order with gating:
+
+1. If `when_failed` is set, the step runs only when that earlier step's status is `fail` (otherwise
+   `skip`). If `needs` is set, every dependency must be `pass` (otherwise `skip`).
+2. Step kinds:
+   - `scan` runs `scan_project` + `write_understanding`.
+   - `note` prints/records its command/prompt/description and passes.
+   - `command` runs via the shell runner with optional pre/post build hooks (trusted only), live echo
+     unless quiet, timeout clamped 1..=3600s.
+   - `agent` starts a durable `AgentSession` with the play's approval/model/endpoint/quiet settings.
+     If gated by `when_failed`, it appends the failing step's captured output tail to the prompt. If
+     `verify` is set, that command runs after the agent finishes and determines step pass/fail.
+3. Statuses are recorded per step; output tails (head 2k + tail 5k) are retained for repair prompts
+   and the report.
+4. **Repair resolution:** a failed step is considered resolved when a later `when_failed` step ran and
+   passed. Overall success = no unresolved required failure. A pure check pass skips the agent step
+   entirely (`when_failed` not triggered), so no model is called.
+5. The report (play name, timestamps, success, per-step status/message/exit code/output tail/timing)
+   is written to `.harness/state/last_play.json`.
+
+Built-in plays are generated from the current scan:
+
+- `understand`: `scan`.
+- `build` / `test`: one command step from the primary stack, or a clear error if unavailable.
+- `verify`: build (if detected), test (if detected), lint (optional if detected); errors when neither
+  build nor test exists.
+- `fix`: `check` = build command; `fix` = agent step with `when_failed: check` and `verify` = build.
+- `fix-tests`: same for test command.
+- `review`: one agent step reviewing `git_status`/`git_diff`, no edits required.
+
+`uh verify --fix` composes `fix` (when build exists), `fix-tests` (when tests exist), then a final
+clean `verify` pass. Custom plays with the same name override built-ins. `play run` approval uses the
+same flags (`--yes`, `--read-only`) and endpoint/model overrides.
+
+## 8. Memory, skills, hooks
+
+### Facts
+
+`add_fact` validates non-empty, max 4,000 chars, normalizes up to 8 lowercase tags, and rejects
+credential-looking text via conservative heuristics (`looks_like_secret`). Each fact is
+`{id: fact-<ms>-<pid>-<counter>, text, tags, created_at, source}` appended as one JSON line. Corrupt
+lines are skipped on read. Search is deterministic lexical scoring: token overlap, exact phrase
+bonus, tag matches, recency tie-break; empty query returns most recent facts. `compact` removes
+exact normalized duplicates, keeping the first, and rewrites atomically.
+
+### Skills
+
+Built-ins (`plan`, `debug`, `verify`, `review`, `refactor`, `ship`, `onboard`) are compiled into the
+binary and listed with descriptions in the system prompt. Project files in `.harness/skills/*.md`
+accept optional frontmatter (`name`, `description`); if absent, the filename and first text line are
+used. Project skills override built-ins by name. `load_skill` loads full instructions on demand,
+capped at 14k chars. `uh init` generates `.harness/skills/project.md` from the detected snapshot and
+never overwrites it.
+
+### Hooks
+
+`HooksFile { hooks: [{event, command, enabled(default true), timeout_secs(default 30)}] }`. `run_event`
+filters enabled matching hooks; for untrusted calls it only increments `skipped_untrusted` (nothing
+executes). Trusted hooks run `sh -c` with JSON payload on stdin and `HARNESS_EVENT`, workspace env;
+outputs are captured/capped; failures are returned in `HookOutcome`. `pre_tool` failures block tool
+execution; `pre_build` failures block command steps; `session_start` runs once for new sessions;
+`post_edit` runs inside write/edit for trusted workspaces; `post_tool` runs after execution and
+appends results. Hook results are logged as events. Hook loading/parse errors are reported, never
+fatal to the loop.
+
+### Trust
+
+`config::set_trusted_at` writes `trust.json` under `HARNESS_HOME`/`~/.ultimate-harness` with owner-only
+directory/file permissions on Unix, storing canonical workspace paths. `is_trusted` is consulted by
+agent/session/play/CLI each run. Tests use isolated `HARNESS_HOME` directories or explicit
+`*_at(home, root)` helpers to avoid global-state races.
+
+## 9. CLI and UX
+
+Argument parsing is manual per command (`parse_args` supports canonical bool/value options with short
+aliases, `--flag=value`, `--` terminator, and clear errors for missing values/unknown options),
+keeping the dependency footprint at serde/serde_json. Errors print to stderr; JSON modes print valid
+JSON to stdout; ANSI colors are disabled for non-TTY, `NO_COLOR`, `HARNESS_NO_COLOR=1`, or `TERM=dumb`.
+Exit codes: 0 success, 1 operation/check failure, 2 usage error.
+
+`uh init` is idempotent and reports created vs kept files. `uh launch` auto-initializes if missing,
+builds banner with model/endpoint/session/mode/counts, and runs either one-shot or REPL. REPL slash
+commands mutate the live session (model, approval, todos, compact) or delegate to the same play/scan
+functions. `/build`, `/test`, `/verify`, `/understand` refresh the system prompt afterward.
+
+`doctor` computes checks once and emits either colored lines or `{version, workspace, ok, checks}`.
+Checks: workspace, harness initialized, config parse validity, git, curl, project detection,
+endpoint models (`GET {base}/models` with Ollama `/api/tags` fallback), configured/auto-selected
+model, trust, memory/session counts, custom plays parse, hooks parse if present. Only `fail` makes the
+exit code 1.
+
+`trace` lists sessions (newest first) or formats events compactly: user/assistant/tool messages, tool
+call names/args, todos, compaction counts, turn summaries, hooks, mutations, errors. `--json` returns
+the last N raw events.
+
+## 10. MCP server
+
+`mcp::run_stdio` canonicalizes the workspace, builds a `ToolContext` with session `mcp`, and loops
+over stdin lines. `parse_and_handle` sends each non-empty line to `handle_rpc`:
+
+- Parse errors → JSON-RPC `-32700`.
+- Messages without `id` are notifications and produce no output.
+- `initialize` → protocol version `2024-11-05`, tools capability, server info, instructions.
+- `ping` → `{}`.
+- `tools/list` → only allowed tool definitions with `name`, `description`, `inputSchema`.
+- `tools/call` → validates the tool is allowed (else `-32602` with enable-flag hint), runs
+  `execute_tool`, returns `{content:[{type:"text", text}], isError}`.
+- Unknown methods → `-32601`.
+
+Tool allowlist: read tools by default; `--allow-write` adds write/edit/remember; `--allow-exec` adds
+commands/build/test/lint. stdout carries only protocol JSON; nothing else is printed there. MCP calls
+use approval `Auto` but only for tools explicitly enabled by flags.
+
+## 11. Update design
+
+- `compare_versions` parses optional leading `v`, numeric core fields, and `-prerelease` suffix:
+  releases sort above pre-releases of the same core.
+- `parse_release` extracts tag/version/url/body/assets and computes `update_available` relative to the
+  running version.
+- `select_asset` matches OS/arch keywords and skips checksum/signature/text assets.
+- `check_latest` calls the GitHub releases API with a user agent; 404 gets a clear "not published"
+  message.
+- `apply_update` downloads the matching asset with `curl` to a sibling temp file, looks for a
+  checksum asset, extracts the matching line, computes local SHA-256 via `shasum -a 256` or
+  `sha256sum`, and aborts + deletes temp on mismatch. Without a usable checksum it refuses unless
+  `--force`. It then moves the running executable aside, renames the new file into place (restoring
+  the old one on failure), and removes the backup. The apply path is not yet exercised against a
+  real GitHub release because the default repo has no published release.
+
+## 12. Testing and verification evidence
+
+- **Unit tests (55):** config defaults/trust, util time/truncation/containment/symlinks/secrets,
+  exec capture/timeout, HTTP parsing/chunked decode, detection for Rust/Node/Python/Makefile/empty
+  projects/sensitive filenames/snapshot markers, skills overrides, hooks trust/blocking/JSON input/
+  malformed config, memory facts/search/dedupe/sessions, tools approval modes/containment/symlink
+  escape/backups/edit ambiguity/risk blocklist/command output/todo/skill/memory, play built-ins/
+  gating/optional lint/repair resolution/invalid custom definitions, agent response parsing/model
+  picking/scripted tool loop/resume/read-only denial/forced final answer/compaction, MCP RPC
+  initialize/list/call/flag gating/errors, update version/asset/checksum logic, context prompt
+  assembly and managed-block stripping.
+- **End-to-end CLI tests (9, `tests/cli.rs`):** real binary for init/understand/idempotence,
+  build/test/verify/custom play/failure exit code, launch auto-init + scripted model tool loop +
+  trace + durable resume, read-only denial, MCP stdio with and without `--allow-write`/`--allow-exec`,
+  REPL slash commands, memory/skills/hooks/trust/status, doctor unreachable/healthy endpoint checks,
+  help/version/unknown command.
+- **Local live verification:** release build with Rust 1.100.1 produces a ~1.4 MiB binary; Ollama with
+  `gpt-oss:20b` on `127.0.0.1:11434` — `read_file` tool call + answer (9.1s wall),
+  session resume answered from prior history, and `uh test --fix --yes` on a failing Rust fixture
+  edited `src/lib.rs`, ran tests, re-verified, and exited 0 (~8s). `uh doctor` listed 2 local models
+  and auto-selected `gpt-oss:20b`; `uh update` returned the expected not-published guidance.
+
+## 13. Known limitations / deliberate trade-offs
+
+- No OS sandbox; command approval and a risk blocklist are the guardrails. Detected build/test tools
+  run without an extra prompt in `ask` mode by design (verification layer), disabled by `--read-only`.
+- Risk blocklist is pattern-based and cannot catch obfuscated destructive commands; approval preview
+  is the real gate.
+- Context compaction is turn-dropping, not semantic summarization.
+- Path containment normalizes lexical `..` and canonicalizes existing paths; a narrow external-writer
+  TOCTOU window remains between containment checks and I/O, and write tools intentionally refuse all
+  symlink components rather than resolving them.
+- Plain HTTP host parsing does not implement IPv6 literal hosts; use HTTPS/curl or a hostname for
+  those. HTTPS support depends on system `curl`.
+- Only one primary stack drives built-in build/test plays; other detected stacks are reported and can
+  be wired via custom plays.
+- Secret detection in memory is heuristic.
+- Agent loop is single-threaded and non-streaming (status lines appear as actions happen; model
+  response arrives as one JSON payload).
+- Update `--apply` requires `curl`, `shasum`/`sha256sum` and a published release; it is unit-tested
+  but not yet live-tested against a published GitHub release.

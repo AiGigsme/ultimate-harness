@@ -1,0 +1,2438 @@
+//! Command-line interface for the `uh` binary.
+
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use crate::VERSION;
+use crate::agent::{self, AgentOptions, AgentSession};
+use crate::config::{self, Config, HarnessPaths};
+use crate::detect;
+use crate::hooks;
+use crate::init;
+use crate::mcp;
+use crate::memory;
+use crate::plays::{self, PlayRunOptions};
+use crate::skills;
+use crate::tools::{self, ApprovalMode};
+use crate::ui;
+use crate::update;
+use crate::util::{rel_display, workspace_root};
+
+struct Parsed {
+    flags: HashSet<String>,
+    values: HashMap<String, String>,
+    positionals: Vec<String>,
+}
+
+impl Parsed {
+    fn flag(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(|s| s.as_str())
+    }
+    fn workspace(&self) -> Option<&str> {
+        self.value("--workspace")
+    }
+}
+
+fn parse_args(
+    args: &[String],
+    bools: &[(&str, &str)],
+    values: &[(&str, &str)],
+) -> Result<Parsed, String> {
+    let mut flags = HashSet::new();
+    let mut vals = HashMap::new();
+    let mut positionals = Vec::new();
+    let mut i = 0usize;
+    let mut after_dd = false;
+    while i < args.len() {
+        let a = &args[i];
+        if after_dd {
+            positionals.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if let Some((canon, _)) = bools
+            .iter()
+            .find(|(c, al)| a == c || (!al.is_empty() && a == al))
+        {
+            flags.insert(canon.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some((k, v)) = a.split_once('=') {
+            if let Some((canon, _)) = values
+                .iter()
+                .find(|(c, al)| k == *c || (!al.is_empty() && k == *al))
+            {
+                vals.insert(canon.to_string(), v.to_string());
+                i += 1;
+                continue;
+            }
+            if bools
+                .iter()
+                .any(|(c, al)| k == *c || (!al.is_empty() && k == *al))
+            {
+                return Err(format!("option `{k}` does not take a value"));
+            }
+            return Err(format!("unknown option `{k}`"));
+        }
+        if let Some((canon, _)) = values
+            .iter()
+            .find(|(c, al)| a == *c || (!al.is_empty() && a == *al))
+        {
+            if i + 1 >= args.len() {
+                return Err(format!("option `{a}` requires a value"));
+            }
+            vals.insert(canon.to_string(), args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            return Err(format!("unknown option `{a}`"));
+        }
+        positionals.push(a.clone());
+        i += 1;
+    }
+    Ok(Parsed {
+        flags,
+        values: vals,
+        positionals,
+    })
+}
+
+fn help_text() -> String {
+    format!(
+        r#"Ultimate Harness v{VERSION} — universal plug-and-play agent harness
+
+USAGE
+  uh                              Auto-init (if needed) and launch the interactive agent here
+  uh <command> [options]
+
+CORE
+  init [path] [--build]           Scaffold .harness/, HARNESS.md, AGENTS.md block, skills, memory
+  launch [prompt...]              Launch a durable agent session (one-shot if prompt given)
+  run ...                         Alias for launch
+  understand [--json]             Deterministic project scan → UNDERSTANDING.md + rules snapshot
+  build [--fix]                   Run detected build; --fix lets the agent repair failures
+  test [--fix]                    Run detected tests; --fix lets the agent repair failures
+  verify [--fix]                  Build + tests + optional lint
+  play list | run <name>          List or run deterministic play graphs (custom: .harness/plays.json)
+
+MEMORY & SKILLS
+  remember <text> [--tags a,b]    Save a durable project fact
+  recall [query]                  Search saved facts
+  memory list|add|search|compact|sessions
+  skill list | show <name>        List or print skills (built-ins + .harness/skills/*.md)
+
+INTEGRATIONS & OPS
+  mcp [--allow-write] [--allow-exec] [--print-config]
+                                  Serve tools over MCP stdio (read-only by default)
+  hooks list | test <event>       Inspect or explicitly test .harness/hooks.json hooks
+  trust [--revoke] [--list]       Trust this workspace so project hooks may run
+  status [--json]                 Show harness/project/session status
+  doctor [--json]                 Audit config, endpoint, model, tools, trust, detection
+  trace [session] [--limit N]     List sessions or inspect a session event trace
+  update [--check] [--apply] [--force] [--json]
+                                  Check GitHub releases; --apply installs a verified binary
+  help | version
+
+COMMON OPTIONS
+  --workspace <path>, -C <path>   Project directory (default: current directory)
+  --yes, -y                       Auto-approve mutating tools for this run (use deliberately)
+  --read-only                     Deny writes and command execution (plan/inspect mode)
+  --model <name>                  Model id (else HARNESS_MODEL, config, or auto-detect)
+  --base-url <url>                OpenAI-compatible API root (default http://127.0.0.1:11434/v1)
+  --quiet                         Suppress progress output (still prints final summary/answer)
+  --resume [SESSION]              Resume latest or named session (launch)
+  --help, -h                      Show help
+
+ENVIRONMENT
+  HARNESS_BASE_URL, HARNESS_MODEL, HARNESS_API_KEY (or OPENAI_API_KEY), HARNESS_TIMEOUT_SECS
+  HARNESS_HOME (trust store, default ~/.ultimate-harness), HARNESS_UPDATE_REPO (owner/repo)
+  HARNESS_NO_COLOR=1 / NO_COLOR  Disable ANSI colors
+
+NOTES
+  - Model keys are read from the environment and never stored in config, memory, or logs.
+  - The default model is auto-detected from a local Ollama/OpenAI-compatible endpoint.
+  - Project hooks run only after `uh trust`; untrusted repos cannot self-trust.
+  - Shell commands run with your user permissions via `sh -c` (there is no OS sandbox).
+"#
+    )
+}
+
+fn ensure_harness(root: &Path) -> Result<(HarnessPaths, bool), String> {
+    let paths = HarnessPaths::new(root);
+    let auto = !paths.is_initialized();
+    if auto {
+        init::init_workspace(root)?;
+    }
+    Ok((HarnessPaths::new(root), auto))
+}
+
+fn effective_mode(cfg: &Config, trusted: bool, yes: bool, read_only: bool) -> ApprovalMode {
+    tools::effective_approval(&cfg.approval, trusted, yes, read_only)
+}
+
+// ---------------------------------------------------------------------------
+// init / understand / build / test / verify / play
+// ---------------------------------------------------------------------------
+
+fn cmd_init(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--build", ""), ("--quiet", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh init [path] [--build] [--workspace PATH] [--quiet]\n\nScaffold .harness/, HARNESS.md, AGENTS.md managed block, skills, memory, hooks, custom-play file, and MCP snippet. Never overwrites user-owned files; refreshes the managed snapshot block."
+        );
+        return 0;
+    }
+    let path_arg = p.positionals.first().map(|s| s.as_str()).or(p.workspace());
+    let root = match workspace_root(path_arg) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let quiet = p.flag("--quiet");
+    let outcome = match init::init_workspace(&root) {
+        Ok(o) => o,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    if !quiet {
+        println!("{}", init::render_init_summary(&outcome));
+        println!("\nNext steps:");
+        println!(
+            "  {}  Refresh project map and rules snapshot",
+            ui::cyan("uh understand")
+        );
+        println!(
+            "  {}  Launch the interactive agent (or `uh launch \"task\"`)",
+            ui::cyan("uh launch")
+        );
+        println!(
+            "  {}  Run detected build/tests",
+            ui::cyan("uh build && uh test")
+        );
+    }
+    if p.flag("--build") {
+        let paths = HarnessPaths::new(&root);
+        let cfg = paths.load_config();
+        let info = match detect::refresh_and_save(&paths) {
+            Ok(i) => i,
+            Err(e) => {
+                ui::err(&e);
+                return 1;
+            }
+        };
+        let play = match plays::builtin_play("build", &info) {
+            Ok(pl) => pl,
+            Err(e) => {
+                ui::err(&e);
+                return 1;
+            }
+        };
+        let opts = PlayRunOptions {
+            config: cfg,
+            project: info,
+            approval: ApprovalMode::ReadOnly,
+            model: None,
+            base_url: None,
+            quiet,
+        };
+        match plays::run_play(&play, &paths, &opts) {
+            Ok(report) => {
+                if quiet {
+                    println!("build: {}", if report.success { "PASS" } else { "FAIL" });
+                }
+                return if report.success { 0 } else { 1 };
+            }
+            Err(e) => {
+                ui::err(&e);
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+fn cmd_understand(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", ""), ("--quiet", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh understand [--json] [--workspace PATH] [--quiet]\n\nRun the deterministic scanner: languages, stacks, build/test/lint/run commands, entry points, structure, key-file symbols, git state, test signals, and notes. Writes .harness/UNDERSTANDING.md + state and refreshes the managed snapshot in HARNESS.md."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let (paths, auto) = match ensure_harness(&root) {
+        Ok(v) => v,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let info = match detect::refresh_and_save(&paths) {
+        Ok(i) => i,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    if p.flag("--json") {
+        match serde_json::to_string_pretty(&info) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                ui::err(&e.to_string());
+                return 1;
+            }
+        }
+    } else if !p.flag("--quiet") {
+        if auto {
+            ui::info("Auto-initialized Ultimate Harness for this workspace.");
+        }
+        println!("{}", detect::render_report(&info));
+        println!(
+            "\n{}",
+            ui::dim(
+                "Saved: .harness/UNDERSTANDING.md and .harness/state/project.json (managed snapshot refreshed in HARNESS.md)"
+            )
+        );
+    }
+    0
+}
+
+fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--fix", ""),
+            ("--yes", "-y"),
+            ("--read-only", ""),
+            ("--quiet", ""),
+        ],
+        &[("--workspace", "-C"), ("--model", ""), ("--base-url", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh {kind} [--fix] [--workspace PATH] [--yes] [--read-only] [--model M] [--base-url URL] [--quiet]\n\n{}",
+            if kind == "build" {
+                "Run the detected build command. --fix runs the deterministic build check first; only if it fails, an agent session diagnoses and fixes the cause, then the build is re-verified."
+            } else {
+                "Run the detected test command. --fix runs tests first; only if they fail, an agent session diagnoses and fixes the cause, then tests are re-verified."
+            }
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let (paths, auto) = match ensure_harness(&root) {
+        Ok(v) => v,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    if auto && !p.flag("--quiet") && !p.flag("--fix") {
+        ui::info("Auto-initialized Ultimate Harness for this workspace.");
+    }
+    let cfg = paths.load_config();
+    let quiet = p.flag("--quiet");
+    let info = match detect::refresh_and_save(&paths) {
+        Ok(i) => i,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let trusted = config::is_trusted(&paths.root);
+    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), p.flag("--read-only"));
+    let play_name = if p.flag("--fix") {
+        if kind == "build" { "fix" } else { "fix-tests" }
+    } else {
+        kind
+    };
+    let play = match plays::builtin_play(play_name, &info) {
+        Ok(pl) => pl,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let opts = PlayRunOptions {
+        config: cfg,
+        project: info,
+        approval,
+        model: p.value("--model").map(|s| s.to_string()),
+        base_url: p.value("--base-url").map(|s| s.to_string()),
+        quiet,
+    };
+    match plays::run_play(&play, &paths, &opts) {
+        Ok(report) => {
+            if quiet {
+                println!("{kind}: {}", if report.success { "PASS" } else { "FAIL" });
+            }
+            if report.success { 0 } else { 1 }
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
+}
+
+fn cmd_verify(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--fix", ""),
+            ("--yes", "-y"),
+            ("--read-only", ""),
+            ("--quiet", ""),
+        ],
+        &[("--workspace", "-C"), ("--model", ""), ("--base-url", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh verify [--fix] [--workspace PATH] [--yes] [--read-only] [--model M] [--base-url URL] [--quiet]\n\nRun build, tests, and optional lint as a checked chain. With --fix, failing build/tests trigger the fix play first, then a clean verify pass runs."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let (paths, _auto) = match ensure_harness(&root) {
+        Ok(v) => v,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let cfg = paths.load_config();
+    let quiet = p.flag("--quiet");
+    let info = match detect::refresh_and_save(&paths) {
+        Ok(i) => i,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let trusted = config::is_trusted(&paths.root);
+    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), p.flag("--read-only"));
+    let opts = PlayRunOptions {
+        config: cfg,
+        project: info.clone(),
+        approval,
+        model: p.value("--model").map(|s| s.to_string()),
+        base_url: p.value("--base-url").map(|s| s.to_string()),
+        quiet,
+    };
+    if p.flag("--fix") {
+        let build = info.primary().and_then(|s| s.build.clone());
+        let test = info.primary().and_then(|s| s.test.clone());
+        if build.is_none() && test.is_none() {
+            ui::err(
+                "No build or test command detected for the primary stack. Add a custom play in .harness/plays.json.",
+            );
+            return 1;
+        }
+        if build.is_some() {
+            let play = match plays::builtin_play("fix", &info) {
+                Ok(pl) => pl,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            match plays::run_play(&play, &paths, &opts) {
+                Ok(r) if r.success => {}
+                Ok(_) => return 1,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            }
+        }
+        if test.is_some() {
+            let play = match plays::builtin_play("fix-tests", &info) {
+                Ok(pl) => pl,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            match plays::run_play(&play, &paths, &opts) {
+                Ok(r) if r.success => {}
+                Ok(_) => return 1,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            }
+        }
+    }
+    let play = match plays::builtin_play("verify", &info) {
+        Ok(pl) => pl,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    match plays::run_play(&play, &paths, &opts) {
+        Ok(report) => {
+            if quiet {
+                println!("verify: {}", if report.success { "PASS" } else { "FAIL" });
+            }
+            if report.success { 0 } else { 1 }
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
+}
+
+fn cmd_play(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--yes", "-y"),
+            ("--read-only", ""),
+            ("--quiet", ""),
+        ],
+        &[("--workspace", "-C"), ("--model", ""), ("--base-url", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh play list | run <name> [--workspace PATH] [--yes] [--read-only] [--model M] [--base-url URL] [--quiet]\n\nBuilt-in plays: understand, build, test, verify, fix, fix-tests, review. Add custom DAGs in .harness/plays.json (steps: command | agent | scan | note, with needs / when_failed / optional)."
+        );
+        return 0;
+    }
+    let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("list");
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    match sub {
+        "list" | "ls" => {
+            let (paths, _) = match ensure_harness(&root) {
+                Ok(v) => v,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let info = match detect::refresh_and_save(&paths) {
+                Ok(i) => i,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            match plays::render_play_list(&info, &paths) {
+                Ok(s) => {
+                    println!("{s}");
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "run" => {
+            let Some(name) = p.positionals.get(1) else {
+                ui::err("play run requires a play name: uh play run <name>");
+                return 2;
+            };
+            let (paths, _) = match ensure_harness(&root) {
+                Ok(v) => v,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let cfg = paths.load_config();
+            let quiet = p.flag("--quiet");
+            let info = match detect::refresh_and_save(&paths) {
+                Ok(i) => i,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let trusted = config::is_trusted(&paths.root);
+            let approval = effective_mode(&cfg, trusted, p.flag("--yes"), p.flag("--read-only"));
+            let play = match plays::resolve_play(name, &info, &paths) {
+                Ok(pl) => pl,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let opts = PlayRunOptions {
+                config: cfg,
+                project: info,
+                approval,
+                model: p.value("--model").map(|s| s.to_string()),
+                base_url: p.value("--base-url").map(|s| s.to_string()),
+                quiet,
+            };
+            match plays::run_play(&play, &paths, &opts) {
+                Ok(report) => {
+                    if quiet {
+                        println!("{name}: {}", if report.success { "PASS" } else { "FAIL" });
+                    }
+                    if report.success { 0 } else { 1 }
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        other => {
+            ui::err(&format!(
+                "unknown play subcommand `{other}` (use `uh play list` or `uh play run <name>`)"
+            ));
+            2
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// launch / REPL
+// ---------------------------------------------------------------------------
+
+fn build_launch_options(
+    p: &Parsed,
+    approval: ApprovalMode,
+    resume: bool,
+    session_id: Option<String>,
+    quiet: bool,
+) -> Result<AgentOptions, String> {
+    let max_steps = match p.value("--max-steps") {
+        Some(v) => Some(
+            v.parse::<usize>()
+                .map_err(|_| format!("--max-steps must be a positive integer (got `{v}`)"))?
+                .clamp(1, 64),
+        ),
+        None => None,
+    };
+    Ok(AgentOptions {
+        model: p.value("--model").map(|s| s.to_string()),
+        base_url: p.value("--base-url").map(|s| s.to_string()),
+        api_key: None,
+        max_steps,
+        approval,
+        session_id,
+        resume,
+        quiet,
+        timeout_secs: None,
+        project: None,
+    })
+}
+
+fn print_launch_banner(session: &AgentSession, interactive: bool) {
+    ui::header(&format!(
+        "Ultimate Harness v{} — {}",
+        VERSION, session.project.name
+    ));
+    ui::key_value("model", &session.model);
+    ui::key_value("endpoint", &session.base_url);
+    ui::key_value(
+        "session",
+        &format!(
+            "{}{}",
+            session.session_id,
+            if session.resumed { " (resumed)" } else { "" }
+        ),
+    );
+    ui::key_value(
+        "mode",
+        &format!(
+            "approval={} · workspace={} · hooks={}",
+            session.approval.label(),
+            if session.trusted {
+                "trusted"
+            } else {
+                "untrusted"
+            },
+            if session.trusted {
+                "enabled"
+            } else {
+                "skipped"
+            }
+        ),
+    );
+    let facts = memory::load_facts(&session.paths).len();
+    let skills = skills::list_skills(&session.paths).len();
+    ui::key_value(
+        "harness",
+        &format!(
+            "{facts} fact(s) · {skills} skill(s) · {} · {}",
+            session
+                .project
+                .primary()
+                .map(|s| format!("stack={}", s.kind))
+                .unwrap_or_else(|| "stack=unknown".into()),
+            if session.resumed {
+                format!("{} message(s) restored", session.messages.len())
+            } else {
+                "new session".into()
+            }
+        ),
+    );
+    if interactive {
+        println!(
+            "\n{}",
+            ui::dim(
+                "  Type a task, or /help for commands. /exit quits. Approvals are requested before writes and shell commands."
+            )
+        );
+    }
+    ui::line();
+}
+
+fn print_repl_help() {
+    println!(
+        "{}\n  /help                 Show this help\n  /status               Session, model, approval, memory, todos, stack\n  /model [name]         Show or change the model for this session\n  /approval [mode]      Show or set approval mode: ask | auto | read-only\n  /understand           Refresh deterministic project map + rules snapshot\n  /build [--fix]        Run build play (optionally with agent repair)\n  /test [--fix]         Run test play (optionally with agent repair)\n  /verify               Run build + tests + optional lint\n  /memory [query]       Search project facts (empty = recent)\n  /remember <text>      Save a durable project fact\n  /skills               List skills\n  /skill <name>         Load a skill\n  /todo                 Show session todo list\n  /compact              Drop earlier turns from active context (log is preserved)\n  /new                  Start a fresh session\n  /resume [session]     Resume latest or named session\n  /exit, /quit          End session and exit",
+        ui::bold("Slash commands:")
+    );
+}
+
+fn print_repl_status(session: &AgentSession) {
+    ui::line();
+    ui::key_value(
+        "session",
+        &format!(
+            "{}{}",
+            session.session_id,
+            if session.resumed { " (resumed)" } else { "" }
+        ),
+    );
+    ui::key_value("model", &session.model);
+    ui::key_value("endpoint", &session.base_url);
+    ui::key_value("approval", session.approval.label());
+    ui::key_value(
+        "trust",
+        if session.trusted {
+            "trusted (hooks enabled)"
+        } else {
+            "untrusted (hooks skipped)"
+        },
+    );
+    ui::key_value("messages", &session.messages.len().to_string());
+    ui::key_value(
+        "facts",
+        &memory::load_facts(&session.paths).len().to_string(),
+    );
+    ui::key_value(
+        "skills",
+        &skills::list_skills(&session.paths).len().to_string(),
+    );
+    if let Some(s) = session.project.primary() {
+        ui::key_value("stack", &format!("{} ({})", s.kind, s.manifest));
+        ui::key_value("build", s.build.as_deref().unwrap_or("none"));
+        ui::key_value("test", s.test.as_deref().unwrap_or("none"));
+    }
+    if session.todos.is_empty() {
+        ui::key_value("todos", "(none)");
+    } else {
+        ui::key_value("todos", "");
+        for t in &session.todos {
+            let mark = match t.status.as_str() {
+                "done" => "[x]",
+                "in_progress" => "[~]",
+                _ => "[ ]",
+            };
+            println!("    {mark} {}", t.text);
+        }
+    }
+    ui::line();
+}
+
+fn repl_play(session: &mut AgentSession, play_name: &str) -> Result<bool, String> {
+    let paths = HarnessPaths::new(&session.paths.root);
+    let info = detect::refresh_and_save(&paths)?;
+    let play = plays::builtin_play(play_name, &info)?;
+    let opts = PlayRunOptions {
+        config: session.config.clone(),
+        project: info,
+        approval: session.approval,
+        model: Some(session.model.clone()),
+        base_url: Some(session.base_url.clone()),
+        quiet: false,
+    };
+    let report = plays::run_play(&play, &paths, &opts)?;
+    session.refresh_system_prompt();
+    Ok(report.success)
+}
+
+enum ReplAction {
+    Continue,
+    Exit,
+    New,
+    Resume(Option<String>),
+}
+
+fn handle_slash(session: &mut AgentSession, line: &str) -> ReplAction {
+    let mut parts = line.split_whitespace();
+    let cmd = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    let arg = rest.join(" ");
+    match cmd {
+        "/help" | "/?" => print_repl_help(),
+        "/exit" | "/quit" | "/q" => return ReplAction::Exit,
+        "/new" => return ReplAction::New,
+        "/resume" => {
+            return ReplAction::Resume(if arg.trim().is_empty() {
+                None
+            } else {
+                Some(arg.trim().to_string())
+            });
+        }
+        "/status" => print_repl_status(session),
+        "/model" => {
+            if arg.trim().is_empty() {
+                ui::info(&format!(
+                    "model: {} (endpoint {})",
+                    session.model, session.base_url
+                ));
+            } else {
+                session.set_model(arg.trim());
+                ui::ok(&format!("Session model set to {}.", session.model));
+            }
+        }
+        "/approval" => {
+            if arg.trim().is_empty() {
+                ui::info(&format!("approval mode: {}", session.approval.label()));
+            } else {
+                let a = arg.trim().to_ascii_lowercase();
+                if ["ask", "auto", "yes", "read-only", "readonly", "plan"].contains(&a.as_str()) {
+                    let mode = ApprovalMode::parse(&a);
+                    session.set_approval(mode);
+                    ui::ok(&format!("Approval mode set to {}.", mode.label()));
+                } else {
+                    ui::warn("usage: /approval ask | auto | read-only");
+                }
+            }
+        }
+        "/understand" => match repl_play(session, "understand") {
+            Ok(_) => {}
+            Err(e) => ui::err(&e),
+        },
+        "/build" => {
+            let name = if rest.contains(&"--fix") {
+                "fix"
+            } else {
+                "build"
+            };
+            if let Err(e) = repl_play(session, name) {
+                ui::err(&e);
+            }
+        }
+        "/test" => {
+            let name = if rest.contains(&"--fix") {
+                "fix-tests"
+            } else {
+                "test"
+            };
+            if let Err(e) = repl_play(session, name) {
+                ui::err(&e);
+            }
+        }
+        "/verify" => {
+            if let Err(e) = repl_play(session, "verify") {
+                ui::err(&e);
+            }
+        }
+        "/memory" => {
+            let facts = memory::search_facts(&session.paths, arg.trim(), 12);
+            println!("{}", memory::format_facts(&facts));
+        }
+        "/remember" => {
+            if arg.trim().is_empty() {
+                ui::warn("usage: /remember <durable fact>");
+            } else {
+                match memory::add_fact(&session.paths, arg.trim(), &[], "cli") {
+                    Ok(f) => ui::ok(&format!("Remembered ({}).", f.id)),
+                    Err(e) => ui::err(&e),
+                }
+            }
+        }
+        "/skills" => println!(
+            "{}",
+            skills::render_index(&skills::list_skills(&session.paths))
+        ),
+        "/skill" => {
+            if arg.trim().is_empty() {
+                ui::warn("usage: /skill <name>");
+            } else {
+                match skills::load_skill(&session.paths, arg.trim()) {
+                    Some(s) => println!("{}", skills::render_skill(&s)),
+                    None => ui::err(&format!(
+                        "unknown skill `{}`; use /skills to list",
+                        arg.trim()
+                    )),
+                }
+            }
+        }
+        "/todo" => {
+            if session.todos.is_empty() {
+                println!("{}", ui::dim("No todos in this session."));
+            } else {
+                for t in &session.todos {
+                    let mark = match t.status.as_str() {
+                        "done" => "[x]",
+                        "in_progress" => "[~]",
+                        _ => "[ ]",
+                    };
+                    println!("{mark} {}", t.text);
+                }
+            }
+        }
+        "/compact" => {
+            let dropped = session.compact_now();
+            if dropped == 0 {
+                ui::info("Nothing to compact (only the current turn is in context).");
+            } else {
+                ui::ok(&format!(
+                    "Compacted {dropped} older message(s); full transcript remains in the session log."
+                ));
+            }
+        }
+        other => {
+            ui::warn(&format!(
+                "Unknown command `{other}`. Type /help for available commands."
+            ));
+        }
+    }
+    ReplAction::Continue
+}
+
+fn cmd_launch(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--yes", "-y"),
+            ("--read-only", ""),
+            ("--resume", ""),
+            ("--new", ""),
+            ("--quiet", ""),
+        ],
+        &[
+            ("--workspace", "-C"),
+            ("--model", ""),
+            ("--base-url", ""),
+            ("--max-steps", ""),
+            ("--session", ""),
+        ],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh launch [prompt...] [options]\n\n\
+Launch the durable agent harness. With no prompt it starts an interactive REPL; with a prompt it runs one turn and exits. If the workspace has no harness yet, it is auto-initialized.\n\n\
+OPTIONS:\n  --workspace PATH, -C PATH   Project directory\n  --model NAME                Model id (else HARNESS_MODEL, config, auto-detect)\n  --base-url URL              OpenAI-compatible API root\n  --yes, -y                   Auto-approve writes/commands for this run\n  --read-only                 Deny writes/commands (inspect/plan mode)\n  --resume [SESSION]          Resume latest or named session\n  --session ID                Resume a specific session id\n  --new                       Force a new session even if resuming\n  --max-steps N               Tool model-call budget per user turn (default 16)\n  --quiet                     Suppress banner/progress; single-shot prints only the answer\n\n\
+Interactive slash commands: /help /status /model /approval /understand /build /test /verify /memory /remember /skills /skill /todo /compact /new /resume /exit"
+        );
+        return 0;
+    }
+    if p.flag("--new") && (p.flag("--resume") || p.value("--session").is_some()) {
+        ui::err("--new cannot be combined with --resume or --session");
+        return 2;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let quiet = p.flag("--quiet");
+    let (paths, auto) = match ensure_harness(&root) {
+        Ok(v) => v,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    if auto && !quiet {
+        ui::info(
+            "No harness found here — auto-initialized .harness/, HARNESS.md, and AGENTS.md block.",
+        );
+        let _ = detect::refresh_and_save(&paths);
+    }
+    let cfg = paths.load_config();
+    let trusted = config::is_trusted(&paths.root);
+    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), p.flag("--read-only"));
+
+    let mut session_id = p.value("--session").map(|s| s.to_string());
+    let resume = p.flag("--resume") || session_id.is_some();
+    let mut prompt_parts = p.positionals.clone();
+    if p.flag("--resume")
+        && session_id.is_none()
+        && !prompt_parts.is_empty()
+        && memory::session_exists(&paths, &prompt_parts[0])
+    {
+        session_id = Some(prompt_parts.remove(0));
+    }
+    let prompt = prompt_parts.join(" ");
+    let launch_opts = match build_launch_options(&p, approval, resume, session_id, quiet) {
+        Ok(o) => o,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+
+    if !prompt.trim().is_empty() {
+        let mut session = match AgentSession::new(&root, cfg, launch_opts) {
+            Ok(s) => s,
+            Err(e) => {
+                ui::err(&e);
+                return 1;
+            }
+        };
+        if !quiet {
+            print_launch_banner(&session, false);
+            println!("\n{} {}", ui::blue("you›"), prompt);
+        }
+        let result = session.send(&prompt);
+        let reason = if result.is_ok() { "exit" } else { "error" };
+        session.finish(reason);
+        return match result {
+            Ok(outcome) => {
+                if quiet {
+                    println!("{}", outcome.text);
+                } else {
+                    println!(
+                        "{}",
+                        ui::dim(&format!(
+                            "\n  [session {} · {} step(s) · {} tool call(s){}{}]",
+                            session.session_id,
+                            outcome.steps,
+                            outcome.tool_calls,
+                            if outcome.budget_exhausted {
+                                " · final answer after step budget"
+                            } else {
+                                ""
+                            },
+                            if session.resumed { " · resumed" } else { "" }
+                        ))
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        };
+    }
+
+    // Interactive REPL
+    let mut session = match AgentSession::new(&root, cfg, launch_opts) {
+        Ok(s) => s,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    if !quiet {
+        print_launch_banner(&session, true);
+    }
+    loop {
+        let Some(line) = ui::prompt_line(&format!("{} ", ui::cyan("uh›"))) else {
+            println!();
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('/') {
+            match handle_slash(&mut session, trimmed) {
+                ReplAction::Continue => {}
+                ReplAction::Exit => break,
+                ReplAction::New => {
+                    let opts = match build_launch_options(&p, session.approval, false, None, quiet)
+                    {
+                        Ok(o) => o,
+                        Err(e) => {
+                            ui::err(&e);
+                            continue;
+                        }
+                    };
+                    match AgentSession::new(&root, session.config.clone(), opts) {
+                        Ok(fresh) => {
+                            session.finish("new-session");
+                            if !quiet {
+                                print_launch_banner(&fresh, true);
+                            }
+                            session = fresh;
+                        }
+                        Err(e) => ui::err(&format!("could not start new session: {e}")),
+                    }
+                }
+                ReplAction::Resume(id) => {
+                    if let Some(ref sid) = id {
+                        if !memory::session_exists(&session.paths, sid) {
+                            ui::err(&format!(
+                                "session not found: {sid}. Use /status or `uh trace` to list sessions."
+                            ));
+                            continue;
+                        }
+                    }
+                    let opts =
+                        match build_launch_options(&p, session.approval, true, id.clone(), quiet) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                ui::err(&e);
+                                continue;
+                            }
+                        };
+                    match AgentSession::new(&root, session.config.clone(), opts) {
+                        Ok(resumed) => {
+                            if !quiet {
+                                print_launch_banner(&resumed, true);
+                            }
+                            session = resumed;
+                        }
+                        Err(e) => ui::err(&format!("could not resume session: {e}")),
+                    }
+                }
+            }
+            continue;
+        }
+        if let Err(e) = session.send(trimmed) {
+            ui::err(&e);
+        }
+    }
+    session.finish("exit");
+    0
+}
+
+// ---------------------------------------------------------------------------
+// memory / skills / hooks / trust
+// ---------------------------------------------------------------------------
+
+fn cmd_memory(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--quiet", "")],
+        &[("--workspace", "-C"), ("--tags", ""), ("--limit", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh memory list | add <text> [--tags a,b] | search <query> | compact | sessions | recall [query]\n\nAliases: `uh remember <text>` = memory add; `uh recall [query]` = memory search.\nFacts live in .harness/memory/facts.jsonl; sessions live in .harness/sessions/*.jsonl. Credential-looking text is refused."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let (paths, _) = match ensure_harness(&root) {
+        Ok(v) => v,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("list");
+    let rest = if p.positionals.len() > 1 {
+        p.positionals[1..].join(" ")
+    } else {
+        String::new()
+    };
+    match sub {
+        "list" | "ls" => {
+            let facts = memory::load_facts(&paths);
+            if facts.is_empty() {
+                println!("No saved facts yet. Add one with `uh remember \"...\"`.");
+            } else {
+                for f in facts {
+                    let tags = if f.tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", f.tags.join(", "))
+                    };
+                    println!("- ({}, {}) {}{}", f.id, f.created_at, f.text, tags);
+                }
+            }
+            0
+        }
+        "add" | "remember" => {
+            if rest.trim().is_empty() {
+                ui::err("usage: uh remember <text> [--tags a,b]");
+                return 2;
+            }
+            let tags: Vec<String> = p
+                .value("--tags")
+                .map(|s| {
+                    s.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            match memory::add_fact(&paths, &rest, &tags, "cli") {
+                Ok(f) => {
+                    if p.flag("--quiet") {
+                        println!("{}", f.id);
+                    } else {
+                        println!("Remembered ({}): {}", f.id, f.text);
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "search" | "recall" => {
+            let limit = p
+                .value("--limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10)
+                .clamp(1, 50);
+            let facts = memory::search_facts(&paths, &rest, limit);
+            println!("{}", memory::format_facts(&facts));
+            0
+        }
+        "compact" => match memory::compact_facts(&paths) {
+            Ok((removed, kept)) => {
+                println!("Memory compacted: removed {removed} duplicate(s), kept {kept} fact(s).");
+                0
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        },
+        "sessions" => {
+            let sessions = memory::list_sessions(&paths);
+            println!("{}", memory::format_session_summaries(&sessions));
+            0
+        }
+        other => {
+            ui::err(&format!("unknown memory subcommand `{other}`"));
+            2
+        }
+    }
+}
+
+fn cmd_skill(args: &[String]) -> i32 {
+    let p = match parse_args(args, &[("--help", "-h")], &[("--workspace", "-C")]) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh skill list | show <name> [--workspace PATH]\n\nSkills are procedural instructions: built-ins (plan, debug, verify, review, refactor, ship, onboard) plus project skills in .harness/skills/*.md (YAML-ish frontmatter: name, description)."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let (paths, _) = match ensure_harness(&root) {
+        Ok(v) => v,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("list");
+    match sub {
+        "list" | "ls" => {
+            println!("{}", skills::render_index(&skills::list_skills(&paths)));
+            0
+        }
+        "show" => {
+            let Some(name) = p.positionals.get(1) else {
+                ui::err("usage: uh skill show <name>");
+                return 2;
+            };
+            match skills::load_skill(&paths, name) {
+                Some(s) => {
+                    println!("{}", skills::render_skill(&s));
+                    0
+                }
+                None => {
+                    ui::err(&format!("unknown skill `{name}`; run `uh skill list`"));
+                    1
+                }
+            }
+        }
+        other => {
+            ui::err(&format!(
+                "unknown skill subcommand `{other}` (use list or show)"
+            ));
+            2
+        }
+    }
+}
+
+fn cmd_hooks(args: &[String]) -> i32 {
+    let p = match parse_args(args, &[("--help", "-h")], &[("--workspace", "-C")]) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh hooks list | test <event> [--workspace PATH]\n\n\
+Hooks are configured in .harness/hooks.json as {{\"hooks\":[{{\"event\":\"post_edit\",\"command\":\"...\",\"enabled\":true,\"timeout_secs\":30}}]}}.\n\
+Events: {}.\n\
+Commands run via `sh -c` with event JSON on stdin and HARNESS_EVENT / HARNESS_WORKSPACE env vars. Project hooks are skipped until the workspace is trusted with `uh trust`; `hooks test` runs explicitly for debugging.",
+            hooks::ALL_EVENTS.join(", ")
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let (paths, _) = match ensure_harness(&root) {
+        Ok(v) => v,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("list");
+    match sub {
+        "list" | "ls" => match hooks::load_hooks(&paths) {
+            Ok(file) => {
+                if file.hooks.is_empty() {
+                    println!(
+                        "No hooks configured. Add entries to .harness/hooks.json. Events: {}",
+                        hooks::ALL_EVENTS.join(", ")
+                    );
+                } else {
+                    let trusted = config::is_trusted(&paths.root);
+                    if !trusted {
+                        ui::warn(
+                            "Workspace is not trusted: these hooks are skipped during runs until `uh trust`.",
+                        );
+                    }
+                    for h in file.hooks {
+                        println!(
+                            "- {} `{}` [{} , timeout {}s]",
+                            if h.enabled { "enabled" } else { "disabled" },
+                            h.event,
+                            h.command,
+                            h.timeout_secs
+                        );
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        },
+        "test" => {
+            let Some(event) = p.positionals.get(1) else {
+                ui::err("usage: uh hooks test <event>");
+                return 2;
+            };
+            if !hooks::ALL_EVENTS.contains(&event.as_str()) {
+                ui::err(&format!(
+                    "unknown hook event `{event}`. Events: {}",
+                    hooks::ALL_EVENTS.join(", ")
+                ));
+                return 2;
+            }
+            let trusted = config::is_trusted(&paths.root);
+            let out = hooks::run_event(&paths, event, &json!({"manual": true}), true);
+            if let Some(err) = out.error {
+                ui::err(&err);
+                return 1;
+            }
+            if out.results.is_empty() {
+                println!("No hooks registered for event `{event}`.");
+            } else {
+                if !trusted {
+                    ui::warn(
+                        "This test ran explicitly even though the workspace is untrusted; normal harness runs skip hooks until `uh trust`.",
+                    );
+                }
+                for r in &out.results {
+                    println!(
+                        "{} {}",
+                        ui::badge(r.ok, if r.ok { "pass" } else { "fail" }),
+                        r.command
+                    );
+                    if !r.stdout.trim().is_empty() {
+                        println!("  stdout: {}", r.stdout.trim());
+                    }
+                    if !r.stderr.trim().is_empty() {
+                        println!("  stderr: {}", r.stderr.trim());
+                    }
+                }
+                if out.blocked() {
+                    return 1;
+                }
+            }
+            0
+        }
+        other => {
+            ui::err(&format!(
+                "unknown hooks subcommand `{other}` (use list or test)"
+            ));
+            2
+        }
+    }
+}
+
+fn cmd_trust(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--revoke", ""), ("--list", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh trust [--revoke] [--list] [--workspace PATH]\n\nTrust is stored per-user (outside the repo) in ~/.ultimate-harness/trust.json. Trusting a workspace lets its .harness/hooks.json hooks run and lets a project config's `auto` approval setting take effect. It does NOT bypass destructive-command blocks or turn off approvals when mode is ask."
+        );
+        return 0;
+    }
+    if p.flag("--list") {
+        let list = config::list_trusted();
+        if list.is_empty() {
+            println!("No trusted workspaces.");
+        } else {
+            for path in list {
+                println!("{path}");
+            }
+        }
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let revoke = p.flag("--revoke");
+    match config::set_trusted(&root, !revoke) {
+        Ok(_) => {
+            if revoke {
+                ui::ok(&format!(
+                    "Revoked trust for {}. Project hooks are now skipped.",
+                    root.display()
+                ));
+            } else {
+                ui::ok(&format!(
+                    "Trusted {}. Project hooks in .harness/hooks.json may now run during harness steps.",
+                    root.display()
+                ));
+            }
+            0
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mcp / status / doctor / update / trace
+// ---------------------------------------------------------------------------
+
+fn cmd_mcp(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--allow-write", ""),
+            ("--allow-exec", ""),
+            ("--print-config", ""),
+        ],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh mcp [--workspace PATH] [--allow-write] [--allow-exec] [--print-config]\n\nServe Ultimate Harness tools over MCP stdio (newline-delimited JSON-RPC 2.0). Default is read-only tools (project_map, list_files, read_file, search_files, git_status, git_diff, recall, load_skill). --allow-write adds write_file, edit_file, remember. --allow-exec adds run_command, run_build, run_test, run_lint. Use --print-config to emit a .mcp.json snippet. stdout is reserved for protocol messages; logs never go there."
+        );
+        return 0;
+    }
+    if p.flag("--print-config") {
+        println!("{}", mcp::mcp_config_json());
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    mcp::run_stdio(&root, p.flag("--allow-write"), p.flag("--allow-exec"))
+}
+
+fn env_or_config(env_name: &str, cfg_value: &str) -> String {
+    if let Ok(v) = std::env::var(env_name) {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    cfg_value.to_string()
+}
+
+fn cmd_status(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh status [--json] [--workspace PATH]\n\nShow harness version, configuration, model/endpoint precedence, trust and approval mode, latest session, memory/skills counts, hooks, and detected stack."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let initialized = paths.is_initialized();
+    let cfg = paths.load_config();
+    let info = detect::load_project_state(&paths).or_else(|| detect::scan_project(&root).ok());
+    let trusted = config::is_trusted(&paths.root);
+    let approval = effective_mode(&cfg, trusted, false, false);
+    let model_setting = env_or_config("HARNESS_MODEL", &cfg.model);
+    let base_url = agent::normalize_base_url(&env_or_config("HARNESS_BASE_URL", &cfg.base_url));
+    let sessions = memory::list_sessions(&paths);
+    let latest = sessions.first().map(|s| s.id.clone());
+    let facts = memory::load_facts(&paths).len();
+    let skill_count = skills::list_skills(&paths).len();
+    let custom_plays = plays::load_custom_plays(&paths)
+        .map(|p| p.len())
+        .unwrap_or(0);
+    let hook_count = hooks::load_hooks(&paths)
+        .map(|h| h.hooks.len())
+        .unwrap_or(0);
+    let primary = info.as_ref().and_then(|i| i.primary()).map(|s| {
+        json!({
+            "kind": s.kind, "name": s.name, "manifest": s.manifest,
+            "build": s.build, "test": s.test, "lint": s.lint,
+        })
+    });
+    if p.flag("--json") {
+        let v = json!({
+            "version": VERSION,
+            "workspace": root,
+            "initialized": initialized,
+            "config": paths.config,
+            "rules": paths.rules,
+            "trusted": trusted,
+            "approval_mode": approval.label(),
+            "model": if model_setting.is_empty() { Value::Null } else { Value::String(model_setting) },
+            "model_source": if std::env::var("HARNESS_MODEL").map(|v| !v.trim().is_empty()).unwrap_or(false) { "env" } else if !cfg.model.is_empty() { "config" } else { "auto-detect" },
+            "base_url": base_url,
+            "primary_stack": primary,
+            "facts": facts,
+            "skills": skill_count,
+            "custom_plays": custom_plays,
+            "hooks": hook_count,
+            "sessions": sessions.len(),
+            "latest_session": latest,
+            "project_state_at": info.as_ref().map(|i| i.generated_at.clone()),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into())
+        );
+        return 0;
+    }
+    ui::header(&format!("Ultimate Harness v{VERSION} — status"));
+    ui::key_value("workspace", &root.display().to_string());
+    ui::key_value(
+        "initialized",
+        if initialized {
+            "yes"
+        } else {
+            "no (auto-inits on launch/build/understand)"
+        },
+    );
+    ui::key_value("config", &rel_display(&root, &paths.config));
+    ui::key_value("rules", &rel_display(&root, &paths.rules));
+    ui::key_value(
+        "trust",
+        if trusted {
+            "trusted (hooks enabled)"
+        } else {
+            "untrusted (hooks skipped; run `uh trust`)"
+        },
+    );
+    ui::key_value(
+        "approval",
+        &format!("{} (effective default)", approval.label()),
+    );
+    ui::key_value(
+        "model",
+        &if model_setting.is_empty() {
+            "(auto-detect at launch)".to_string()
+        } else {
+            model_setting
+        },
+    );
+    ui::key_value("endpoint", &base_url);
+    if let Some(s) = primary.as_ref() {
+        ui::key_value(
+            "stack",
+            &format!(
+                "{} ({}); build={} test={} lint={}",
+                s["kind"].as_str().unwrap_or("?"),
+                s["manifest"].as_str().unwrap_or("?"),
+                s["build"].as_str().unwrap_or("none"),
+                s["test"].as_str().unwrap_or("none"),
+                s["lint"].as_str().unwrap_or("none")
+            ),
+        );
+    }
+    ui::key_value(
+        "memory",
+        &format!(
+            "{facts} fact(s) · {skill_count} skill(s) · {hook_count} hook(s) · {custom_plays} custom play(s)"
+        ),
+    );
+    ui::key_value(
+        "sessions",
+        &format!(
+            "{} total{}",
+            sessions.len(),
+            latest
+                .as_ref()
+                .map(|s| format!(" · latest {s}"))
+                .unwrap_or_default()
+        ),
+    );
+    if let Some(at) = info.as_ref().map(|i| i.generated_at.clone()) {
+        ui::key_value(
+            "project map",
+            &format!("generated {at} (refresh with `uh understand`)"),
+        );
+    }
+    0
+}
+
+fn check_value(name: &str, status: &str, detail: &str) -> serde_json::Value {
+    json!({"name": name, "status": status, "detail": detail})
+}
+
+fn cmd_doctor(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh doctor [--json] [--workspace PATH]\n\nAudit workspace/config validity, git/curl availability, project detection, model endpoint reachability and model choice, trust state, and memory/session health. Exit code is 1 only when a FAIL check is present."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let mut checks: Vec<serde_json::Value> = Vec::new();
+    checks.push(check_value(
+        "workspace",
+        "pass",
+        &root.display().to_string(),
+    ));
+
+    let initialized = paths.is_initialized();
+    if initialized {
+        checks.push(check_value(
+            "harness",
+            "pass",
+            &format!(".harness initialized at {}", paths.dir.display()),
+        ));
+    } else {
+        checks.push(check_value(
+            "harness",
+            "warn",
+            "not initialized yet; it auto-initializes on launch/build/understand",
+        ));
+    }
+
+    let cfg = if paths.config.is_file() {
+        match fs::read_to_string(&paths.config)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<Config>(&t).map_err(|e| e.to_string()))
+        {
+            Ok(c) => {
+                let normalized = c.clone().normalized();
+                checks.push(check_value(
+                    "config",
+                    "pass",
+                    &format!("valid JSON at {}", paths.config.display()),
+                ));
+                normalized
+            }
+            Err(e) => {
+                checks.push(check_value(
+                    "config",
+                    "fail",
+                    &format!("invalid {}: {e}", paths.config.display()),
+                ));
+                Config::default()
+            }
+        }
+    } else {
+        checks.push(check_value(
+            "config",
+            "warn",
+            "config.json not found; defaults will be used",
+        ));
+        Config::default()
+    };
+
+    let git_ok = Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    checks.push(if git_ok {
+        check_value("git", "pass", "git available (status/diff tools enabled)")
+    } else {
+        check_value(
+            "git",
+            "warn",
+            "git not found; git_status/git_diff tools will report unavailable",
+        )
+    });
+    let curl_ok = Command::new("curl")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    checks.push(if curl_ok {
+        check_value(
+            "curl",
+            "pass",
+            "curl available (HTTPS endpoints + self-update)",
+        )
+    } else {
+        check_value(
+            "curl",
+            "warn",
+            "curl not found; only plain-HTTP localhost endpoints + plain HTTP updates work",
+        )
+    });
+
+    let project = detect::scan_project(&root).ok();
+    match project.as_ref().and_then(|i| i.primary().map(|s| (i, s))) {
+        Some((info, s)) => {
+            checks.push(check_value(
+                "project",
+                "pass",
+                &format!(
+                    "{} ({}) — build: {}, test: {}, lint: {}; {} test file(s){}",
+                    s.kind,
+                    s.manifest,
+                    s.build.as_deref().unwrap_or("none"),
+                    s.test.as_deref().unwrap_or("none"),
+                    s.lint.as_deref().unwrap_or("none"),
+                    info.test_files,
+                    if info.tests_detected { "" } else { " (no test files found by path)" }
+                ),
+            ));
+        }
+        None => checks.push(check_value(
+            "project",
+            "warn",
+            "no recognized build manifest; deterministic build/test plays unavailable until a manifest exists or a custom play is added",
+        )),
+    }
+
+    let base = agent::normalize_base_url(&env_or_config("HARNESS_BASE_URL", &cfg.base_url));
+    let api_key = agent::resolve_api_key(&AgentOptions::default());
+    let explicit_env_model = std::env::var("HARNESS_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let configured_model = explicit_env_model
+        .clone()
+        .unwrap_or_else(|| cfg.model.clone());
+    match agent::list_remote_models(&base, api_key.as_deref(), 6) {
+        Ok(models) => {
+            checks.push(check_value(
+                "endpoint",
+                "pass",
+                &format!("{base} reachable — {} model(s) listed", models.len()),
+            ));
+            if !configured_model.trim().is_empty() {
+                let listed = models.iter().any(|m| {
+                    m == &configured_model || m.starts_with(&format!("{configured_model}:"))
+                });
+                checks.push(check_value(
+                    "model",
+                    if listed { "pass" } else { "warn" },
+                    &format!(
+                        "configured model `{configured_model}`{}{}",
+                        if listed {
+                            " is available"
+                        } else {
+                            " is not listed at the endpoint (it may still be pullable or remote)"
+                        },
+                        if explicit_env_model.is_some() {
+                            " via HARNESS_MODEL"
+                        } else {
+                            " from config.json"
+                        }
+                    ),
+                ));
+            } else {
+                match agent::pick_model(&models) {
+                    Some(m) => checks.push(check_value(
+                        "model",
+                        "pass",
+                        &format!("auto-selected `{m}` (override with HARNESS_MODEL or --model)"),
+                    )),
+                    None => checks.push(check_value(
+                        "model",
+                        "warn",
+                        "no chat model found at the endpoint; pull a model or set HARNESS_MODEL",
+                    )),
+                }
+            }
+        }
+        Err(e) => {
+            checks.push(check_value(
+                "endpoint",
+                "fail",
+                &format!("{base} unreachable: {e}"),
+            ));
+            checks.push(check_value(
+                "model",
+                "warn",
+                "skipped model check because the endpoint is unreachable",
+            ));
+        }
+    }
+
+    let trusted = config::is_trusted(&paths.root);
+    checks.push(if trusted {
+        check_value("trust", "pass", "workspace trusted — project hooks may run")
+    } else {
+        check_value(
+            "trust",
+            "warn",
+            "workspace untrusted — project hooks are skipped until `uh trust`",
+        )
+    });
+    let facts = memory::load_facts(&paths).len();
+    let sessions = memory::list_sessions(&paths).len();
+    checks.push(check_value(
+        "memory",
+        "pass",
+        &format!("{facts} fact(s), {sessions} session(s) on disk"),
+    ));
+    let custom = plays::load_custom_plays(&paths);
+    checks.push(match custom {
+        Ok(p) => check_value(
+            "plays",
+            "pass",
+            &format!(
+                "{} custom play(s), {} skill(s)",
+                p.len(),
+                skills::list_skills(&paths).len()
+            ),
+        ),
+        Err(e) => check_value("plays", "fail", &e),
+    });
+    if paths.hooks.is_file() {
+        checks.push(match hooks::load_hooks(&paths) {
+            Ok(h) => check_value(
+                "hooks",
+                "pass",
+                &format!("{} hook(s) configured", h.hooks.len()),
+            ),
+            Err(e) => check_value("hooks", "fail", &e),
+        });
+    }
+
+    let ok = checks.iter().all(|c| c["status"].as_str() != Some("fail"));
+    if p.flag("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &json!({"version": VERSION, "workspace": root, "ok": ok, "checks": checks})
+            )
+            .unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        ui::header(&format!("Ultimate Harness v{VERSION} — doctor"));
+        for c in &checks {
+            let status = c["status"].as_str().unwrap_or("warn");
+            let name = c["name"].as_str().unwrap_or("?");
+            let detail = c["detail"].as_str().unwrap_or("");
+            let icon = match status {
+                "pass" => ui::green("✓"),
+                "fail" => ui::red("✗"),
+                _ => ui::yellow("!"),
+            };
+            println!("  {icon} {:<10} {}", name, detail);
+        }
+        ui::line();
+        if ok {
+            ui::ok("No failing checks.");
+        } else {
+            ui::err("One or more checks failed; see details above.");
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+fn cmd_update(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--check", ""),
+            ("--apply", ""),
+            ("--force", ""),
+            ("--json", ""),
+        ],
+        &[],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh update [--check] [--apply] [--force] [--json]\n\nCheck GitHub releases for the repo in HARNESS_UPDATE_REPO (default AiGigsme/ultimate-harness). --apply downloads the asset matching this OS/arch, verifies SHA-256 against the release checksum asset, and atomically replaces the current executable (--force allows installing without a checksum or reinstalling the same version).\n\nProject harness files upgrade separately and safely: `uh init` is idempotent and preserves HARNESS.md, skills, memory, and hooks; `uh understand` refreshes the managed snapshot."
+        );
+        return 0;
+    }
+    let repo = update::update_repo();
+    if p.flag("--apply") {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                ui::err(&format!("cannot locate current executable: {e}"));
+                return 1;
+            }
+        };
+        match update::apply_update(&repo, VERSION, &exe, p.flag("--force")) {
+            Ok(msg) => {
+                if p.flag("--json") {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &json!({"ok": true, "current": VERSION, "message": msg})
+                        )
+                        .unwrap()
+                    );
+                } else {
+                    ui::ok(&msg);
+                }
+                0
+            }
+            Err(e) => {
+                if p.flag("--json") {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &json!({"ok": false, "current": VERSION, "error": e})
+                        )
+                        .unwrap()
+                    );
+                } else {
+                    ui::err(&e);
+                }
+                1
+            }
+        }
+    } else {
+        match update::check_latest(VERSION, &repo) {
+            Ok(info) => {
+                if p.flag("--json") {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "current": VERSION,
+                            "latest": info.version,
+                            "tag": info.tag,
+                            "update_available": info.update_available,
+                            "release_url": info.html_url,
+                            "assets": info.assets,
+                            "notes": crate::util::truncate_chars(&info.notes, 4000),
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    ui::header("Update check");
+                    ui::key_value("repository", &repo);
+                    ui::key_value("current", &format!("v{VERSION}"));
+                    ui::key_value("latest", &info.tag);
+                    if info.update_available {
+                        ui::info(&format!("Update available: v{VERSION} → {}", info.tag));
+                        if !info.html_url.is_empty() {
+                            ui::key_value("release", &info.html_url);
+                        }
+                        match update::select_asset(
+                            &info.assets,
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                        ) {
+                            Some(a) => ui::ok(&format!(
+                                "Matching asset: {} — run `uh update --apply` to install (SHA-256 verified)",
+                                a.name
+                            )),
+                            None => ui::warn(
+                                "No release asset matches this OS/arch; build from source or publish matching assets.",
+                            ),
+                        }
+                    } else {
+                        ui::ok("Already up to date.");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                if p.flag("--json") {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &json!({"ok": false, "current": VERSION, "error": e})
+                        )
+                        .unwrap()
+                    );
+                } else {
+                    ui::err(&e);
+                    println!(
+                        "{}",
+                        ui::dim(
+                            "  Project harness files upgrade separately: `uh init` is idempotent and preserves your rules, skills, memory, and hooks; `uh understand` refreshes the managed snapshot."
+                        )
+                    );
+                }
+                1
+            }
+        }
+    }
+}
+
+fn format_trace_event(e: &serde_json::Value) -> String {
+    let ts = e
+        .get("ts")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .get(11..19)
+        .unwrap_or("");
+    let ty = e.get("type").and_then(|t| t.as_str()).unwrap_or("?");
+    let clip = |s: &str, n: usize| crate::util::truncate_chars(&s.replace('\n', " ⏎ "), n);
+    match ty {
+        "message" => {
+            let role = e.get("role").and_then(|r| r.as_str()).unwrap_or("?");
+            let content = e.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            let calls: Vec<String> = e
+                .get("tool_calls")
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let name = c.pointer("/function/name")?.as_str()?;
+                            let args = c
+                                .pointer("/function/arguments")
+                                .and_then(|a| a.as_str())
+                                .unwrap_or("");
+                            Some(format!(
+                                "{name}({})",
+                                crate::util::truncate_chars(&args.replace('\n', " "), 80)
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            match role {
+                "user" => format!("[{ts}] user: {}", clip(content, 400)),
+                "assistant" => {
+                    let mut s = format!("[{ts}] assistant: {}", clip(content, 400));
+                    if !calls.is_empty() {
+                        s.push_str(&format!(" → tools: {}", calls.join(", ")));
+                    }
+                    s
+                }
+                "tool" => format!(
+                    "[{ts}] tool result ({}): {}",
+                    e.get("tool_call_id")
+                        .and_then(|i| i.as_str())
+                        .unwrap_or("?"),
+                    clip(content, 300)
+                ),
+                other => format!("[{ts}] {other}: {}", clip(content, 300)),
+            }
+        }
+        "session_start" => format!(
+            "[{ts}] session_start model={} workspace={}",
+            e.get("model").and_then(|m| m.as_str()).unwrap_or("?"),
+            e.get("workspace").and_then(|w| w.as_str()).unwrap_or("?")
+        ),
+        "session_resume" => format!(
+            "[{ts}] session_resume model={}",
+            e.get("model").and_then(|m| m.as_str()).unwrap_or("?")
+        ),
+        "session_end" => format!(
+            "[{ts}] session_end reason={}",
+            e.get("reason").and_then(|r| r.as_str()).unwrap_or("?")
+        ),
+        "todo" => format!(
+            "[{ts}] todo updated ({} item(s))",
+            e.get("items")
+                .and_then(|i| i.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        ),
+        "compaction" => format!(
+            "[{ts}] compaction dropped={} remaining={} reason={}",
+            e.get("dropped_messages")
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0),
+            e.get("remaining_messages")
+                .and_then(|d| d.as_u64())
+                .unwrap_or(0),
+            e.get("reason").and_then(|d| d.as_str()).unwrap_or("")
+        ),
+        "turn_end" => format!(
+            "[{ts}] turn_end steps={} tool_calls={}{}",
+            e.get("steps").and_then(|d| d.as_u64()).unwrap_or(0),
+            e.get("tool_calls").and_then(|d| d.as_u64()).unwrap_or(0),
+            if e.get("budget_exhausted")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                " (budget exhausted)"
+            } else {
+                ""
+            }
+        ),
+        "hook" => format!(
+            "[{ts}] hook {} ran ({} result(s))",
+            e.get("event").and_then(|d| d.as_str()).unwrap_or("?"),
+            e.get("results")
+                .and_then(|d| d.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        ),
+        "hook_error" => format!(
+            "[{ts}] hook_error {}: {}",
+            e.get("event").and_then(|d| d.as_str()).unwrap_or("?"),
+            e.get("error").and_then(|d| d.as_str()).unwrap_or("")
+        ),
+        "hooks_skipped" => format!(
+            "[{ts}] hooks_skipped: {}",
+            e.get("note").and_then(|d| d.as_str()).unwrap_or("")
+        ),
+        "file_mutated" => format!(
+            "[{ts}] file_mutated via {}",
+            e.get("tool").and_then(|d| d.as_str()).unwrap_or("?")
+        ),
+        "error" => format!(
+            "[{ts}] error: {}",
+            e.get("error").and_then(|d| d.as_str()).unwrap_or("")
+        ),
+        other => format!("[{ts}] {other}"),
+    }
+}
+
+fn cmd_trace(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C"), ("--limit", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh trace [session-id|latest] [--limit N] [--json] [--workspace PATH]\n\nWith no session, list sessions. With a session id (or `latest`), show its event trace: messages, tool results, hooks, todos, compactions, turn summaries. The full JSONL log lives in .harness/sessions/<id>.jsonl."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let limit = p
+        .value("--limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(40)
+        .clamp(1, 1000);
+    let target = p.positionals.first().map(|s| s.as_str());
+    if target.is_none() || target == Some("sessions") || target == Some("list") {
+        let sessions = memory::list_sessions(&paths);
+        let sessions: Vec<_> = sessions.into_iter().take(limit).collect();
+        if p.flag("--json") {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&sessions).unwrap_or_else(|_| "[]".into())
+            );
+        } else if sessions.is_empty() {
+            println!("No sessions yet. Run `uh launch` to start one.");
+        } else {
+            ui::header("Sessions");
+            println!("{}", memory::format_session_summaries(&sessions));
+        }
+        return 0;
+    }
+    let id = if target == Some("latest") {
+        match memory::latest_session_id(&paths) {
+            Some(id) => id,
+            None => {
+                ui::err("No sessions yet.");
+                return 1;
+            }
+        }
+    } else {
+        target.unwrap_or_default().to_string()
+    };
+    if !memory::session_exists(&paths, &id) {
+        ui::err(&format!(
+            "session not found: {id} (run `uh trace` to list sessions)"
+        ));
+        return 1;
+    }
+    let events = memory::read_session_events(&paths, &id);
+    let total = events.len();
+    let start = total.saturating_sub(limit);
+    if p.flag("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &json!({"session": id, "total_events": total, "events": &events[start..]})
+            )
+            .unwrap_or_else(|_| "{}".into())
+        );
+        return 0;
+    }
+    ui::header(&format!("Trace — {id}"));
+    println!(
+        "{}",
+        ui::dim(&format!(
+            "showing last {} of {total} event(s) · log: {}",
+            total - start,
+            rel_display(&root, &paths.sessions.join(format!("{id}.jsonl")))
+        ))
+    );
+    for e in &events[start..] {
+        println!("{}", format_trace_event(e));
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// entry point
+// ---------------------------------------------------------------------------
+
+pub fn run(args: Vec<String>) -> i32 {
+    if args.is_empty() {
+        return cmd_launch(&[]);
+    }
+    let first = args[0].as_str();
+    let rest = &args[1..];
+    match first {
+        "--help" | "-h" | "help" => {
+            println!("{}", help_text());
+            return 0;
+        }
+        "--version" | "-V" | "version" => {
+            println!("ultimate-harness {VERSION} (binary: uh)");
+            return 0;
+        }
+        _ => {}
+    }
+    if first.starts_with('-') {
+        return cmd_launch(&args);
+    }
+    match first {
+        "init" => cmd_init(rest),
+        "launch" | "run" | "chat" => cmd_launch(rest),
+        "understand" | "scan" => cmd_understand(rest),
+        "build" => cmd_build_like("build", rest),
+        "test" => cmd_build_like("test", rest),
+        "verify" => cmd_verify(rest),
+        "play" | "plays" => cmd_play(rest),
+        "memory" => cmd_memory(rest),
+        "remember" => {
+            let mut a = vec!["add".to_string()];
+            a.extend_from_slice(rest);
+            cmd_memory(&a)
+        }
+        "recall" => {
+            let mut a = vec!["search".to_string()];
+            a.extend_from_slice(rest);
+            cmd_memory(&a)
+        }
+        "skill" | "skills" => cmd_skill(rest),
+        "hooks" | "hook" => cmd_hooks(rest),
+        "trust" => cmd_trust(rest),
+        "mcp" => cmd_mcp(rest),
+        "status" => cmd_status(rest),
+        "doctor" => cmd_doctor(rest),
+        "update" => cmd_update(rest),
+        "trace" | "sessions" => cmd_trace(rest),
+        other => {
+            ui::err(&format!("unknown command `{other}`"));
+            eprintln!(
+                "Run `uh --help` for the command list, or `uh launch \"task\"` for a one-shot agent run."
+            );
+            2
+        }
+    }
+}
