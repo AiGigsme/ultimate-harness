@@ -526,3 +526,18 @@ runs, UI/TUI editor surface.
   open items are external benchmark dataset runs, full-screen TUI/editor, hosted HTTP/OAuth MCP
   transports, remote sandbox backends, persistent agent teams, semantic/vector memory, Windows,
   multimodal/computer-use tools, live hosted provider matrix, hard token/cost caps.
+
+### Post-AIB v0.7.0 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50399522116` green on
+  `ubuntu-latest` (bubblewrap live sandbox tests + eval) and `macos-latest`.
+- Release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.7.0` assets:
+  `uh-macos-aarch64` (Developer ID signed, sha256
+  `3e50c4e13098d0470b96cb96adf210fe8f26f1c266375383e1c5ddec3be5854c`), `uh-linux-x86_64`
+  (CI-built, sha256 `72f29980f3ef3e12b40a3c2f9216bdf56c11bbae517a25967157c86e0517b2c6`),
+  `SHA256SUMS`. Covers v0.6.0 capability work + v0.7.0 Control Room.
+- Live self-update: installed 0.5.0 `uh update --apply --json` →
+  `Updated /Users/mackbook/.local/bin/uh from v0.5.0 to v0.7.0 (SHA-256 verified)`; installed binary
+  hash matches signed asset, TeamIdentifier 525H784R3B, `uh eval --json` 9/9 52/52, and installed
+  `uh dashboard --port 0` smoke test passed (overview 0.7.0 locked, 17 builtin tools, 7 skills, 7
+  plays, unauthenticated API 403).

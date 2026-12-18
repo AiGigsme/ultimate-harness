@@ -634,9 +634,14 @@ Version `0.7.0` — adds the local **Control Room** dashboard (`uh dashboard`) o
 (MCP client + automatic skill/memory distillation) and v0.6.0 (concurrent/background worktree
 campaigns + `uh capabilities` inventory). Verified locally on macOS (arm64) with Rust 1.100.1:
 84 unit + 27 end-to-end CLI tests (111 total) passing, Clippy `-D warnings` clean,
-`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. Still next: external benchmark
-dataset runs, full-screen TUI/editor surface, hosted HTTP/OAuth MCP transports, remote sandbox
-backends.
+`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. Published at `https://github.com/AiGigsme/ultimate-harness` with CI run 50399522116 green on Ubuntu
++ macOS and release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.7.0`
+(`uh-macos-aarch64` Developer ID signed sha256 `3e50c4e1…`, `uh-linux-x86_64`, `SHA256SUMS`); live
+`uh update --apply --json` upgraded installed 0.5.0 to 0.7.0 with SHA-256 verification (TeamIdentifier
+525H784R3B), installed `uh eval --json` 9/9 scenarios / 52/52 checks, and installed `uh dashboard`
+live smoke passed (overview 0.7.0, 17 builtin tools, 7 skills, 7 plays, unauthenticated 403). Still
+next: external benchmark dataset runs, full-screen TUI/editor surface, hosted HTTP/OAuth MCP
+transports, remote sandbox backends.
 ## License
 
 MIT
