@@ -100,8 +100,12 @@ impl Ctx {
             task_counts.insert(t.status.clone(), json!(n));
         }
         let sessions = memory::list_sessions(&self.paths);
-        let mcp_servers = mcp_client::load_server_configs(&self.paths).map(|v| v.len());
-        let hooks_n = hooks::load_hooks(&self.paths).map(|f| f.hooks.len());
+        let mcp_res = mcp_client::load_server_configs(&self.paths);
+        let mcp_servers = mcp_res.as_ref().map(|v| v.len()).unwrap_or(0);
+        let mcp_error = mcp_res.err();
+        let hooks_res = hooks::load_hooks(&self.paths);
+        let hooks_n = hooks_res.as_ref().map(|f| f.hooks.len()).unwrap_or(0);
+        let hooks_error = hooks_res.err();
         let target_json = self.paths.understanding_json.clone();
         let git_branch =
             crate::util::run_git(&self.paths.root, &["rev-parse", "--abbrev-ref", "HEAD"]);
@@ -119,6 +123,7 @@ impl Ctx {
             "counts": {
                 "facts": facts, "skills": all_skills.len(), "learned_skills": learned,
                 "hooks": hooks_n, "mcp_client_servers": mcp_servers,
+                "mcp_client_error": mcp_error, "hooks_error": hooks_error,
                 "tasks": tasks_all.len(), "task_statuses": task_counts,
                 "sessions": sessions.len(),
                 "instructions": detect::load_project_state(&self.paths).is_some(),
@@ -789,7 +794,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "USAGE: uh dashboard [--port PORT] [--workspace PATH]\\n\\nStart the local Control Room (loopback-only web admin panel + token-protected JSON API): live overview, activity trace, profile/model/provider/sandbox/loop controls, MCP client servers, hooks, memory, skills, campaigns/tasks merge gate, eval, update check. Open the printed URL; token required. Secrets/API keys are shown only as set/unset, never returned."
+                    "USAGE: uh dashboard [--port PORT] [--workspace PATH]\n\nStart the local Control Room (loopback-only web admin panel + token-protected JSON API): live overview, activity trace, profile/model/provider/sandbox/loop controls, MCP client servers, hooks, memory, skills, campaigns/tasks merge gate, eval, update check. Open the printed URL; token required. Secrets/API keys are shown only as set/unset, never returned."
                 );
                 return 0;
             }
@@ -860,9 +865,9 @@ pre{white-space:pre-wrap;word-break:break-word;background:#0d1117;border:1px sol
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.muted{color:var(--dim)}.sp{height:12px}#toast{position:fixed;bottom:16px;right:16px;background:#1f6feb;padding:8px 14px;border-radius:8px;display:none;max-width:460px}
 section{display:none}section.on{display:block}h2{font-size:15px;margin:0 0 12px}
 </style></head><body>
-<header><h1>◆ Ultimate Harness — Control Room</h1><span id="ws" class="muted"></span><span id="ver" class="badge"></span></header>
+<header><h1>◆ Ultimate Harness — Control Room</h1><span id="live" class="badge ok">connecting…</span><span id="ws" class="muted"></span><span id="ver" class="badge"></span></header>
 <main><nav id="nav"></nav><div id="view">
-<section id="overview" class="on"><h2>Overview</h2><div class="cards" id="ovCards"></div><div class="sp"></div><div class="card"><h3>Effective policy</h3><pre id="ovPolicy"></pre></div></section>
+<section id="overview" class="on"><h2>Overview <span class="muted" style="font-weight:400;font-size:12px">auto-refreshes every 5s · click the tabs on the left</span></h2><div class="cards" id="ovCards"></div><div class="sp"></div><div class="card"><h3>Effective policy</h3><pre id="ovPolicy"></pre></div></section>
 <section id="trace"><h2>Live Activity / Trace</h2><div class="row"><select id="trSession"></select><button class="btn" onclick="loadTrace()">Refresh</button></div><div class="sp"></div><pre id="trEvents"></pre></section>
 <section id="controls"><h2>Switches &amp; Knobs</h2><div class="card"><h3>Autonomy profile — one consent boundary</h3><div class="row"><button class="btn" onclick="setProfile('plan')">plan (read-only)</button><button class="btn" onclick="setProfile('developer')">developer (trust + auto inside sandbox)</button><button class="btn" onclick="setProfile('locked')">locked / untrusted</button></div><p class="muted" id="profNote"></p></div><div class="sp"></div>
 <div class="cards"><div class="card"><h3>Model / provider (user selection)</h3><div class="grid2"><label>Provider<select id="mProvider"></select></label><label>Model<input id="mModel" placeholder="model id / leave blank auto"></label><label>Base URL override<input id="mUrl" placeholder="profile default"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveModel()">Save user model</button><button class="btn" onclick="resetModel()">Reset selection</button></div></div>
@@ -885,14 +890,14 @@ function kv(k,v,cls){return `<div class="kv"><span>${k}</span><span class="${cls
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
 function showTab(id,btn){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='trace')loadTrace();if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
-async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
+async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
 <div class="card"><h3>Model / endpoint</h3>${m.error?kv('error',esc(m.error),'bad'):kv('provider',esc(m.provider_name||m.provider)+` <span class="muted">(${esc(m.provider_source)})</span>`)+kv('model',esc(m.model||'(auto-detect)')+` <span class="muted">(${esc(m.model_source)})</span>`)+kv('endpoint',esc(m.base_url||'')+` <span class="muted">(${esc(m.base_url_source)})</span>`)+kv('context window',(m.context_tokens||0)+' tokens')+kv('API keys',Object.entries(o.api_keys||{}).map(([k,v])=>`${k}: ${v?'set':'unset'}`).join(' · '))}</div>
 <div class="card"><h3>Sandbox</h3>${sb.error?kv('error',esc(sb.error),'bad'):kv('active',esc(sb.active))+kv('network (run_command/custom)',sb.network?'allowed':'denied')+kv('build network (trusted)',sb.build_network?'allowed':'denied')+kv('availability',esc(sb.availability||''))}</div>
-<div class="card"><h3>Project / counts</h3>${kv('facts',c.facts)}${kv('skills',`${c.skills} (${c.learned_skills} learned)`)}${kv('MCP client servers',c.mcp_client_servers)}${kv('hooks',c.hooks)}${kv('tasks',`${c.tasks} ${JSON.stringify(c.task_statuses||{})}`)}${kv('sessions',c.sessions)}${kv('git',`${o.git.branch||'?'} · ${o.git.dirty_files==null?'?':o.git.dirty_files} dirty`)}</div>
+<div class="card"><h3>Project / counts</h3>${kv('facts',c.facts)}${kv('skills',`${c.skills} (${c.learned_skills} learned)`)}${kv('MCP client servers',c.mcp_client_servers+(c.mcp_client_error?` <span class="bad">(${esc(c.mcp_client_error)})</span>`:''))}${kv('hooks',c.hooks+(c.hooks_error?` <span class="bad">(${esc(c.hooks_error)})</span>`:''))}${kv('tasks',`${c.tasks} ${JSON.stringify(c.task_statuses||{})}`)}${kv('sessions',c.sessions)}${kv('git',`${o.git.branch||'?'} · ${o.git.dirty_files==null?'?':o.git.dirty_files} dirty`)}</div>
 <div class="card"><h3>Latest session</h3>${o.latest_session?kv('id',esc(o.latest_session.id))+kv('messages',o.latest_session.messages)+kv('model',esc(o.latest_session.model))+kv('tokens',o.latest_session.tokens||0)+(o.latest_session.cost!=null?kv('cost','$'+Number(o.latest_session.cost).toFixed(6)):''):'<span class="muted">No sessions yet</span>'}</div>`;
-el('ovPolicy').textContent=JSON.stringify({effective_config:o.effective_config,counts:c,git:o.git},null,2);el('rawOverview').textContent=JSON.stringify(o,null,2)}catch(e){toast('Overview: '+e.message)}}
+el('ovPolicy').textContent=JSON.stringify({effective_config:o.effective_config,counts:c,git:o.git},null,2);el('rawOverview').textContent=JSON.stringify(o,null,2)}catch(e){el('live').textContent='offline';el('live').className='badge bad';toast('Overview: '+e.message)}}
 async function loadTrace(){try{const q=el('trSession').value;const t=await api('/api/trace'+(q?'?session='+encodeURIComponent(q):''));el('trSession').innerHTML='<option value="latest">latest</option>'+t.sessions.map(s=>`<option value="${esc(s.id)}" ${s.id===t.session?'selected':''}>${esc(s.id)} (${s.messages} msg, ${s.total_tokens||0} tok)</option>`).join('');el('trEvents').textContent=(t.events||[]).map(e=>JSON.stringify(e)).join('\n')||'No events yet.'}catch(e){toast('Trace: '+e.message)}}
 async function loadControlForms(){try{const c=await api('/api/config');const cfg=c.config;el('cProvider').value=cfg.provider||'';el('cModel').value=cfg.model||'';el('cBaseUrl').value=cfg.base_url||'';el('cApproval').value=cfg.approval||'ask';el('cMaxSteps').value=cfg.max_steps;el('cMaxCtx').value=cfg.max_context_chars;el('cCtxTok').value=cfg.context_tokens;el('cMaxOut').value=cfg.max_output_tokens;el('cRetries').value=cfg.max_retries;el('cTemp').value=cfg.temperature;el('cTimeout').value=cfg.timeout_secs;el('cRetention').value=cfg.retention_days;el('cForced').value=String(cfg.forced_final);el('cLearn').value=String(cfg.auto_learn);el('cStream').value=String(cfg.stream);const sb=cfg.sandbox||{};el('sMode').value=sb.mode||'auto';el('sNet').value=String(!!sb.network);el('sBuildNet').value=String(sb.build_network!==false);el('sWritable').value=(sb.writable||['.']).join(',');el('sImage').value=sb.image||'ubuntu:24.04';el('profNote').textContent=`profile=${c.profile}, trusted=${c.trusted}. locked ignores project config; developer enables project config/hooks/plays/tools/roles + auto edits inside sandbox.`;const p=await api('/api/providers');el('mProvider').innerHTML='<option value="">(none / infer)</option>'+p.profiles.map(x=>`<option value="${esc(x.id)}" ${p.selection.provider===x.id?'selected':''}>${esc(x.id)} — ${esc(x.name)}${x.env_key_set?' ✓key':''}</option>`).join('');el('mModel').value=p.selection.model||'';el('mUrl').value=p.selection.base_url||'';el('sbAvail').textContent='Backends: '+(lastOverview&&lastOverview.sandbox&&lastOverview.sandbox.availability||'')}catch(e){toast('Controls: '+e.message)}}
 async function setProfile(p){try{await api('/api/profile',{method:'POST',body:{profile:p}});toast('Profile → '+p);loadOverview();loadControlForms()}catch(e){toast(e.message)}}

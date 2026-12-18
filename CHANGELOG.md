@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.7.1 — 2026-12-18 (Control Room fixes)
+
+- Fix Overview counts showing `[object Object]` for MCP client servers and hooks (`Result` was
+  serialized as a JSON object); counts are now numbers with separate `mcp_client_error` /
+  `hooks_error` strings surfaced in the card when a manifest is invalid.
+- Add a **live** status badge in the header (updates on every overview refresh, shows `offline` on
+  fetch failure) and an Overview hint that it auto-refreshes every 5s and tabs are clickable.
+- Fix `uh dashboard --help` printing literal `\n\n` instead of line breaks.
+- Tests: p7 also asserts numeric overview counts; 84 unit + 27 CLI = 111 tests.
+
 ## v0.7.0 — 2026-12-18 (Control Room: local admin dashboard + JSON API)
 
 - **Local Control Room (`uh dashboard [--port 7788] [--workspace PATH]`):** embedded single-page

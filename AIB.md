@@ -541,3 +541,10 @@ runs, UI/TUI editor surface.
   hash matches signed asset, TeamIdentifier 525H784R3B, `uh eval --json` 9/9 52/52, and installed
   `uh dashboard --port 0` smoke test passed (overview 0.7.0 locked, 17 builtin tools, 7 skills, 7
   plays, unauthenticated API 403).
+
+### Post-AIB v0.7.1 Control Room fix
+
+- Overview `mcp_client_servers` and `hooks` were serialized as `{"Ok":n}` objects (displayed as
+  `[object Object]`); now numeric counts plus `mcp_client_error`/`hooks_error` fields rendered in
+  the card. Header got a live refresh badge + offline state; Overview notes 5s auto-refresh and
+  clickable tabs; `uh dashboard --help` newline escaping fixed. Test asserts numeric counts.
