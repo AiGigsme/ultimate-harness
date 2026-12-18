@@ -2281,3 +2281,165 @@ for line in sys.stdin:
         "untrusted workspace must not load MCP tools"
     );
 }
+
+#[test]
+fn p6_concurrent_campaign_and_capabilities_inventory() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&env.root)
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+    env.run(&["trust"]);
+    // Content-routed scripted model so concurrent child requests get the right task.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        let start = Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                    let body = read_http_request(&mut stream);
+                    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let last_role = parsed["messages"]
+                        .as_array()
+                        .and_then(|m| m.last())
+                        .and_then(|m| m["role"].as_str())
+                        .unwrap_or("");
+                    let resp = if last_role == "tool" {
+                        final_msg("task completed")
+                    } else if body.contains("campaign-a") {
+                        tool_call(
+                            "c1",
+                            "write_file",
+                            r#"{"path":"campaign-a.txt","content":"A\n"}"#,
+                        )
+                    } else {
+                        tool_call(
+                            "c2",
+                            "write_file",
+                            r#"{"path":"campaign-b.txt","content":"B\n"}"#,
+                        )
+                    };
+                    let out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = stream.write_all(out.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if start.elapsed() > Duration::from_secs(15) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let out = env.run_env(
+        &[
+            "campaign",
+            "Create campaign-a.txt with content A",
+            "Create campaign-b.txt with content B",
+            "--concurrency",
+            "2",
+            "--json",
+        ],
+        &[("HARNESS_BASE_URL", &base), ("HARNESS_MODEL", "eval-model")],
+    );
+    assert!(
+        out.status.success(),
+        "campaign failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["concurrency"], 2);
+    let tasks = report["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{}", report);
+    assert!(tasks.iter().all(|t| t["status"] == "done"));
+    assert!(!env.root.join("campaign-a.txt").exists() && !env.root.join("campaign-b.txt").exists());
+    for t in tasks {
+        assert!(Path::new(t["worktree"].as_str().unwrap()).is_dir());
+        let id = t["id"].as_str().unwrap();
+        let out = env.run(&["tasks", "merge", id, "--json"]);
+        assert!(
+            out.status.success(),
+            "merge failed: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(env.root.join("campaign-a.txt")).unwrap(),
+        "A\n"
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("campaign-b.txt")).unwrap(),
+        "B\n"
+    );
+
+    // Capability inventory wires every surface in one view.
+    let out = env.run(&["capabilities", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let inv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(inv["profile"], "developer");
+    let builtin: Vec<&str> = inv["tools"]["builtin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        builtin.contains(&"delegate")
+            && builtin.contains(&"run_build")
+            && builtin.contains(&"load_skill")
+    );
+    assert!(inv["mcp_client_servers"].as_array().unwrap().is_empty());
+    assert!(
+        inv["mcp_server_surfaces"]["read_only_default"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "project_map")
+    );
+    assert!(
+        inv["plays"]["builtin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "fix-tests")
+    );
+    assert!(
+        inv["skills"]["all"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "plan")
+    );
+    assert_eq!(inv["config"]["auto_learn"], true);
+}

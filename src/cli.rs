@@ -8,12 +8,14 @@ use std::process::Command;
 
 use crate::VERSION;
 use crate::agent::{self, AgentOptions, AgentSession};
+use crate::campaign;
 use crate::config::{self, AutonomyProfile, Config, HarnessPaths};
 use crate::detect;
 use crate::hooks;
 use crate::init;
 use crate::learn;
 use crate::mcp;
+use crate::mcp_client;
 use crate::memory;
 use crate::plays::{self, PlayRunOptions};
 use crate::provider::{self, ApiKind, TargetRequest, UserSelection};
@@ -143,6 +145,9 @@ MEMORY & SKILLS
   memory list|add|edit|forget|search|compact|sessions
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
   learn [latest|SESSION] [--json] Distill a session into a learned skill + memory fact
+  campaign <task>... [--concurrency N] [--background] [--json]
+                                  Run isolated worktree child agents concurrently (developer/--yes)
+  capabilities [--json]            Inventory all wired tools/MCP/skills/hooks/plays/roles/profile
   gc [--days N] [--dry-run] [--yes]  Apply retention policy to sessions/checkpoints
   restore [--session S] [--list] [--yes] <file>
                                   List or restore pre-edit file checkpoints
@@ -1939,7 +1944,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn completions help version";
+    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -2032,6 +2037,385 @@ fn cmd_learn(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn cmd_campaign(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--json", ""),
+            ("--yes", "-y"),
+            ("--read-only", ""),
+            ("--background", ""),
+            ("--stream", ""),
+            ("--sandbox-network", ""),
+        ],
+        &[
+            ("--workspace", "-C"),
+            ("--model", ""),
+            ("--provider", ""),
+            ("--role", ""),
+            ("--base-url", ""),
+            ("--max-steps", ""),
+            ("--concurrency", ""),
+            ("--sandbox", ""),
+        ],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh campaign <task> [<task>...] [--role ROLE] [--max-steps N] [--concurrency N] [--yes] [--workspace PATH] [--json] [--background]\n\nRun multiple isolated worktree child agents concurrently (default concurrency 2, max 8; steps default 4, max 32). Requires a git repo and developer profile (`uh trust`) or --yes; read-only/ask are refused. Each task gets a worktree/branch + task-board entry; child changes are committed; parent stays untouched until `uh tasks merge <id>`. --background spawns a detached campaign process and prints pid/log path."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let trusted = config::is_trusted(&paths.root);
+    let profile = config::workspace_profile(&paths.root);
+    let cfg = paths.load_config();
+    let approval = effective_mode(
+        &cfg,
+        trusted,
+        profile,
+        p.flag("--yes"),
+        p.flag("--read-only"),
+    );
+    if approval != ApprovalMode::Auto {
+        ui::err(
+            "campaign requires developer profile (`uh trust`) or --yes; read-only/ask are not supported for headless children.",
+        );
+        return 1;
+    }
+    if p.positionals.is_empty() {
+        ui::err("usage: uh campaign <task> [<task>...]");
+        return 2;
+    }
+    if p.flag("--background") {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                ui::err(&format!("current_exe: {e}"));
+                return 1;
+            }
+        };
+        let state = paths.state.clone();
+        if let Err(e) = std::fs::create_dir_all(&state) {
+            ui::err(&format!("create {}: {e}", state.display()));
+            return 1;
+        }
+        let log_path = state.join(format!("campaign-{}.log", crate::util::unix_millis()));
+        let log = match std::fs::File::create(&log_path) {
+            Ok(f) => f,
+            Err(e) => {
+                ui::err(&format!("create log: {e}"));
+                return 1;
+            }
+        };
+        let err_log = match log.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                ui::err(&format!("clone log: {e}"));
+                return 1;
+            }
+        };
+        let fwd: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| a != "--background")
+            .collect();
+        let mut cmd = Command::new(exe);
+        cmd.args(&fwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(log))
+            .stderr(std::process::Stdio::from(err_log));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                if p.flag("--json") {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &json!({"background": true, "pid": child.id(), "log": log_path})
+                        )
+                        .unwrap()
+                    );
+                } else {
+                    ui::ok(&format!(
+                        "Campaign started in background (pid {}). Log: {}. Track with `uh tasks list`; merge with `uh tasks merge <id>`.",
+                        child.id(),
+                        log_path.display()
+                    ));
+                }
+                0
+            }
+            Err(e) => {
+                ui::err(&format!("spawn background campaign: {e}"));
+                1
+            }
+        }
+    } else {
+        let parse_opt =
+            |val: Option<&str>, default: usize, max: usize, name: &str| -> Result<usize, String> {
+                match val {
+                    Some(v) => v
+                        .parse::<usize>()
+                        .map(|n| n.clamp(1, max))
+                        .map_err(|_| format!("{name} must be a positive integer (got `{v}`)")),
+                    None => Ok(default),
+                }
+            };
+        let max_steps = match parse_opt(p.value("--max-steps"), 4, 32, "--max-steps") {
+            Ok(v) => v,
+            Err(e) => {
+                ui::err(&e);
+                return 2;
+            }
+        };
+        let concurrency = match parse_opt(p.value("--concurrency"), 2, 8, "--concurrency") {
+            Ok(v) => v,
+            Err(e) => {
+                ui::err(&e);
+                return 2;
+            }
+        };
+        let sandbox_mode = match sandbox_mode_from(&p) {
+            Ok(v) => v,
+            Err(e) => {
+                ui::err(&e);
+                return 2;
+            }
+        };
+        let config = cfg.effective_for_trust(trusted).0;
+        let opts = campaign::CampaignOptions {
+            model: p.value("--model").map(|s| s.to_string()),
+            provider: p.value("--provider").map(|s| s.to_string()),
+            role: p.value("--role").map(|s| s.to_string()),
+            base_url: p.value("--base-url").map(|s| s.to_string()),
+            max_steps,
+            concurrency,
+            sandbox_mode,
+            sandbox_network: if p.flag("--sandbox-network") {
+                Some(true)
+            } else {
+                None
+            },
+        };
+        match campaign::run_campaign(&root, &config, &p.positionals, &opts) {
+            Ok(out) => {
+                if p.flag("--json") {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    ui::header(&format!(
+                        "Campaign — {} task(s), concurrency {}",
+                        out.tasks.len(),
+                        out.concurrency
+                    ));
+                    for t in &out.tasks {
+                        println!(
+                            "- {} [{}] {} · worktree {} (branch {})",
+                            t.id, t.status, t.title, t.worktree, t.branch
+                        );
+                        if !t.note.is_empty() {
+                            println!("    note: {}", t.note);
+                        }
+                    }
+                    ui::info(
+                        "Parent workspace untouched. Review and merge with `uh tasks merge <id>`.",
+                    );
+                }
+                if out.all_completed { 0 } else { 1 }
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        }
+    }
+}
+
+fn cmd_capabilities(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh capabilities [--json] [--workspace PATH]\n\nInventory all capabilities wired into this project: built-in tools, .harness/tools.json custom tools, MCP client servers, MCP server allowlists, skills (built-in/project/learned), hooks, plays, roles, profile and sandbox policy."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let trusted = config::is_trusted(&paths.root);
+    let profile = config::workspace_profile(&paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    let builtin: Vec<String> = tools::tool_definitions()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    let custom = match tools::load_custom_tools(&paths) {
+        Ok(v) => v
+            .into_iter()
+            .map(|t| format!("custom_{}", t.name))
+            .collect::<Vec<_>>(),
+        Err(e) => vec![format!("ERROR: {e}")],
+    };
+    let custom_error = tools::load_custom_tools(&paths).err();
+    let client_servers = match mcp_client::load_server_configs(&paths) {
+        Ok(cfgs) => cfgs
+            .into_iter()
+            .map(|c| json!({"name": c.name, "command": c.command, "args": c.args}))
+            .collect::<Vec<_>>(),
+        Err(e) => vec![json!({"error": e})],
+    };
+    let skill_list: Vec<serde_json::Value> = skills::list_skills(&paths)
+        .into_iter()
+        .map(|s| json!({"name": s.name, "source": s.source, "description": s.description}))
+        .collect();
+    let learned_count = skills::list_skills(&paths)
+        .into_iter()
+        .filter(|s| s.name.starts_with("learned-"))
+        .count();
+    let hooks_file = hooks::load_hooks(&paths);
+    let hook_list: Vec<serde_json::Value> = match &hooks_file {
+        Ok(f) => f
+            .hooks
+            .iter()
+            .map(|h| json!({"event": h.event, "command": h.command, "enabled": h.enabled}))
+            .collect(),
+        Err(e) => vec![json!({"error": e})],
+    };
+    let custom_plays = plays::load_custom_plays(&paths)
+        .map(|p| p.into_iter().map(|x| x.name).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let builtin_plays: Vec<String> = plays::BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
+    let roles: Vec<String> = cfg.roles.keys().cloned().collect();
+    let sandbox_label = campaign::resolved_sandbox_label(&cfg, &root, trusted);
+    let auto_learned_skills: Vec<String> = skills::list_skills(&paths)
+        .into_iter()
+        .filter(|s| s.name.starts_with("learned-"))
+        .map(|s| s.name)
+        .collect();
+    let inv = json!({
+        "workspace": root,
+        "profile": profile.label(),
+        "trusted": trusted,
+        "sandbox": sandbox_label,
+        "tools": {
+            "builtin": builtin,
+            "custom": custom,
+            "custom_error": custom_error,
+            "count": builtin.len(),
+        },
+        "mcp_client_servers": client_servers,
+        "mcp_server_surfaces": {
+            "read_only_default": tools::mcp_read_tools(),
+            "allow_write": tools::mcp_write_tools(),
+            "allow_exec": tools::mcp_exec_tools(),
+        },
+        "skills": {"all": skill_list, "learned": auto_learned_skills, "learned_count": learned_count},
+        "hooks": hook_list,
+        "plays": {"builtin": builtin_plays, "custom": custom_plays},
+        "roles": roles,
+        "config": {"auto_learn": cfg.auto_learn, "stream": cfg.stream, "max_retries": cfg.max_retries, "build_network": cfg.sandbox.build_network},
+    });
+    if p.flag("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&inv).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        ui::header(&format!(
+            "Capabilities — {} (profile={}, trusted={})",
+            root.display(),
+            profile.label(),
+            trusted
+        ));
+        ui::key_value("sandbox", &sandbox_label);
+        ui::key_value("built-in tools", &builtin.join(", "));
+        ui::key_value(
+            "custom tools",
+            &if custom.is_empty() {
+                "(none — add .harness/tools.json)".into()
+            } else {
+                custom.join(", ")
+            },
+        );
+        ui::key_value(
+            "MCP client",
+            &if client_servers.is_empty() {
+                "(no .harness/mcp_servers.json servers)".into()
+            } else {
+                format!("{} configured", client_servers.len())
+            },
+        );
+        ui::key_value(
+            "MCP server",
+            &format!(
+                "read-only default: {}; write: {}; exec: {}",
+                tools::mcp_read_tools().join(", "),
+                tools::mcp_write_tools().join(", "),
+                tools::mcp_exec_tools().join(", ")
+            ),
+        );
+        ui::key_value(
+            "skills",
+            &format!("{} total, {} learned", skill_list.len(), learned_count),
+        );
+        ui::key_value("hooks", &format!("{} configured", hook_list.len()));
+        ui::key_value(
+            "plays",
+            &format!(
+                "built-in {} · custom {}",
+                builtin_plays.join(", "),
+                if custom_plays.is_empty() {
+                    "(none)".into()
+                } else {
+                    custom_plays.join(", ")
+                }
+            ),
+        );
+        ui::key_value(
+            "roles",
+            &if roles.is_empty() {
+                "(none — define roles.* in trusted config)".into()
+            } else {
+                roles.join(", ")
+            },
+        );
+    }
+    0
 }
 
 fn cmd_tasks(args: &[String]) -> i32 {
@@ -4031,6 +4415,10 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "tasks",
     "task",
     "learn",
+    "campaign",
+    "campaigns",
+    "capabilities",
+    "capability",
     "completions",
 ];
 const GLOBAL_VALUE_FLAGS: &[&str] = &[
@@ -4175,6 +4563,8 @@ pub fn run(args: Vec<String>) -> i32 {
         "restore" => cmd_restore(rest),
         "tasks" | "task" => cmd_tasks(rest),
         "learn" => cmd_learn(rest),
+        "campaign" | "campaigns" => cmd_campaign(rest),
+        "capabilities" | "capability" => cmd_capabilities(rest),
         "completions" => cmd_completions(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];

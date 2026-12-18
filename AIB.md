@@ -487,3 +487,20 @@ runs, UI/TUI editor surface.
   `{"current":"0.4.0","message":"Updated /Users/mackbook/.local/bin/uh from v0.4.0 to v0.5.0 (SHA-256 verified)","ok":true}`;
   installed 0.5.0 sha matches signed asset, `uh eval --json` 9/9 scenarios / 52/52 checks.
 - CI run 50393013116: Ubuntu green; macOS runner was still queued at release time (capacity delay).
+
+### Post-AIB v0.6.0 capability work (concurrent campaigns + capability review)
+
+- **[x] Concurrent/background campaigns.** `campaign.rs` + `uh campaign <task>... [--role]
+  [--max-steps] [--concurrency 1-8] [--yes] [--background] [--sandbox] [--json]`: requires git repo +
+  developer/--yes; pre-creates isolated worktrees/branches + board tasks; parallel worker threads run
+  quiet budgeted child agents, commit changes excluding .harness/HARNESS.md/AGENTS.md, record
+  done/failed evidence; parent untouched until `uh tasks merge`; `--background` detaches with a log
+  in `.harness/state/campaign-<ms>.log`. Tested end-to-end with two parallel worktree children and
+  content-routed scripted model; both merged cleanly.
+- **[x] Capability inventory + review.** `uh capabilities [--json]` lists built-in/custom tools, MCP
+  client configs, MCP server allowlists, skills incl learned, hooks, built-in/custom plays, roles,
+  profile/sandbox, config flags. `docs/CAPABILITY_REVIEW.md` audits wired vs remaining capabilities.
+- **Review result / remaining gaps:** external benchmark dataset runs, TUI/editor, hosted HTTP/OAuth
+  MCP transports, remote cloud sandbox, persistent peer agent mailbox, semantic compaction/vector
+  memory, Windows, multimodal/computer-use tools, live hosted provider matrix, hard token/cost caps.
+- **Tests:** 84 unit + 26 CLI = 110 tests; offline `uh eval` 9/9 52 checks; fmt/clippy clean.

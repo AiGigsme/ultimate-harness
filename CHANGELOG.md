@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.6.0 — 2026-12-18 (concurrent campaigns + capability inventory/review)
+
+- **Concurrent/background campaigns:** new `campaign.rs` + `uh campaign <task>... [--role ROLE]
+  [--max-steps N] [--concurrency N] [--yes] [--background] [--sandbox MODE] [--json]`. Requires git
+  repo + developer profile or `--yes`; creates isolated worktrees/branches + task-board entries up
+  front, runs budgeted child agents in parallel worker threads (1-8 concurrency), auto-commits child
+  changes excluding `.harness`/`HARNESS.md`/`AGENTS.md`, records evidence on the board, leaves parent
+  untouched, and prints task ids for `uh tasks merge`. `--background` spawns a detached process with
+  log at `.harness/state/campaign-<ms>.log`.
+- **Capability inventory:** `uh capabilities [--json]` reports built-in + custom tools, MCP client
+  server configs, MCP server read/write/exec surface allowlists, all/learned skills, hooks, built-in +
+  custom plays, routed roles, profile/sandbox policy, and capability config flags in one view.
+- **Capability review:** `docs/CAPABILITY_REVIEW.md` audits wired vs remaining capabilities.
+- **Tests:** concurrent campaign end-to-end test drives a content-routed scripted model with two
+  parallel worktree children, merges both via `uh tasks merge`, and checks the capability inventory.
+
 ## v0.5.0 — 2026-12-18 (capability work: MCP client + automatic skill/memory distillation)
 
 - **MCP client:** `.harness/mcp_servers.json` configures external stdio MCP servers (`name`, `command`,
