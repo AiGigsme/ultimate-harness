@@ -504,3 +504,25 @@ runs, UI/TUI editor surface.
   MCP transports, remote cloud sandbox, persistent peer agent mailbox, semantic compaction/vector
   memory, Windows, multimodal/computer-use tools, live hosted provider matrix, hard token/cost caps.
 - **Tests:** 84 unit + 26 CLI = 110 tests; offline `uh eval` 9/9 52 checks; fmt/clippy clean.
+
+
+### Post-AIB v0.7.0 Control Room (admin dashboard)
+
+- **[x] Local admin dashboard + JSON API.** `uh dashboard [--port 7788] [--workspace PATH]`
+  (`src/dashboard.rs`) serves an embedded single-page Control Room on `127.0.0.1` only, guarded by
+  a random per-run token (query or `X-UH-Token`). Overview shows profile/trust/approval/auto-edits,
+  provider/model/endpoint with source provenance, context window, sandbox + network policy, counts,
+  git state, latest session stats, API-key set/unset booleans. Tabs expose Live Trace, Controls
+  (profile switches, user model selection, project config + sandbox forms, capabilities), Connections
+  (MCP client server enable/disable with env redaction, hooks toggle, MCP server surfaces, skills/
+  plays/roles), Campaigns (task board + merge/block), Memory & Skills (add/forget/compact facts, gc,
+  learn latest), Diagnostics (run/save eval, update check, overview JSON). APIs listed in
+  CHANGELOG/ARCHITECTURE. Secrets are never returned; test asserts non-leak and env redaction.
+- **Tests:** new CLI test `p7_dashboard_control_room_api_and_ui` spawns the real server, verifies
+  403 without token, HTML shell, auth-header use, profile/config/model/memory/tasks/MCP toggles,
+  redaction, capabilities/skills/hooks/trace/eval/404 endpoints. Totals: 84 unit + 27 CLI = 111 tests;
+  eval 9/9 52 checks; fmt/clippy clean.
+- **Capability review update:** dashboard closes the "no visibility surface" gap; the remaining
+  open items are external benchmark dataset runs, full-screen TUI/editor, hosted HTTP/OAuth MCP
+  transports, remote sandbox backends, persistent agent teams, semantic/vector memory, Windows,
+  multimodal/computer-use tools, live hosted provider matrix, hard token/cost caps.

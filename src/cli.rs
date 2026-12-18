@@ -10,6 +10,7 @@ use crate::VERSION;
 use crate::agent::{self, AgentOptions, AgentSession};
 use crate::campaign;
 use crate::config::{self, AutonomyProfile, Config, HarnessPaths};
+use crate::dashboard;
 use crate::detect;
 use crate::hooks;
 use crate::init;
@@ -148,6 +149,8 @@ MEMORY & SKILLS
   campaign <task>... [--concurrency N] [--background] [--json]
                                   Run isolated worktree child agents concurrently (developer/--yes)
   capabilities [--json]            Inventory all wired tools/MCP/skills/hooks/plays/roles/profile
+  dashboard [--port 7788] [--workspace PATH]
+                                  Local Control Room admin panel + token-protected JSON API
   gc [--days N] [--dry-run] [--yes]  Apply retention policy to sessions/checkpoints
   restore [--session S] [--list] [--yes] <file>
                                   List or restore pre-edit file checkpoints
@@ -1944,7 +1947,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities completions help version";
+    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -4417,6 +4420,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "learn",
     "campaign",
     "campaigns",
+    "dashboard",
+    "dash",
     "capabilities",
     "capability",
     "completions",
@@ -4564,6 +4569,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "tasks" | "task" => cmd_tasks(rest),
         "learn" => cmd_learn(rest),
         "campaign" | "campaigns" => cmd_campaign(rest),
+        "dashboard" | "dash" => dashboard::run_cli(rest),
         "capabilities" | "capability" => cmd_capabilities(rest),
         "completions" => cmd_completions(rest),
         "remember" => {

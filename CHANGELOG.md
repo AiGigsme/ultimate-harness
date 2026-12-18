@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.7.0 — 2026-12-18 (Control Room: local admin dashboard + JSON API)
+
+- **Local Control Room (`uh dashboard [--port 7788] [--workspace PATH]`):** embedded single-page
+  admin panel served on loopback (`127.0.0.1`) only, no Node/CDN/assets. A random per-run token
+  (from `/dev/urandom`) is required on every page and API request via `?token=` or `X-UH-Token`.
+  Tabs: Overview (profile/trust/approval/auto-edits, provider+model+endpoint with source provenance,
+  context window, sandbox/network policy, counts, git, latest session), Live Trace (session picker +
+  event stream), Controls (profile switches, user model selection, project config + sandbox forms,
+  capability JSON), Connections (MCP client servers enable/disable with env values redacted, hooks
+  enable/disable, MCP server surface allowlists, skills/plays/roles), Campaigns (task board, merge/
+  block), Memory & Skills (add/forget/compact facts, gc preview/apply, learn latest session), and
+  Diagnostics (run/save offline eval, update check, overview JSON).
+- **JSON API:** `/api/overview`, `/api/capabilities`, `/api/trace`, `/api/providers`, `/api/config`
+  (GET/POST), `/api/profile`, `/api/model`, `/api/mcp`, `/api/mcp/toggle`, `/api/hooks`,
+  `/api/hooks/toggle`, `/api/skills`, `/api/skills/learn`, `/api/memory`, `/api/tasks`, `/api/eval`,
+  `/api/eval/run`, `/api/update`. All responses JSON; unknown endpoints 404; missing/invalid token
+  403. API keys are reported only as env set/unset booleans; MCP `env` values are returned as
+  `<redacted>`; no secret values in overview or API payloads.
+- **Tests:** new end-to-end CLI test `p7_dashboard_control_room_api_and_ui` spawns the real server on
+  an ephemeral port, checks 403 without token, HTML shell, overview + secret non-leak, profile/config/
+  model/memory/tasks/MCP toggles, env redaction, capabilities/skills/hooks/trace/eval endpoints.
+
 ## v0.6.0 — 2026-12-18 (concurrent campaigns + capability inventory/review)
 
 - **Concurrent/background campaigns:** new `campaign.rs` + `uh campaign <task>... [--role ROLE]

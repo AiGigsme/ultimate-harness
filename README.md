@@ -139,6 +139,7 @@ key. Keys are never written to config, memory, logs, or output.
 | `uh learn [latest\|SESSION] [--json]` | Distill a session into `.harness/skills/learned-<id>.md` + a deduplicated memory fact (also automatic on finish with `auto_learn`) |
 | `uh campaign <task>... [--concurrency N] [--background] [--json]` | Run isolated worktree child agents concurrently (developer/`--yes`); parent merge gate via `uh tasks merge` |
 | `uh capabilities [--json]` | Inventory all wired tools, MCP surfaces, skills, hooks, plays, roles, profile, and sandbox policy |
+| `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — live overview/trace, profile/model/config/sandbox switches, MCP/hooks, task board merge gate, memory/skills, eval/update |
 | `uh hooks list` / `uh hooks test <event>` | Inspect hooks or explicitly test one event |
 | `uh trust [--revoke] [--list]` | One consent boundary: trust workspace → `developer` profile (unlocks project config/hooks/plays/tools/roles + sandboxed auto edits); `--revoke` returns to `locked` |
 | `uh profile [plan\|developer\|locked] [--json]` | Show/set the per-workspace autonomy profile and effective capabilities (`auto-edits`, build network, run_command network) |
@@ -629,19 +630,13 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Version `0.5.0` — capability work on top of the complete AIB P0/P1/P2 and the v0.4.0 Trust & Flow
-fix. Adds the MCP client (`.harness/mcp_servers.json` → external stdio MCP servers exposed as
-`mcp_<server>__<tool>` with discovery, schemas, approval gating, and sandboxed agent context) and
-automatic deterministic skill synthesis + memory distillation (`uh learn`, REPL `/learn`,
-`auto_learn: true`, learned skill files + deduplicated facts). Verified locally on macOS (arm64)
-with Rust 1.100.1: 84 unit + 25 end-to-end CLI tests (109 total) passing, Clippy `-D warnings` clean,
-`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks; live Ollama and release evidence
-for v0.2-v0.4 remains applicable. Published at `https://github.com/AiGigsme/ultimate-harness` with release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.5.0` (`uh-macos-aarch64` Developer ID
-signed, `uh-linux-x86_64`, `SHA256SUMS`); live `uh update --apply --json` upgraded installed 0.4.0 to
-0.5.0 with SHA-256 verification (sha256 `f488dcdc…`), and installed `uh eval --json` passed 9/9
-scenarios / 52/52 checks. Still next: concurrent/background campaigns, external benchmark runs, and a
-TUI/editor surface.
+Version `0.7.0` — adds the local **Control Room** dashboard (`uh dashboard`) on top of v0.5.0
+(MCP client + automatic skill/memory distillation) and v0.6.0 (concurrent/background worktree
+campaigns + `uh capabilities` inventory). Verified locally on macOS (arm64) with Rust 1.100.1:
+84 unit + 27 end-to-end CLI tests (111 total) passing, Clippy `-D warnings` clean,
+`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. Still next: external benchmark
+dataset runs, full-screen TUI/editor surface, hosted HTTP/OAuth MCP transports, remote sandbox
+backends.
 ## License
 
 MIT

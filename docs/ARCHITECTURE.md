@@ -615,3 +615,24 @@ are sandboxed even when invoked from another harness.
   (`initialize`/`tools/list`/`tools/call`), verifies `mcp_fake__echo` schema + `echo:hi` result
   reaches the model, verifies auto-learned skill/fact + manual `uh learn` dedupe + skill list, and
   proves untrusted workspace does not expose MCP tools.
+
+
+## 17. v0.7.0 Control Room addendum
+
+- **`dashboard.rs`:** stdlib-only HTTP/1.1 server bound to `127.0.0.1` (default port 7788, `0` for
+  ephemeral) with per-run random token (`/dev/urandom`, fallback hash) required via `?token=` or
+  `X-UH-Token`; 403 on missing/invalid token, 404 on unknown routes, connection/read timeouts,
+  Content-Length capped at 1 MiB. Embedded HTML/CSS/JS single page (no external assets or CDN) with
+  tabs for Overview, Live Trace, Controls, Connections, Campaigns, Memory & Skills, Diagnostics.
+- **JSON API** (`/api/...`): overview, capabilities, trace (session + limit), providers, config
+  GET/POST (allowed fields only; normalized before save), profile POST (plan/developer/locked via
+  per-user trust.json), model POST (user selection save/reset), MCP manifest GET (env values
+  redacted) / toggle POST (atomic write + validation + rollback), hooks GET/toggle, skills GET +
+  learn POST, memory GET/add/edit/forget/compact/gc POST, tasks GET/add/set/merge POST, eval GET +
+  run POST (persists `.harness/state/eval_result.json`), update check GET.
+- **Secret handling:** API keys exposed only as env set/unset booleans; provider profiles expose
+  `env_key` name + `env_key_set` bool; MCP `env` values replaced with `<redacted>`; tests assert a
+  secret env value never appears in overview payloads.
+- **Tests:** `tests/cli.rs::p7_dashboard_control_room_api_and_ui` starts the real server on port 0,
+  parses the printed tokenized URL, asserts unauthenticated 403, HTML shell, profile/config/model/
+  memory/tasks/MCP/hook endpoints, redaction, capabilities/skills/trace/eval/404 behaviors.

@@ -2443,3 +2443,252 @@ fn p6_concurrent_campaign_and_capabilities_inventory() {
     );
     assert_eq!(inv["config"]["auto_learn"], true);
 }
+
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let body_text = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    if let Some(t) = token {
+        req.push_str(&format!("X-UH-Token: {t}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body_text.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(&body_text);
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).unwrap();
+    let text = String::from_utf8_lossy(&resp).to_string();
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body_part = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body_part)
+}
+
+#[test]
+fn p7_dashboard_control_room_api_and_ui() {
+    use std::io::{BufRead, BufReader};
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    // A secret env var must never appear in overview or API payloads.
+    let mut child = env
+        .cmd(&["dashboard", "--port", "0"])
+        .env("HARNESS_API_KEY", "sk-dashboard-super-secret-123")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Dashboard: ") {
+            url = rest.to_string();
+            break;
+        }
+    }
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "dashboard did not print URL: `{url}`"
+    );
+    let (host_port, token) = url
+        .trim_start_matches("http://")
+        .split_once("/?token=")
+        .unwrap();
+    let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
+
+    // Auth required everywhere.
+    let (status, _) = http_request(port, "GET", "/api/overview", None, None);
+    assert_eq!(status, 403);
+    let (status, html) = http_request(port, "GET", "/", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(html.contains("Ultimate Harness — Control Room"));
+    assert!(html.contains("MCP client servers") && html.contains("Autonomy profile"));
+
+    // Overview + profile switch.
+    let (status, body) = http_request(port, "GET", "/api/overview", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(
+        !body.contains("sk-dashboard-super-secret-123"),
+        "secret leaked in overview"
+    );
+    let ov: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ov["profile"], "locked");
+    assert_eq!(ov["trusted"], false);
+    assert_eq!(ov["api_keys"]["HARNESS_API_KEY"], true);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/profile",
+        Some(token),
+        Some(&serde_json::json!({"profile":"developer"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = http_request(port, "GET", "/api/overview", Some(token), None);
+    let ov: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ov["profile"], "developer");
+    assert_eq!(ov["trusted"], true);
+    assert_eq!(ov["auto_edits"], true);
+
+    // Config knobs persist; invalid profile rejected.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/config",
+        Some(token),
+        Some(
+            &serde_json::json!({"max_steps": 7, "auto_learn": false, "sandbox": {"network": true, "build_network": false}}),
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = http_request(port, "GET", "/api/config", Some(token), None);
+    let cfg: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cfg["config"]["max_steps"], 7);
+    assert_eq!(cfg["config"]["auto_learn"], false);
+    assert_eq!(cfg["config"]["sandbox"]["network"], true);
+    assert_eq!(cfg["config"]["sandbox"]["build_network"], false);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/profile",
+        Some(token),
+        Some(&serde_json::json!({"profile":"root"})),
+    );
+    assert_eq!(status, 400);
+
+    // User model selection save + reset.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/model",
+        Some(token),
+        Some(
+            &serde_json::json!({"provider":"ollama","model":"llama3.2","base_url":"http://127.0.0.1:11434/v1"}),
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = http_request(port, "GET", "/api/providers", Some(token), None);
+    let p: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(p["selection"]["provider"], "ollama");
+    assert_eq!(p["selection"]["model"], "llama3.2");
+    assert!(!p["profiles"].as_array().unwrap().is_empty());
+    assert!(body.contains("env_key_set"));
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/model",
+        Some(token),
+        Some(&serde_json::json!({"reset":true})),
+    );
+    assert_eq!(status, 200);
+
+    // MCP env values redacted + toggle persists.
+    env.write(".harness/mcp_servers.json", r#"{"servers":[{"name":"fake","command":"python3","args":["x.py"],"env":{"API_TOKEN":"mcp-secret-value"}}]}"#);
+    let (status, body) = http_request(port, "GET", "/api/mcp", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(
+        !body.contains("mcp-secret-value"),
+        "MCP env secret leaked: {body}"
+    );
+    assert!(body.contains("<redacted>"));
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/mcp/toggle",
+        Some(token),
+        Some(&serde_json::json!({"name":"fake","enabled":false})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let disk = fs::read_to_string(env.root.join(".harness/mcp_servers.json")).unwrap();
+    assert!(disk.contains("\"enabled\": false"));
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/mcp/toggle",
+        Some(token),
+        Some(&serde_json::json!({"name":"missing","enabled":false})),
+    );
+    assert_eq!(status, 400);
+
+    // Memory add/list/forget + skills + capabilities + trace + tasks.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/memory",
+        Some(token),
+        Some(&serde_json::json!({"action":"add","text":"Dashboard smoke fact","tags":["dash"]})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let added: Value = serde_json::from_str(&body).unwrap();
+    let fid = added["fact"]["id"].as_str().unwrap().to_string();
+    let (_, body) = http_request(port, "GET", "/api/memory", Some(token), None);
+    assert!(body.contains("Dashboard smoke fact"));
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/memory",
+        Some(token),
+        Some(&serde_json::json!({"action":"forget","id":fid})),
+    );
+    assert_eq!(status, 200);
+    let (status, body) = http_request(port, "GET", "/api/capabilities", Some(token), None);
+    assert_eq!(status, 200);
+    let caps: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        caps["tools"]["builtin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "run_build")
+    );
+    let (status, body) = http_request(port, "GET", "/api/skills", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"plan\""));
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/tasks",
+        Some(token),
+        Some(&serde_json::json!({"action":"add","title":"Dashboard task"})),
+    );
+    assert_eq!(status, 200);
+    let (status, body) = http_request(port, "GET", "/api/tasks", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("Dashboard task"));
+    let (status, body) = http_request(port, "GET", "/api/trace", Some(token), None);
+    assert_eq!(status, 200);
+    let tr: Value = serde_json::from_str(&body).unwrap();
+    assert!(tr["events"].is_array());
+    let (status, body) = http_request(port, "GET", "/api/eval", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"saved\":false"));
+    let (status, body) = http_request(port, "GET", "/api/hooks", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"hooks\""));
+    let (status, _) = http_request(port, "GET", "/api/nope", Some(token), None);
+    assert_eq!(status, 404);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

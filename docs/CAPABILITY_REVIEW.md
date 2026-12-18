@@ -1,7 +1,7 @@
 # Capability review (v0.6.0)
 
-Audit of every harness layer and reference-project capability, with what is wired now and what is
-deliberately still open. `uh capabilities [--json]` prints the live inventory for a workspace.
+Audit of every harness layer and reference-project capability (v0.7.0), with what is wired now and
+what is deliberately still open. `uh capabilities [--json]` prints the live inventory for a workspace.
 
 ## Wired
 
@@ -17,12 +17,13 @@ deliberately still open. `uh capabilities [--json]` prints the live inventory fo
 | Campaign orchestration | `.harness/tasks.jsonl` board, `delegate` worktree child, `uh campaign` concurrent workers + background spawn, `uh tasks merge` conflict-safe gate |
 | Autonomy/trust UX | profiles plan/developer/locked, one-boundary `uh trust`, visible policy, `--no-init`/`--allow-home`, global flags before subcommands |
 | Packaging/release | single Rust binary, macOS+Linux, signed release assets, SHA256SUMS, live self-update, CI, CHANGELOG, AIB, eval harness, benchmark adapter recipe |
+| Control Room / admin surface | `uh dashboard`: loopback-only web admin panel + token-protected JSON API — overview, live trace, profile/model/config/sandbox switches, MCP/hooks, campaigns merge gate, memory/skills, eval/update; secrets redacted |
 
 ## Remaining capability gaps (honest)
 
 - **External benchmark dataset runs:** `uh eval` is offline/deterministic; Harbor/Terminal-Bench and
   τ²-bench dataset runs need their containers/credentials and are not executed in CI (adapter recipe exists).
-- **TUI / editor surface:** interactive REPL only; no full-screen TUI or editor/GUI (Forge is a separate project).
+- **TUI / editor surface:** `uh dashboard` provides a local web Control Room; still no full-screen terminal TUI or native editor/GUI integration (Forge is a separate project).
 - **MCP transports/auth:** stdio client only; no hosted HTTP/SSE MCP transport or OAuth login flow. MCP
   server is stdio only.
 - **Remote/cloud sandbox execution (SWE-ReX style):** local OS/Docker sandboxes only; no remote runtime interface.
