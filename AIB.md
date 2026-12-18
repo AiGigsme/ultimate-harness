@@ -569,3 +569,13 @@ runs, UI/TUI editor surface.
   `XAI_API_KEY`; still set/unset only. README documents xAI/Grok setup + macOS Keychain workflow.
 - Test `p8_child_commands_and_mcp_do_not_inherit_provider_keys`: scripted `run_command` and Python
   MCP server verify provider keys are scrubbed and explicit MCP env passes. 84 unit + 28 CLI = 112.
+
+### Post-AIB v0.7.2 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50407050533` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.7.2` (`uh-macos-aarch64` signed
+  sha256 `315501867e64ab11c3c51b6542acf2ae42f914b89eb6730d4be418460ad8e8e2`, `uh-linux-x86_64` sha256
+  `fe08963efbda601d55ad346f9a8b30d99a048b3b3be5b9c9ab0d3fb482ba06cf`, `SHA256SUMS`).
+- Live `uh update --apply --json` upgraded installed 0.7.1 → 0.7.2 (SHA-256 verified); installed
+  eval 9/9 52/52.
