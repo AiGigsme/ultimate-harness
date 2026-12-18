@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.8.0 — 2026-12-18 (end-user onboarding: keys/secrets store + model hierarchy)
+
+- **Secrets/keys store (`uh keys` / `uh secrets`):** `uh keys set <provider>` stores provider API
+  keys per-user, outside project files and Git history. Default backend on macOS is the login
+  **Keychain** (OS-encrypted at rest; service scoped to the harness home; secret fed over stdin so
+  it never appears in process argv); other platforms or `HARNESS_SECRETS_BACKEND=file` use
+  `~/.ultimate-harness/secrets.json` (mode 0600, dir 0700). `uh keys list [--json]`,
+  `uh keys remove <provider>`, `uh keys set <provider> --from-env VAR`; friendly provider aliases
+  `grok → xai`, `claude → anthropic`, `chatgpt → openai`, `gemini`, `local → ollama`. Values are
+  resolved only at runtime (env var precedence, then store), never returned by list/status/dashboard
+  or logs, and child project commands still have provider keys scrubbed. `uh providers` and the
+  dashboard show only set/unset + source (`env`/`stored`).
+- **Dashboard onboarding UI + API:** Controls tab gains **API keys / secrets** card (paste a key,
+  choose provider, Save key / Remove stored, status list; local providers need no key) and **Model
+  hierarchy** card. New JSON endpoints `GET /api/keys`, `POST /api/keys`, `POST /api/keys/remove`
+  (never return key values). `/api/config` accepts `hierarchy` and canonicalizes provider aliases.
+- **Model hierarchy (director → local worker):** `Config.hierarchy.director` / `hierarchy.worker`
+  (trusted project config, ignored when locked/untrusted). `uh hierarchy [--json]`,
+  `uh hierarchy set --director PROVIDER[:MODEL] [--worker PROVIDER[:MODEL]]`, `uh hierarchy clear`.
+  Plain `uh launch` without explicit `--provider/--model/--role` uses the **director** config
+  (e.g. `grok:grok-4`, `claude:claude-sonnet-4-5`, `gemini:...`, `chatgpt:gpt-4.1`); `delegate`
+  children and `uh campaign` tasks default to the **worker** config (e.g.
+  `ollama:qwen3-coder:30b`) and no longer inherit the parent cloud API key when role-routed.
+  Harness-created `.harness/worktrees/<id>` inherit trust from their trusted parent root so worker
+  sessions can use hierarchy/roles config. Overview/capabilities show the hierarchy.
+- **Tests:** new `p9_keys_secret_store_aliases_and_runtime_resolution` (secure store, 0600, no
+  echo/leak, stored-key model call, remove fails clearly) and
+  `p10_model_hierarchy_director_and_worker` (director parent delegates to worker child + campaign
+  defaults to worker; scripted endpoints verify models/routing); p7 covers keys API + hierarchy
+  save. 84 unit + 30 CLI = 114 tests.
+
 ## v0.7.2 — 2026-12-18 (provider key hygiene)
 
 - **Child processes no longer inherit provider API keys:** all shell commands run by the harness

@@ -135,8 +135,12 @@ CORE
   verify [--fix]                  Build + tests + optional lint
   play list | run <name>          List or run deterministic play graphs (custom: .harness/plays.json)
   providers [--json]              List built-in provider profiles (Ollama, OpenAI, Anthropic, ...)
+  keys|secrets [list|set <provider>|remove <provider>]
+                                  Store provider API keys per-user (macOS Keychain or 0600 secrets file; grok/claude/chatgpt aliases)
   model [name] [--provider ID] [--reset] [--json]
                                   Show or persist user-level model/provider selection
+  hierarchy [set --director P[:M] --worker P[:M]|clear|--json]
+                                  Director model + worker model hierarchy for delegate/campaign
   eval [--suite NAME] [--json] [--save]
                                   Run deterministic offline policy/behavior evaluation scenarios
 
@@ -193,7 +197,7 @@ ENVIRONMENT
   HARNESS_NO_COLOR=1 / NO_COLOR  Disable ANSI colors
 
 NOTES
-  - Model keys are read from the environment and never stored in config, memory, or logs.
+  - Provider keys are read from environment variables or the per-user credential store (`uh keys set <provider>`, mode 0600), never from project files, memory, or logs.
   - The default model is auto-detected from a local Ollama/OpenAI-compatible endpoint.
   - Project hooks run only after `uh trust`; untrusted repos cannot self-trust.
   - Shell commands run with your user permissions via `sh -c` (there is no OS sandbox).
@@ -1947,7 +1951,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let subs = "init launch run understand build test verify play providers model keys secrets auth hierarchy eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -2323,7 +2327,17 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         .map(|p| p.into_iter().map(|x| x.name).collect::<Vec<_>>())
         .unwrap_or_default();
     let builtin_plays: Vec<String> = plays::BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
-    let roles: Vec<String> = cfg.roles.keys().cloned().collect();
+    let mut roles: Vec<String> = cfg.roles.keys().cloned().collect();
+    if !cfg.hierarchy.director.is_empty() {
+        roles.push("director".to_string());
+    }
+    if !cfg.hierarchy.worker.is_empty() {
+        roles.push("worker".to_string());
+    }
+    let hierarchy = json!({
+        "director": cfg.hierarchy.director.label(),
+        "worker": cfg.hierarchy.worker.label(),
+    });
     let sandbox_label = campaign::resolved_sandbox_label(&cfg, &root, trusted);
     let auto_learned_skills: Vec<String> = skills::list_skills(&paths)
         .into_iter()
@@ -2351,6 +2365,7 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         "hooks": hook_list,
         "plays": {"builtin": builtin_plays, "custom": custom_plays},
         "roles": roles,
+        "hierarchy": hierarchy,
         "config": {"auto_learn": cfg.auto_learn, "stream": cfg.stream, "max_retries": cfg.max_retries, "build_network": cfg.sandbox.build_network},
     });
     if p.flag("--json") {
@@ -2412,10 +2427,18 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         ui::key_value(
             "roles",
             &if roles.is_empty() {
-                "(none — define roles.* in trusted config)".into()
+                "(none — define roles.* or `uh hierarchy set` in trusted config)".into()
             } else {
                 roles.join(", ")
             },
+        );
+        ui::key_value(
+            "hierarchy",
+            &format!(
+                "director={} · worker={}",
+                cfg.hierarchy.director.label(),
+                cfg.hierarchy.worker.label()
+            ),
         );
     }
     0
@@ -3032,7 +3055,7 @@ fn resolve_target_for(
     base_url_override: Option<&str>,
     selection: &UserSelection,
 ) -> Result<provider::ResolvedTarget, String> {
-    let get = |key: &str| std::env::var(key).ok();
+    let get = |key: &str| crate::credentials::env_or_stored(key);
     provider::resolve_target(
         &TargetRequest {
             provider_override,
@@ -3302,10 +3325,12 @@ fn cmd_providers(args: &[String]) -> i32 {
     let profiles: Vec<serde_json::Value> = provider::builtin_profiles()
         .into_iter()
         .map(|pr| {
-            let key_set = !pr.env_key.is_empty()
-                && std::env::var(pr.env_key)
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false);
+            let key_source = if pr.env_key.is_empty() {
+                "none"
+            } else {
+                crate::credentials::source(pr.env_key)
+            };
+            let key_set = key_source != "none";
             json!({
                 "id": pr.id,
                 "name": pr.name,
@@ -3313,6 +3338,7 @@ fn cmd_providers(args: &[String]) -> i32 {
                 "base_url": pr.base_url,
                 "env_key": pr.env_key,
                 "env_key_set": key_set,
+                "key_source": key_source,
                 "local": pr.local,
                 "context_tokens": pr.context_tokens,
                 "default_model": pr.default_model,
@@ -3340,13 +3366,12 @@ fn cmd_providers(args: &[String]) -> i32 {
     for pr in provider::builtin_profiles() {
         let key_mark = if pr.env_key.is_empty() {
             "-".to_string()
-        } else if std::env::var(pr.env_key)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-        {
-            format!("{} (set)", pr.env_key)
         } else {
-            format!("{} (unset)", pr.env_key)
+            match crate::credentials::source(pr.env_key) {
+                "env" => format!("{} (env)", pr.env_key),
+                "stored" => format!("{} (stored)", pr.env_key),
+                _ => format!("{} (unset)", pr.env_key),
+            }
         };
         println!(
             "  {:<11} {:<9} {:<28} {:<10} {:<18} {}",
@@ -3400,6 +3425,438 @@ fn cmd_providers(args: &[String]) -> i32 {
     0
 }
 
+fn read_secret_line(prompt: &str) -> Result<String, String> {
+    use std::io::{IsTerminal, Read, Write};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let _ = Command::new("stty").arg("-echo").status();
+        let mut line = String::new();
+        let res = stdin.read_line(&mut line);
+        let _ = Command::new("stty").arg("echo").status();
+        eprintln!();
+        res.map_err(|e| format!("read API key: {e}"))?;
+        let out = line.trim().to_string();
+        if out.is_empty() {
+            return Err("no API key entered".to_string());
+        }
+        Ok(out)
+    } else {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("read API key from stdin: {e}"))?;
+        let out = buf.trim().to_string();
+        if out.is_empty() {
+            return Err("no API key provided on stdin".to_string());
+        }
+        Ok(out)
+    }
+}
+
+fn cmd_keys(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--from-env", ""), ("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh keys [list] [--json] | uh keys set <provider> [--from-env VAR] | uh keys remove <provider>\n\nManage provider API keys/secrets outside project files and Git history: macOS uses the login Keychain (OS-encrypted at rest); other platforms / HARNESS_SECRETS_BACKEND=file use ~/.ultimate-harness/secrets.json (mode 0600). Keys are resolved only at runtime, never returned by status/dashboard/list, and env vars take precedence.\n\nProviders accept friendly aliases: grok → xai (XAI_API_KEY), claude → anthropic (ANTHROPIC_API_KEY), chatgpt → openai (OPENAI_API_KEY), gemini (GEMINI_API_KEY), groq (GROQ_API_KEY), deepseek, openrouter, mistral, together, fireworks, custom (HARNESS_API_KEY). Local providers (ollama/lmstudio/llamacpp) need no key.\n\nExamples:\n  uh keys set grok                  # hidden prompt (or pipe key on stdin)\n  XAI_API_KEY=... uh keys set xai --from-env XAI_API_KEY\n  uh keys list\n  uh keys remove grok\n  uh model grok-4 --provider grok   # save non-secret provider/model selection\n  uh hierarchy set --director grok:grok-4 --worker ollama:qwen3-coder:30b"
+        );
+        return 0;
+    }
+    let action = p
+        .positionals
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "list".to_string());
+    match action.as_str() {
+        "list" | "ls" | "status" => {
+            let mut rows = Vec::new();
+            for profile in provider::builtin_profiles() {
+                if profile.env_key.is_empty() {
+                    continue;
+                }
+                let src = crate::credentials::source(profile.env_key);
+                rows.push(json!({
+                    "provider": profile.id,
+                    "name": profile.name,
+                    "env_key": profile.env_key,
+                    "source": src,
+                    "set": src != "none",
+                    "local": profile.local,
+                }));
+            }
+            let custom_src = crate::credentials::source("HARNESS_API_KEY");
+            rows.push(json!({
+                "provider": "custom",
+                "name": "Custom / any provider",
+                "env_key": "HARNESS_API_KEY",
+                "source": custom_src,
+                "set": custom_src != "none",
+                "local": false,
+            }));
+            let backend = crate::credentials::backend();
+            let store_desc = match backend {
+                crate::credentials::Backend::Keychain => "macOS Keychain".to_string(),
+                crate::credentials::Backend::File => crate::credentials::secrets_path()
+                    .to_string_lossy()
+                    .to_string(),
+            };
+            let env_only = crate::credentials::stored_env_keys()
+                .into_iter()
+                .filter(|k| !rows.iter().any(|r| r["env_key"] == k.as_str()))
+                .collect::<Vec<_>>();
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "backend": backend.label(),
+                        "store": store_desc,
+                        "keys": rows,
+                        "other_stored_names": env_only,
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::header("Provider API keys / secrets");
+                ui::key_value("store", &store_desc);
+                ui::key_value("backend", backend.label());
+                ui::key_value(
+                    "precedence",
+                    "environment variables override stored secrets",
+                );
+                for row in &rows {
+                    let provider_id = row["provider"].as_str().unwrap_or("");
+                    let env_key = row["env_key"].as_str().unwrap_or("");
+                    let source = row["source"].as_str().unwrap_or("none");
+                    let mark = match source {
+                        "env" => "set (env)",
+                        "stored" => "set (stored)",
+                        _ => "not set",
+                    };
+                    println!("  {provider_id:12} {env_key:20} {mark}");
+                }
+                ui::info(
+                    "Add a key: `uh keys set grok` (or in the dashboard Controls tab). Aliases: grok, claude, chatgpt, gemini.",
+                );
+            }
+            0
+        }
+        "set" | "add" => {
+            let Some(target) = p.positionals.get(1) else {
+                ui::err("usage: uh keys set <provider> [--from-env VAR]");
+                return 2;
+            };
+            let info = match provider::key_env_for_provider(target) {
+                Ok(v) => v,
+                Err(e) => {
+                    ui::err(&e);
+                    return 2;
+                }
+            };
+            let (canon, name, env_key) = (info.provider, info.name, info.env_key);
+            let key = if let Some(var) = p.value("--from-env") {
+                match std::env::var(var) {
+                    Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+                    _ => {
+                        ui::err(&format!("environment variable `{var}` is unset or empty"));
+                        return 1;
+                    }
+                }
+            } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                match read_secret_line(&format!("Enter API key for {name} ({env_key}), hidden: ")) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                }
+            } else {
+                match read_secret_line("") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                }
+            };
+            if let Err(e) = crate::credentials::set_stored_key(&env_key, &key) {
+                ui::err(&e);
+                return 1;
+            }
+            let env_override = std::env::var(&env_key)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "provider": canon,
+                        "env_key": env_key,
+                        "stored": true,
+                        "backend": crate::credentials::backend().label(),
+                        "store": match crate::credentials::backend() {
+                            crate::credentials::Backend::Keychain => "macOS Keychain".to_string(),
+                            crate::credentials::Backend::File => crate::credentials::secrets_path().to_string_lossy().to_string(),
+                        },
+                        "env_override_active": env_override,
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                let where_now = match crate::credentials::backend() {
+                    crate::credentials::Backend::Keychain => {
+                        "the macOS Keychain (OS-encrypted at rest; outside project/Git)".to_string()
+                    }
+                    crate::credentials::Backend::File => format!(
+                        "{} (mode 0600; outside project/Git)",
+                        crate::credentials::secrets_path().display()
+                    ),
+                };
+                ui::ok(&format!("Saved {env_key} for `{canon}` in {where_now}."));
+                if env_override {
+                    ui::info(&format!(
+                        "Note: environment variable {env_key} is also set and takes precedence for this shell."
+                    ));
+                }
+                ui::info(&format!(
+                    "Select a model with `uh model <model> --provider {canon}`, then run `uh doctor`."
+                ));
+            }
+            0
+        }
+        "remove" | "rm" | "delete" | "forget" => {
+            let Some(target) = p.positionals.get(1) else {
+                ui::err("usage: uh keys remove <provider>");
+                return 2;
+            };
+            let info = match provider::key_env_for_provider(target) {
+                Ok(v) => v,
+                Err(e) => {
+                    ui::err(&e);
+                    return 2;
+                }
+            };
+            let (canon, env_key) = (info.provider, info.env_key);
+            match crate::credentials::remove_stored_key(&env_key) {
+                Ok(removed) => {
+                    let env_set = std::env::var(&env_key)
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "provider": canon,
+                                "env_key": env_key,
+                                "removed": removed,
+                                "env_still_set": env_set,
+                            }))
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if removed {
+                        ui::ok(&format!("Removed stored {env_key} for `{canon}`."));
+                        if env_set {
+                            ui::info(&format!(
+                                "Environment variable {env_key} is still set in this shell."
+                            ));
+                        }
+                    } else {
+                        ui::info(&format!("No stored key for `{canon}` ({env_key})."));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        other => {
+            ui::err(&format!(
+                "unknown keys action `{other}` (use list|set|remove)"
+            ));
+            2
+        }
+    }
+}
+
+fn parse_hierarchy_spec(raw: &str) -> Result<config::RoleConfig, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("role spec cannot be empty (use PROVIDER[:MODEL], e.g. grok:grok-4 or ollama:qwen3-coder:30b)".to_string());
+    }
+    let (prov_raw, model) = match text.split_once(':') {
+        Some((p, m)) => (p, m.trim().to_string()),
+        None => (text, String::new()),
+    };
+    let prov = provider::canonical_provider_id(prov_raw);
+    if prov.is_empty() {
+        return Err("provider name cannot be empty".to_string());
+    }
+    if prov != "custom" && provider::provider_by_id(&prov).is_none() {
+        return Err(format!(
+            "unknown provider `{prov_raw}` (use a built-in provider id/alias like grok, claude, chatgpt, gemini, ollama, or `custom`)"
+        ));
+    }
+    Ok(config::RoleConfig {
+        provider: prov,
+        model,
+        base_url: String::new(),
+        max_steps: None,
+    })
+}
+
+fn cmd_hierarchy(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--director", ""), ("--worker", ""), ("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh hierarchy [--json] [--workspace PATH]\n       uh hierarchy set [--director PROVIDER[:MODEL]] [--worker PROVIDER[:MODEL]] [--json]\n       uh hierarchy clear [--json]\n\nSimple two-level model hierarchy stored in trusted project config (.harness/config.json):\n  director  top-level model used by `uh launch` when no explicit --provider/--model/--role is given (e.g. grok:grok-4, claude:claude-sonnet-4-5, gemini:gemini-2.5-pro, chatgpt:gpt-4.1)\n  worker    child model used by `delegate` and `uh campaign` by default (typically a local Ollama model, e.g. ollama:qwen3-coder:30b)\n\nThe director plans/reviews and can call `delegate` to run isolated worktree worker agents; the parent workspace stays untouched until `uh tasks merge <id>`. Untrusted/locked workspaces ignore hierarchy config until `uh trust`. Enter API keys with `uh keys set <provider>` first."
+        );
+        return 0;
+    }
+    let action = p
+        .positionals
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "show".to_string());
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let trusted = config::is_trusted(&paths.root);
+    let mut cfg = paths.load_config();
+    let mut changed = false;
+    match action.as_str() {
+        "show" | "list" | "status" => {}
+        "set" => {
+            let dir_arg = p.value("--director");
+            let worker_arg = p.value("--worker");
+            if dir_arg.is_none() && worker_arg.is_none() {
+                ui::err(
+                    "usage: uh hierarchy set --director PROVIDER[:MODEL] [--worker PROVIDER[:MODEL]]",
+                );
+                return 2;
+            }
+            if let Some(raw) = dir_arg {
+                match parse_hierarchy_spec(raw) {
+                    Ok(rc) => cfg.hierarchy.director = rc,
+                    Err(e) => {
+                        ui::err(&format!("--director: {e}"));
+                        return 2;
+                    }
+                }
+            }
+            if let Some(raw) = worker_arg {
+                match parse_hierarchy_spec(raw) {
+                    Ok(rc) => cfg.hierarchy.worker = rc,
+                    Err(e) => {
+                        ui::err(&format!("--worker: {e}"));
+                        return 2;
+                    }
+                }
+            }
+            changed = true;
+        }
+        "clear" | "reset" | "unset" => {
+            cfg.hierarchy = config::HierarchyConfig::default();
+            changed = true;
+        }
+        other => {
+            ui::err(&format!(
+                "unknown hierarchy action `{other}` (use show|set|clear)"
+            ));
+            return 2;
+        }
+    }
+    if changed {
+        if let Err(e) = paths.save_config(&cfg) {
+            ui::err(&e);
+            return 1;
+        }
+    }
+    let (eff, _) = cfg.clone().effective_for_trust(trusted);
+    let out = json!({
+        "ok": true,
+        "changed": changed,
+        "trusted": trusted,
+        "effective": trusted,
+        "file": paths.config,
+        "director": {
+            "provider": eff.hierarchy.director.provider,
+            "model": eff.hierarchy.director.model,
+            "base_url": eff.hierarchy.director.base_url,
+            "label": eff.hierarchy.director.label(),
+        },
+        "worker": {
+            "provider": eff.hierarchy.worker.provider,
+            "model": eff.hierarchy.worker.model,
+            "base_url": eff.hierarchy.worker.base_url,
+            "label": eff.hierarchy.worker.label(),
+        },
+    });
+    if p.flag("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        ui::header("Model hierarchy");
+        ui::key_value(
+            "director (top-level)",
+            out["director"]["label"].as_str().unwrap_or("(inherit)"),
+        );
+        ui::key_value(
+            "worker (delegate/campaign default)",
+            out["worker"]["label"].as_str().unwrap_or("(inherit)"),
+        );
+        ui::key_value(
+            "workspace trusted",
+            if trusted {
+                "yes"
+            } else {
+                "no — run `uh trust` to enable project config"
+            },
+        );
+        if changed && !trusted {
+            ui::warn(
+                "Saved to project config, but locked/untrusted workspaces ignore hierarchy until `uh trust`.",
+            );
+        }
+        if !changed {
+            ui::info(
+                "Set with: uh hierarchy set --director grok:grok-4 --worker ollama:qwen3-coder:30b",
+            );
+        }
+    }
+    0
+}
+
 fn cmd_model(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -3433,7 +3890,7 @@ fn cmd_model(args: &[String]) -> i32 {
         } else {
             let old_provider = selection.provider.clone();
             if let Some(prov_raw) = p.value("--provider") {
-                let prov = prov_raw.trim().to_ascii_lowercase();
+                let prov = provider::canonical_provider_id(prov_raw);
                 if prov.is_empty()
                     || (prov != "custom" && provider::provider_by_id(&prov).is_none())
                 {
@@ -3734,7 +4191,7 @@ fn cmd_doctor(args: &[String]) -> i32 {
                     target.api.label()
                 ),
             ));
-            let get = |key: &str| std::env::var(key).ok();
+            let get = |key: &str| crate::credentials::env_or_stored(key);
             let api_key = match provider::resolve_api_key_for_target(None, &target, &get) {
                 Ok(k) => k,
                 Err(e) => {
@@ -4398,6 +4855,13 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "profile",
     "profiles",
     "model",
+    "keys",
+    "key",
+    "auth",
+    "secrets",
+    "secret",
+    "hierarchy",
+    "team",
     "eval",
     "memory",
     "remember",
@@ -4562,6 +5026,8 @@ pub fn run(args: Vec<String>) -> i32 {
         "play" | "plays" => cmd_play(rest),
         "providers" | "provider" => cmd_providers(rest),
         "model" => cmd_model(rest),
+        "keys" | "key" | "auth" | "secrets" | "secret" => cmd_keys(rest),
+        "hierarchy" | "team" => cmd_hierarchy(rest),
         "eval" => crate::eval::run_cli(rest),
         "memory" => cmd_memory(rest),
         "gc" => cmd_gc(rest),

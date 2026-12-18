@@ -17,6 +17,7 @@ what is deliberately still open. `uh capabilities [--json]` prints the live inve
 | Campaign orchestration | `.harness/tasks.jsonl` board, `delegate` worktree child, `uh campaign` concurrent workers + background spawn, `uh tasks merge` conflict-safe gate |
 | Autonomy/trust UX | profiles plan/developer/locked, one-boundary `uh trust`, visible policy, `--no-init`/`--allow-home`, global flags before subcommands |
 | Packaging/release | single Rust binary, macOS+Linux, signed release assets, SHA256SUMS, live self-update, CI, CHANGELOG, AIB, eval harness, benchmark adapter recipe |
+| Secrets + onboarding | `uh keys`/`uh secrets` per-user store (macOS Keychain / 0600 file, env precedence, never in repo/logs/dashboard values); dashboard keys card; provider aliases; `uh hierarchy` director→local worker routing for delegate/campaign |
 | Control Room / admin surface | `uh dashboard`: loopback-only web admin panel + token-protected JSON API — overview, live trace, profile/model/config/sandbox switches, MCP/hooks, campaigns merge gate, memory/skills, eval/update; secrets redacted |
 
 ## Remaining capability gaps (honest)

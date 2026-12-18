@@ -193,9 +193,67 @@ pub fn builtin_profiles() -> Vec<ProviderProfile> {
     ]
 }
 
+/// Map friendly names/aliases to canonical provider profile ids.
+pub fn canonical_provider_id(id: &str) -> String {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "grok" | "x-ai" | "xai" => "xai".to_string(),
+        "claude" | "anthropic" => "anthropic".to_string(),
+        "chatgpt" | "gpt" | "openai" => "openai".to_string(),
+        "google" | "gemini" => "gemini".to_string(),
+        "local" | "ollama" => "ollama".to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub fn provider_by_id(id: &str) -> Option<ProviderProfile> {
-    let id = id.trim().to_ascii_lowercase();
+    let id = canonical_provider_id(id);
     builtin_profiles().into_iter().find(|p| p.id == id)
+}
+
+#[derive(Clone, Debug)]
+pub struct KeyInfo {
+    pub provider: String,
+    pub name: String,
+    pub env_key: String,
+    pub local: bool,
+}
+
+/// Resolve a user-supplied provider name/alias to its API-key env variable.
+pub fn key_env_for_provider(raw: &str) -> Result<KeyInfo, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("provider name is required".to_string());
+    }
+    let low = canonical_provider_id(trimmed);
+    if low == "custom" || low == "harness" || low == "default" {
+        return Ok(KeyInfo {
+            provider: "custom".to_string(),
+            name: "Custom / any provider".to_string(),
+            env_key: "HARNESS_API_KEY".to_string(),
+            local: false,
+        });
+    }
+    let profile = provider_by_id(&low).ok_or_else(|| {
+        format!("unknown provider `{raw}`. Run `uh providers` to list built-in ids.")
+    })?;
+    if profile.env_key.is_empty() {
+        if profile.local {
+            return Err(format!(
+                "`{}` is a local provider and needs no API key. Select a model with `uh model <name> --provider {}`.",
+                profile.id, profile.id
+            ));
+        }
+        return Err(format!(
+            "`{}` has no provider-specific key variable; use `uh keys set custom` for HARNESS_API_KEY with --base-url.",
+            profile.id
+        ));
+    }
+    Ok(KeyInfo {
+        provider: profile.id.to_string(),
+        name: profile.name.to_string(),
+        env_key: profile.env_key.to_string(),
+        local: profile.local,
+    })
 }
 
 pub fn custom_profile() -> ProviderProfile {
@@ -1143,7 +1201,7 @@ pub fn resolve_target(
         .filter(|s| !s.is_empty());
     let env_provider = env_nonempty(get, "HARNESS_PROVIDER");
     let config_provider = Some(config.provider.trim().to_string()).filter(|s| !s.is_empty());
-    let sel_provider = Some(sel.provider.trim().to_string()).filter(|s| !s.is_empty());
+    let sel_provider = Some(canonical_provider_id(&sel.provider)).filter(|s| !s.is_empty());
 
     let cli_url = req
         .base_url_override
@@ -1284,8 +1342,8 @@ pub fn resolve_api_key_for_target(
             format!("{} (or HARNESS_API_KEY)", target.env_key)
         };
         return Err(format!(
-            "Provider `{}` requires an API key. Set {hint}; keys are read from the environment and never stored.",
-            target.provider_id
+            "Provider `{}` requires an API key. Set {hint}, or run `uh keys set {}` (or add it in the dashboard). Keys are stored per-user (never in project files).",
+            target.provider_id, target.provider_id
         ));
     }
     Ok(key)

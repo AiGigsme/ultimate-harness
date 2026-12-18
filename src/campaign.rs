@@ -52,15 +52,16 @@ pub fn run_campaign(
     let (config, _) = raw_config.clone().effective_for_trust(trusted);
     // Campaign children run headless; ask prompts would be unusable. Caller must
     // provide developer profile or --yes (approval Auto) and reject read-only.
-    let role = opts
+    let mut role = opts
         .role
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let role_known = role
-        .as_ref()
-        .map(|r| config.roles.contains_key(r))
-        .unwrap_or(false);
+    if role.is_none() && !config.hierarchy.worker.is_empty() {
+        // Hierarchy default: worker model (e.g. local Ollama) executes campaign tasks.
+        role = Some("worker".to_string());
+    }
+    let role_known = role.as_ref().map(|r| config.has_role(r)).unwrap_or(false);
     let concurrency = opts.concurrency.clamp(1, 8).min(task_texts.len());
 
     let mut jobs: Vec<(Task, std::path::PathBuf, String)> = Vec::new();

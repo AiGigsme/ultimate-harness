@@ -133,6 +133,8 @@ key. Keys are never written to config, memory, logs, or output.
 | `uh skill list` / `uh skill show <name>` | Built-in skills (`plan`, `debug`, `verify`, `review`, `refactor`, `ship`, `onboard`) plus `.harness/skills/*.md` with frontmatter |
 | `uh providers [--json]` | List built-in provider profiles: API adapter, base URL, env key (set/unset), context window, local/hosted |
 | `uh model [name] [--provider ID] [--base-url URL] [--reset] [--json]` | Show active resolution or persist a user-level provider/model selection in `~/.ultimate-harness/model.json` |
+| `uh keys\|secrets [list\|set <provider>\|remove <provider>]` | Store provider API keys outside project/Git: macOS Keychain by default, or 0600 `~/.ultimate-harness/secrets.json`; hidden prompt; aliases `grok`/`claude`/`chatgpt`/`gemini` |
+| `uh hierarchy [set --director P[:M] --worker P[:M]\|clear\|--json]` | Two-level model hierarchy: hosted top-level **director** + local **worker** used by `delegate` and `uh campaign` by default |
 | `uh eval [--suite core] [--json] [--save] [--list]` | Run deterministic offline policy/behavior scenarios with scripted local model servers (see [`docs/EVALS.md`](docs/EVALS.md)) |
 | `uh mcp [--allow-write] [--allow-exec] [--print-config]` | Serve tools over MCP stdio (read-only by default) |
 | `.harness/mcp_servers.json` | **MCP client:** external stdio MCP servers loaded in trusted workspaces; tools exposed to the agent as `mcp_<server>__<tool>` (MCP `initialize`/`tools/list`/`tools/call`) |
@@ -369,44 +371,73 @@ set provider/model/base URL (see trust policy below). The native Anthropic adapt
 tool definitions to `input_schema`, assistant tool calls to `tool_use` blocks, tool results to
 `user` `tool_result` blocks, and maps `stop_reason` to harness finish reasons.
 
-## Securely configuring provider API keys (including xAI / Grok)
+## Keys & secrets — add once, stored outside the project
 
-`uh` never writes API keys into `.harness/config.json`, `model.json`, memory, logs, or the dashboard —
-keys are read only from environment variables. For xAI/Grok use the `xai` provider and
-`XAI_API_KEY`:
+Provider keys work like a secrets manager: **outside project files and Git history**, resolved only
+at runtime, never printed by status/list/dashboard/logs, and scrubbed from project subprocesses.
 
 ```bash
-# 1. Store the key once in the macOS Keychain (prompts without echoing; no key in history/files)
-security add-generic-password -a "$USER" -s uh-xai -U -w
-
-# 2. Persist provider/model selection (non-secret user-level ~/.ultimate-harness/model.json)
-uh model grok-4 --provider xai      # or omit model to let `uh` query xAI /models
-
-# 3. Run `uh` with the key injected only into this process
-XAI_API_KEY="$(security find-generic-password -a "$USER" -s uh-xai -w)" uh doctor
-XAI_API_KEY="$(security find-generic-password -a "$USER" -s uh-xai -w)" uh launch "explain this repo" --read-only
+# Add a key for any hosted provider (hidden prompt, or pipe key on stdin; aliases accepted)
+uh keys set grok            # xAI → XAI_API_KEY   (claude → anthropic, chatgpt → openai, gemini)
+uh keys list
+uh keys remove grok
+uh model grok-4 --provider grok     # non-secret provider/model selection (~/.ultimate-harness/model.json)
+uh doctor
 ```
 
-Optional zsh helper (puts the retrieval in a function, not your history):
+The dashboard **Controls** tab has an **API keys / secrets** card (pick provider, paste key, Save
+key; shows only set/unset + source) and a **Model hierarchy** card.
 
-```zsh
-uhxai() { XAI_API_KEY="$(security find-generic-password -a "$USER" -s uh-xai -w)" uh "$@"; }
-# then: uhxai launch "fix the failing test"
+Where secrets live:
+- **macOS (default):** login **Keychain**, OS-encrypted at rest, under a service scoped to the
+  harness home. The secret is written via a stdin pipe, not process arguments.
+- **Other platforms / `HARNESS_SECRETS_BACKEND=file`:** `~/.ultimate-harness/secrets.json` with
+  mode `0600` in a `0700` user harness directory (`HARNESS_HOME` overrides the directory).
+- **Environment variables** (`XAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, … or
+  `HARNESS_API_KEY`) always take precedence over stored keys for temporary overrides.
+- Because the store is per-user, cloned/remixed repos never contain values; collaborators supply
+  their own with `uh keys set <provider>` (provider names/config carry only the expected env var name).
+- Provider keys are sent only to the model provider endpoint over HTTPS at runtime. Project commands
+  (`run_command`, builds/tests/lint, plays, hooks, custom tools) and MCP client servers have all
+  provider key env vars scrubbed (v0.7.2+); MCP servers receive only their explicit manifest `env`.
+- Never put keys in `HARNESS.md`, `AGENTS.md`, `.harness/config.json`, memory, skills, or MCP
+  manifests. `uh` refuses secret-looking memory writes and redacts secret-looking patterns in logs,
+  but that is a safety net, not storage.
+
+## Model hierarchy — hosted director, local worker agents
+
+A simple two-level setup: a hosted top model (**director**) plans and reviews, while a local model
+(**worker**, e.g. Ollama) executes delegated tasks in isolated git worktrees.
+
+```bash
+# 1. Add keys + choose models (local provider needs no key; `ollama serve` + model pulled)
+uh keys set grok
+uh model grok-4 --provider grok
+uh trust
+
+# 2. Configure the hierarchy in trusted project config
+uh hierarchy set --director grok:grok-4 --worker ollama:qwen3-coder:30b
+uh hierarchy show --json
+
+# 3. Plain launch uses the director; its `delegate` tool runs worker children in worktrees
+uh launch "implement the feature and verify"
+
+# 4. Campaigns also default to the worker model
+uh campaign "task A" "task B" --concurrency 2
+uh tasks merge <id>
 ```
 
-Security notes:
-- Prefer a per-command injection or Keychain helper over `export XAI_API_KEY=...` in `.zshrc`.
-- Never put keys in tracked files, `HARNESS.md`, `AGENTS.md`, memory, or skills. `uh` refuses
-  secret-looking memory writes and redacts secret-looking patterns in logs, but that is a safety
-  net, not a reason to store credentials there.
-- `HARNESS_API_KEY` overrides provider-specific keys; don't leave it exported globally.
-- Since v0.7.2, child commands (`run_command`, builds/tests/lint, plays, hooks, custom tools) and
-  MCP client servers have provider key env vars scrubbed before spawn, so a project script cannot
-  read `XAI_API_KEY` from `uh`'s environment; MCP servers receive only their explicit manifest `env`.
-- The dashboard shows keys only as set/unset booleans and redacts MCP `env` values.
-- `uh model` / dashboard model selection store only provider/model/base URL; keys stay outside the repo.
+- `uh launch` with no explicit `--provider` / `--model` / `--role` uses `hierarchy.director`
+  (aliases `grok`, `claude`, `gemini`, `chatgpt` work; model may be omitted for auto-detect).
+- `delegate` children and `uh campaign` tasks default to `hierarchy.worker`; explicit `--role`
+  / `role` arguments still override, and custom `roles.*` config keeps working.
+- Role-routed worker children do not inherit the parent's cloud API key; they resolve their own
+  provider key (if any) from env/secret store. Worktree children inherit trust from the trusted
+  parent workspace so they can use the hierarchy/roles config.
+- Untrusted/locked workspaces ignore project hierarchy config until `uh trust`; the dashboard warns.
+- Parent workspace stays untouched until `uh tasks merge <id>`; merge gate still applies.
 
-## Sandboxed command execution
+## Sandboxed command execution## Sandboxed command execution
 
 ```json
 "sandbox": { "mode": "auto", "network": false, "writable": ["."], "image": "ubuntu:24.04" }
@@ -636,11 +667,11 @@ base-hash checks refuse stale or unread file edits.
 untrusted workspace's `provider`/`base_url`/`model`, budgets, `stream`, retries, and `sandbox` policy
 are ignored/reset to safe defaults, and `auto` approval is downgraded to `ask`; `uh trust` opts into
 the project's config. User-level `uh model` selection lives in `~/.ultimate-harness/model.json` and
-is not affected by the trust gate. API keys are environment-only and never stored.
+is not affected by the trust gate. Provider keys come from env vars or the per-user secret store (`uh keys`), never from project files.
 
 Environment variables: `HARNESS_PROVIDER`, `HARNESS_BASE_URL`, `HARNESS_MODEL`, `HARNESS_STREAM`,
 `HARNESS_MAX_RETRIES`, `HARNESS_RETRY_BASE_MS`, `HARNESS_TIMEOUT_SECS`, provider API keys (or
-`HARNESS_API_KEY`), `HARNESS_HOME`, `HARNESS_UPDATE_REPO`, `HARNESS_NO_COLOR` / `NO_COLOR`.
+`HARNESS_API_KEY`), `HARNESS_HOME`, `HARNESS_SECRETS_BACKEND` (`auto`/`keychain`/`file`), `HARNESS_UPDATE_REPO`, `HARNESS_NO_COLOR` / `NO_COLOR`.
 
 ## Development
 
@@ -667,18 +698,14 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Version `0.7.0` — adds the local **Control Room** dashboard (`uh dashboard`) on top of v0.5.0
-(MCP client + automatic skill/memory distillation) and v0.6.0 (concurrent/background worktree
-campaigns + `uh capabilities` inventory). Verified locally on macOS (arm64) with Rust 1.100.1:
-84 unit + 27 end-to-end CLI tests (111 total) passing, Clippy `-D warnings` clean,
-`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. Published at `https://github.com/AiGigsme/ultimate-harness` with CI run 50399522116 green on Ubuntu
-+ macOS and release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.7.0`
-(`uh-macos-aarch64` Developer ID signed sha256 `3e50c4e1…`, `uh-linux-x86_64`, `SHA256SUMS`); live
-`uh update --apply --json` upgraded installed 0.5.0 to 0.7.0 with SHA-256 verification (TeamIdentifier
-525H784R3B), installed `uh eval --json` 9/9 scenarios / 52/52 checks, and installed `uh dashboard`
-live smoke passed (overview 0.7.0, 17 builtin tools, 7 skills, 7 plays, unauthenticated 403). Still
-next: external benchmark dataset runs, full-screen TUI/editor surface, hosted HTTP/OAuth MCP
-transports, remote sandbox backends.
+Version `0.8.0` — end-user onboarding on top of v0.7.x (Control Room, provider key hygiene):
+per-user secret store (`uh keys set grok`; macOS Keychain, else 0600 file, env precedence, no
+project/Git storage), dashboard keys + hierarchy cards, and a two-level model hierarchy
+(hosted director → local worker via `delegate`/`uh campaign`). Verified locally on macOS (arm64)
+with Rust 1.100.1: 84 unit + 30 end-to-end CLI tests (114 total) passing, Clippy `-D warnings` clean,
+`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. Still next: external benchmark
+dataset runs, full-screen TUI/editor surface, hosted HTTP/OAuth MCP transports, remote sandbox
+backends.
 ## License
 
 MIT

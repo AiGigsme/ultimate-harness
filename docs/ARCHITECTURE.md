@@ -644,3 +644,21 @@ are sandboxed even when invoked from another harness.
   run_build/run_test/run_lint, play steps, hooks, custom tools) and in `mcp_client::McpClient::start`
   before applying explicit manifest `env`. Model calls still read keys from `uh`'s own process env.
 - Dashboard `/api/overview` `api_keys` map includes booleans for every known provider key var.
+
+## 19. v0.8.0 secrets store + model hierarchy
+
+- **Secrets store (`credentials.rs`):** user-level, outside project/Git. Backend auto = macOS
+  Keychain (`/usr/bin/security` generic password service `uh-secrets-<hash of harness_home>`,
+  account = env var name, value over stdin so not in argv) or 0600 `secrets.json` in harness home
+  (`HARNESS_SECRETS_BACKEND=file|keychain` overrides). `env_or_stored` resolves process env first for
+  `*_API_KEY` names; agent/dashboard/CLI provider resolution uses it. Keys never returned in
+  list/status/dashboard; `uh keys`/`uh secrets` CLI supports list/set/remove/--from-env; dashboard
+  `GET/POST /api/keys`, `POST /api/keys/remove`; provider aliases canonicalized in `provider.rs`
+  (`grok→xai`, `claude→anthropic`, `chatgpt→openai`, `local→ollama`, `gemini`).
+- **Hierarchy (`config.rs`, `agent.rs`, `campaign.rs`):** `Config.hierarchy.{director,worker}` of
+  `RoleConfig`; trust-gated like roles. `Config::role_config` resolves hierarchy roles first then
+  `.harness/config.json` roles. `AgentSession::new` uses `director` when no explicit target/role;
+  `delegate` children default to `worker`; `campaign` defaults to `worker`; role-routed children get
+  `api_key: None` (resolve their own) and worktree trust inherits from the trusted parent root via
+  `is_trusted_harness_worktree`. CLI `uh hierarchy [show|set|clear]`, dashboard hierarchy card/config
+  API + capabilities/overview fields.

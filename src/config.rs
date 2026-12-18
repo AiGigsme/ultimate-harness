@@ -70,6 +70,45 @@ pub struct RoleConfig {
     pub max_steps: Option<usize>,
 }
 
+impl RoleConfig {
+    pub fn is_empty(&self) -> bool {
+        self.provider.trim().is_empty()
+            && self.model.trim().is_empty()
+            && self.base_url.trim().is_empty()
+            && self.max_steps.is_none()
+    }
+    pub fn label(&self) -> String {
+        let provider = if self.provider.trim().is_empty() {
+            "(inherit)".to_string()
+        } else {
+            self.provider.trim().to_string()
+        };
+        let model = if self.model.trim().is_empty() {
+            "(auto)".to_string()
+        } else {
+            self.model.trim().to_string()
+        };
+        format!("{provider}:{model}")
+    }
+}
+
+/// Simple model hierarchy: a top-level `director` (hosted frontier model)
+/// directing `worker` agents (typically a local Ollama model) through
+/// `delegate` / `uh campaign`. Empty fields inherit normal routing.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HierarchyConfig {
+    #[serde(default)]
+    pub director: RoleConfig,
+    #[serde(default)]
+    pub worker: RoleConfig,
+}
+
+impl HierarchyConfig {
+    pub fn is_empty(&self) -> bool {
+        self.director.is_empty() && self.worker.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelPrice {
     #[serde(default)]
@@ -116,6 +155,9 @@ pub struct Config {
     /// Role-based routing: plan / edit / review -> provider/model/base_url/max_steps.
     #[serde(default)]
     pub roles: HashMap<String, RoleConfig>,
+    /// Simple two-level model hierarchy: director (top-level) + worker (delegated agents).
+    #[serde(default, skip_serializing_if = "HierarchyConfig::is_empty")]
+    pub hierarchy: HierarchyConfig,
     /// Automatically distill sessions with tool activity into a learned skill + memory fact.
     pub auto_learn: bool,
 }
@@ -148,12 +190,31 @@ impl Default for Config {
             timeout_secs: 180,
             retention_days: 30,
             roles: HashMap::new(),
+            hierarchy: HierarchyConfig::default(),
             auto_learn: true,
         }
     }
 }
 
 impl Config {
+    /// Resolve a role name: built-in hierarchy roles (`director`, `worker`)
+    /// take precedence over custom `.harness/config.json` roles.
+    pub fn role_config(&self, name: &str) -> Option<RoleConfig> {
+        let key = name.trim().to_ascii_lowercase();
+        let hierarchy_role = match key.as_str() {
+            "director" => Some(&self.hierarchy.director),
+            "worker" => Some(&self.hierarchy.worker),
+            _ => None,
+        }
+        .filter(|rc| !rc.is_empty())
+        .cloned();
+        hierarchy_role.or_else(|| self.roles.get(&key).cloned().filter(|rc| !rc.is_empty()))
+    }
+
+    pub fn has_role(&self, name: &str) -> bool {
+        self.role_config(name).is_some()
+    }
+
     pub fn normalized(mut self) -> Self {
         if self.version == 0 {
             self.version = 1;
@@ -226,6 +287,12 @@ impl Config {
                     .to_string(),
             );
         }
+        if !cfg.hierarchy.is_empty() {
+            warnings.push(
+                "Ignoring untrusted project model hierarchy config; set hierarchy only in trusted workspaces."
+                    .to_string(),
+            );
+        }
         if !cfg.forced_final || (cfg.temperature - 0.2).abs() > 1e-6 || cfg.timeout_secs > 180 {
             warnings.push(
                 "Ignoring untrusted project loop policy (forced_final/temperature/timeout); using defaults."
@@ -253,6 +320,7 @@ impl Config {
         cfg.timeout_secs = cfg.timeout_secs.min(defaults.timeout_secs);
         cfg.retention_days = defaults.retention_days;
         cfg.roles.clear();
+        cfg.hierarchy = HierarchyConfig::default();
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),
             "auto" | "yes" | "allow" | "yolo"
@@ -385,6 +453,25 @@ pub fn is_trusted_at(home: &Path, root: &Path) -> bool {
 
 pub fn is_trusted(root: &Path) -> bool {
     is_trusted_at(&harness_home(), root)
+}
+
+/// Worktrees created by the harness live at `<trusted-root>/.harness/worktrees/<task>`.
+/// They inherit trust from that trusted parent root so delegated worker sessions can use
+/// the parent's hierarchy/roles config, hooks, and tools.
+pub fn is_trusted_harness_worktree(root: &Path) -> bool {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut cur = canon.as_path();
+    while let Some(parent) = cur.parent() {
+        if cur.file_name().and_then(|n| n.to_str()) == Some("worktrees")
+            && parent.file_name().and_then(|n| n.to_str()) == Some(".harness")
+        {
+            if let Some(repo) = parent.parent() {
+                return is_trusted_at(&harness_home(), repo);
+            }
+        }
+        cur = parent;
+    }
+    false
 }
 
 pub fn set_trusted_at(home: &Path, root: &Path, trusted: bool) -> Result<bool, String> {

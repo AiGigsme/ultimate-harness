@@ -58,6 +58,7 @@ impl TestEnv {
         c.args(args)
             .current_dir(&self.root)
             .env("HARNESS_HOME", &self.home)
+            .env("HARNESS_SECRETS_BACKEND", "file")
             .env("NO_COLOR", "1")
             .env("HARNESS_NO_COLOR", "1");
         for var in [
@@ -65,6 +66,15 @@ impl TestEnv {
             "HARNESS_MODEL",
             "HARNESS_API_KEY",
             "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "XAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GROQ_API_KEY",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "MISTRAL_API_KEY",
+            "TOGETHER_API_KEY",
+            "FIREWORKS_API_KEY",
             "HARNESS_TIMEOUT_SECS",
             "HARNESS_UPDATE_REPO",
         ] {
@@ -2695,6 +2705,100 @@ fn p7_dashboard_control_room_api_and_ui() {
     let (status, body) = http_request(port, "GET", "/api/hooks", Some(token), None);
     assert_eq!(status, 200);
     assert!(body.contains("\"hooks\""));
+    // Keys API: list exposes status only; set stores per-user (0600 file in test);
+    // secret never returned; remove works; local provider rejected.
+    let (status, body) = http_request(port, "GET", "/api/keys", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(!body.contains("sk-dashboard-super-secret-123"));
+    assert!(!body.contains("xai-dashboard-super-secret-456"));
+    let keys: Value = serde_json::from_str(&body).unwrap();
+    let xai_row = keys["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["provider"] == "xai")
+        .unwrap();
+    assert_eq!(xai_row["set"], true);
+    assert_eq!(xai_row["source"], "env");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/keys",
+        Some(token),
+        Some(&serde_json::json!({"provider":"claude","key":"anthropic-dashboard-secret-789"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("anthropic-dashboard-secret-789"));
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["env_key"], "ANTHROPIC_API_KEY");
+    assert_eq!(saved["source"], "stored");
+    let secrets_file = env.home.join("secrets.json");
+    assert!(secrets_file.is_file());
+    assert!(!env.root.join(".harness/secrets.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&secrets_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let (_, body) = http_request(port, "GET", "/api/keys", Some(token), None);
+    assert!(!body.contains("anthropic-dashboard-secret-789"));
+    let keys: Value = serde_json::from_str(&body).unwrap();
+    let anth = keys["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["provider"] == "anthropic")
+        .unwrap();
+    assert_eq!(anth["source"], "stored");
+    let (_, body) = http_request(port, "GET", "/api/overview", Some(token), None);
+    assert!(!body.contains("anthropic-dashboard-secret-789"));
+    let ov2: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ov2["api_keys"]["ANTHROPIC_API_KEY"], true);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/keys/remove",
+        Some(token),
+        Some(&serde_json::json!({"provider":"anthropic"})),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/keys",
+        Some(token),
+        Some(&serde_json::json!({"provider":"ollama","key":"x"})),
+    );
+    assert_eq!(status, 400);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/keys",
+        Some(token),
+        Some(&serde_json::json!({"provider":"openai","key":"   "})),
+    );
+    assert_eq!(status, 400);
+    // Hierarchy save through config endpoint canonicalizes aliases.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/config",
+        Some(token),
+        Some(
+            &serde_json::json!({"hierarchy":{"director":{"provider":"grok","model":"grok-4"},"worker":{"provider":"local","model":"qwen3-coder:30b"}}}),
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let cfg2: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cfg2["config"]["hierarchy"]["director"]["provider"], "xai");
+    assert_eq!(cfg2["config"]["hierarchy"]["worker"]["provider"], "ollama");
+    let (_, body) = http_request(port, "GET", "/api/overview", Some(token), None);
+    let ov3: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ov3["hierarchy"]["director"], "xai:grok-4");
+    assert_eq!(ov3["hierarchy"]["worker"], "ollama:qwen3-coder:30b");
     let (status, _) = http_request(port, "GET", "/api/nope", Some(token), None);
     assert_eq!(status, 404);
 
@@ -2810,4 +2914,293 @@ for line in sys.stdin:
         &req2[..req2.len().min(500)]
     );
     assert!(!req2.contains("xai-super-secret-key"));
+}
+
+#[test]
+fn p9_keys_secret_store_aliases_and_runtime_resolution() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let secret = "xai-stored-secret-key-12345";
+    let out = env.run_with_stdin(&["keys", "set", "grok", "--json"], &format!("{secret}\n"));
+    assert!(
+        out.status.success(),
+        "keys set failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains(secret), "secret echoed in output");
+    assert!(!stderr(&out).contains(secret), "secret echoed in stderr");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["provider"], "xai");
+    assert_eq!(v["env_key"], "XAI_API_KEY");
+    assert_eq!(v["stored"], true);
+    let store = env.home.join("secrets.json");
+    assert!(store.is_file());
+    assert!(!env.root.join(".harness/secrets.json").exists());
+    assert!(!env.root.join("secrets.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let list = env.run(&["keys", "list", "--json"]);
+    assert!(list.status.success());
+    assert!(!stdout(&list).contains(secret));
+    let lv: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(lv["backend"].as_str().unwrap().contains("secrets file"));
+    let xai = lv["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["provider"] == "xai")
+        .unwrap();
+    assert_eq!(xai["source"], "stored");
+    assert_eq!(xai["set"], true);
+
+    // Alias + provider list reflects stored status.
+    let prov = env.run(&["providers", "--json"]);
+    let pv: Value = serde_json::from_slice(&prov.stdout).unwrap();
+    let xai_p = pv["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "xai")
+        .unwrap();
+    assert_eq!(xai_p["env_key_set"], true);
+    assert_eq!(xai_p["key_source"], "stored");
+
+    // Model call resolves stored key at runtime (no env key) against a scripted endpoint.
+    let (base, rx) = scripted_server(vec![final_msg("stored key works")]);
+    let out = env.run_env(
+        &[
+            "launch",
+            "hello",
+            "--quiet",
+            "--provider",
+            "grok",
+            "--model",
+            "eval-model",
+            "--base-url",
+            &base,
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "launch with stored key failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("stored key works"));
+    let _req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    // Key must not appear in durable session logs.
+    let sessions_dir = env.root.join(".harness/sessions");
+    if sessions_dir.is_dir() {
+        for entry in fs::read_dir(&sessions_dir).unwrap().flatten() {
+            let text = fs::read_to_string(entry.path()).unwrap_or_default();
+            assert!(!text.contains(secret), "secret leaked into session log");
+        }
+    }
+
+    // Remove -> provider requires key and error guides to `uh keys set`.
+    let out = env.run(&["keys", "remove", "grok", "--json"]);
+    let rv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rv["removed"], true);
+    let (base, _rx) = scripted_server(vec![final_msg("should not happen")]);
+    let out = env.run_env(
+        &[
+            "launch",
+            "hello",
+            "--quiet",
+            "--provider",
+            "xai",
+            "--model",
+            "eval-model",
+            "--base-url",
+            &base,
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("uh keys set"),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    // --from-env stores without echoing; friendly aliases map to canonical env vars.
+    let out = env.run_env(
+        &[
+            "keys",
+            "set",
+            "claude",
+            "--from-env",
+            "ANTHROPIC_API_KEY",
+            "--json",
+        ],
+        &[("ANTHROPIC_API_KEY", "claude-secret-from-env")],
+    );
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(!stdout(&out).contains("claude-secret-from-env"));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["provider"], "anthropic");
+    assert_eq!(v["env_key"], "ANTHROPIC_API_KEY");
+    let out = env.run_with_stdin(&["keys", "set", "chatgpt"], "sk-openai-stored\n");
+    assert!(out.status.success());
+    let cfg = fs::read_to_string(store).unwrap();
+    assert!(cfg.contains("ANTHROPIC_API_KEY") && cfg.contains("OPENAI_API_KEY"));
+    assert!(!cfg.contains("xai-stored-secret-key-12345"));
+    // Local provider needs no key.
+    let out = env.run(&["keys", "set", "ollama"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("local provider"));
+}
+
+#[test]
+fn p10_model_hierarchy_director_and_worker() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&env.root)
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+    env.run(&["trust"]);
+
+    // CLI hierarchy set/show canonicalizes aliases and persists trusted config.
+    let out = env.run(&[
+        "hierarchy",
+        "set",
+        "--director",
+        "grok:grok-4",
+        "--worker",
+        "ollama:qwen3-coder:30b",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let hv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(hv["director"]["provider"], "xai");
+    assert_eq!(hv["director"]["model"], "grok-4");
+    assert_eq!(hv["worker"]["provider"], "ollama");
+    assert_eq!(hv["worker"]["model"], "qwen3-coder:30b");
+    assert_eq!(hv["trusted"], true);
+    let out = env.run(&["hierarchy", "--json"]);
+    let hv2: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(hv2["director"]["label"], "xai:grok-4");
+    assert_eq!(hv2["worker"]["label"], "ollama:qwen3-coder:30b");
+
+    // Scripted director + worker endpoints via custom provider role base_urls.
+    let (director_base, director_rx) = scripted_server(vec![
+        tool_call(
+            "d1",
+            "delegate",
+            r#"{"task":"Create worker.txt with hello from worker","max_steps":2}"#,
+        ),
+        final_msg("director finished orchestration"),
+    ]);
+    let (worker_base, worker_rx) = scripted_server(vec![
+        final_msg("worker finished delegated task"),
+        final_msg("campaign worker finished"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "director-model", "base_url": director_base},
+            "worker": {"provider": "custom", "model": "worker-model", "base_url": worker_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+
+    // Plain launch uses director; delegate tool child uses worker by default.
+    let out = env.run(&["launch", "orchestrate a task", "--yes", "--quiet"]);
+    assert!(
+        out.status.success(),
+        "director launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("director finished orchestration"),
+        "{}",
+        stdout(&out)
+    );
+    let dreq1 = director_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let dreq2 = director_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let wreq = worker_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        dreq1.contains("director-model"),
+        "director request model missing"
+    );
+    assert!(
+        dreq2.contains("worker finished delegated task"),
+        "delegate result missing in director follow-up"
+    );
+    assert!(
+        wreq.contains("worker-model"),
+        "worker request should use worker model"
+    );
+    assert!(
+        !wreq.contains("director-model"),
+        "worker request must not use director model"
+    );
+    // Parent workspace untouched by delegated child.
+    assert!(!env.root.join("worker.txt").exists());
+    let out = env.run(&["tasks", "list", "--json"]);
+    let tv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let tasks = tv["tasks"].as_array().unwrap();
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t["role"] == "worker" && t["status"] == "done"),
+        "{}",
+        tv
+    );
+    // Untrusted/plan? Session traces record director role.
+    let trace = env.run(&["trace", "--json"]);
+    let tr_text = stdout(&trace);
+    assert!(
+        tr_text.to_lowercase().contains("director"),
+        "trace should mention director role"
+    );
+
+    // Campaign without --role defaults to worker model.
+    let out = env.run(&["campaign", "Campaign worker task", "--json"]);
+    assert!(
+        out.status.success(),
+        "campaign failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let cv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cv["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(cv["tasks"][0]["role"], "worker");
+    assert_eq!(cv["tasks"][0]["status"], "done");
+    let wreq2 = worker_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        wreq2.contains("worker-model"),
+        "campaign child should use worker model"
+    );
+    assert!(!env.root.join("worker.txt").exists());
 }

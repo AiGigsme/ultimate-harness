@@ -34,7 +34,7 @@ struct Ctx {
 }
 
 fn env_get(key: &str) -> Option<String> {
-    std::env::var(key).ok()
+    crate::credentials::env_or_stored(key)
 }
 
 fn resolve_target(
@@ -113,9 +113,7 @@ impl Ctx {
             .map(|s| s.lines().count());
         let mut api_keys = serde_json::Map::new();
         for k in crate::exec::SECRET_ENV_VARS {
-            let set = std::env::var(k)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
+            let set = crate::credentials::is_set(k);
             api_keys.insert((*k).to_string(), json!(set));
         }
         json!({
@@ -140,6 +138,10 @@ impl Ctx {
             "config": raw,
             "effective_config": eff,
             "api_keys": api_keys,
+            "hierarchy": {
+                "director": eff.hierarchy.director.label(),
+                "worker": eff.hierarchy.worker.label(),
+            },
             "project_map_exists": target_json.is_file(),
         })
     }
@@ -179,6 +181,11 @@ impl Ctx {
             "hooks": hook_list,
             "plays": {"builtin": plays_builtin, "custom": plays_custom},
             "roles": eff.roles.keys().cloned().collect::<Vec<_>>(),
+            "hierarchy": {
+                "director": eff.hierarchy.director.label(),
+                "worker": eff.hierarchy.worker.label(),
+            },
+            "secrets_backend": crate::credentials::backend().label(),
             "sandbox_availability": crate::sandbox::backend_status_line(),
         })
     }
@@ -214,7 +221,8 @@ impl Ctx {
         let profiles: Vec<Value> = provider::builtin_profiles().into_iter().map(|p| json!({
             "id": p.id, "name": p.name, "api": p.api.label(), "base_url": p.base_url,
             "env_key": p.env_key, "local": p.local, "context_tokens": p.context_tokens,
-            "env_key_set": !p.env_key.is_empty() && std::env::var(p.env_key).map(|v| !v.trim().is_empty()).unwrap_or(false),
+            "env_key_set": !p.env_key.is_empty() && crate::credentials::is_set(p.env_key),
+            "key_source": if p.env_key.is_empty() { "none" } else { crate::credentials::source(p.env_key) },
         })).collect();
         let target = resolve_target(&raw, trusted, &selection);
         let target_json = match target {
@@ -363,6 +371,7 @@ fn api(
                 "timeout_secs",
                 "retention_days",
                 "auto_learn",
+                "hierarchy",
             ];
             for k in allowed {
                 if let Some(val) = parsed.get(k) {
@@ -382,7 +391,11 @@ fn api(
             }
             match serde_json::from_value::<Config>(Value::Object(obj)) {
                 Ok(c) => {
-                    let c = c.normalized();
+                    let mut c = c.normalized();
+                    c.hierarchy.director.provider =
+                        provider::canonical_provider_id(&c.hierarchy.director.provider);
+                    c.hierarchy.worker.provider =
+                        provider::canonical_provider_id(&c.hierarchy.worker.provider);
                     if let Err(e) = ctx.paths.save_config(&c) {
                         return json_err(e);
                     }
@@ -422,7 +435,7 @@ fn api(
             if let Some(p) = parsed
                 .get("provider")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_ascii_lowercase())
+                .map(provider::canonical_provider_id)
                 .filter(|s| !s.is_empty())
             {
                 if p != "custom" && provider::provider_by_id(&p).is_none() {
@@ -441,6 +454,82 @@ fn api(
             }
             match provider::save_selection(&sel) {
                 Ok(_) => json_ok(json!({"ok": true, "selection": sel})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("GET", "/api/keys") => {
+            let backend = crate::credentials::backend();
+            let mut rows = Vec::new();
+            for profile in provider::builtin_profiles() {
+                if profile.env_key.is_empty() {
+                    continue;
+                }
+                let src = crate::credentials::source(profile.env_key);
+                rows.push(json!({
+                    "provider": profile.id, "name": profile.name, "env_key": profile.env_key,
+                    "source": src, "set": src != "none", "local": profile.local,
+                }));
+            }
+            let custom_src = crate::credentials::source("HARNESS_API_KEY");
+            rows.push(json!({
+                "provider": "custom", "name": "Custom / any provider", "env_key": "HARNESS_API_KEY",
+                "source": custom_src, "set": custom_src != "none", "local": false,
+            }));
+            let locals: Vec<Value> = provider::builtin_profiles()
+                .into_iter()
+                .filter(|p| p.local)
+                .map(|p| json!({"provider": p.id, "name": p.name, "base_url": p.base_url}))
+                .collect();
+            json_ok(json!({
+                "backend": backend.label(),
+                "store": match backend {
+                    crate::credentials::Backend::Keychain => "macOS Keychain".to_string(),
+                    crate::credentials::Backend::File => crate::credentials::secrets_path().to_string_lossy().to_string(),
+                },
+                "keys": rows,
+                "local_providers": locals,
+            }))
+        }
+        ("POST", "/api/keys") => {
+            let provider_raw = match parsed.get("provider").and_then(|v| v.as_str()) {
+                Some(p) if !p.trim().is_empty() => p,
+                _ => return json_err("missing provider"),
+            };
+            let key = parsed.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let info = match provider::key_env_for_provider(provider_raw) {
+                Ok(v) => v,
+                Err(e) => return json_err(e),
+            };
+            if let Err(e) = crate::credentials::set_stored_key(&info.env_key, key) {
+                return json_err(e);
+            }
+            let backend = crate::credentials::backend();
+            json_ok(json!({
+                "ok": true,
+                "provider": info.provider,
+                "env_key": info.env_key,
+                "source": crate::credentials::source(&info.env_key),
+                "backend": backend.label(),
+                "env_override_active": std::env::var(&info.env_key).map(|v| !v.trim().is_empty()).unwrap_or(false),
+            }))
+        }
+        ("POST", "/api/keys/remove") => {
+            let provider_raw = match parsed.get("provider").and_then(|v| v.as_str()) {
+                Some(p) if !p.trim().is_empty() => p,
+                _ => return json_err("missing provider"),
+            };
+            let info = match provider::key_env_for_provider(provider_raw) {
+                Ok(v) => v,
+                Err(e) => return json_err(e),
+            };
+            match crate::credentials::remove_stored_key(&info.env_key) {
+                Ok(removed) => json_ok(json!({
+                    "ok": true,
+                    "provider": info.provider,
+                    "env_key": info.env_key,
+                    "removed": removed,
+                    "env_still_set": std::env::var(&info.env_key).map(|v| !v.trim().is_empty()).unwrap_or(false),
+                })),
                 Err(e) => json_err(e),
             }
         }
@@ -873,6 +962,8 @@ section{display:none}section.on{display:block}h2{font-size:15px;margin:0 0 12px}
 <section id="overview" class="on"><h2>Overview <span class="muted" style="font-weight:400;font-size:12px">auto-refreshes every 5s · click the tabs on the left</span></h2><div class="cards" id="ovCards"></div><div class="sp"></div><div class="card"><h3>Effective policy</h3><pre id="ovPolicy"></pre></div></section>
 <section id="trace"><h2>Live Activity / Trace</h2><div class="row"><select id="trSession"></select><button class="btn" onclick="loadTrace()">Refresh</button></div><div class="sp"></div><pre id="trEvents"></pre></section>
 <section id="controls"><h2>Switches &amp; Knobs</h2><div class="card"><h3>Autonomy profile — one consent boundary</h3><div class="row"><button class="btn" onclick="setProfile('plan')">plan (read-only)</button><button class="btn" onclick="setProfile('developer')">developer (trust + auto inside sandbox)</button><button class="btn" onclick="setProfile('locked')">locked / untrusted</button></div><p class="muted" id="profNote"></p></div><div class="sp"></div>
+<div class="cards"><div class="card"><h3>API keys / secrets — stored outside the project</h3><div id="keyRows"></div><div class="sp"></div><div class="row"><select id="keyProvider"></select><input id="keyValue" type="password" placeholder="paste API key" autocomplete="off"><button class="btn pri" onclick="saveKey()">Save key</button><button class="btn" onclick="removeKey()">Remove stored</button></div><p class="muted" id="keyNote"></p></div>
+<div class="card"><h3>Model hierarchy — top model directs local worker agents</h3><div class="grid2"><label>Director provider (grok/claude/gemini/chatgpt)<input id="hDirProvider" placeholder="grok"></label><label>Director model<input id="hDirModel" placeholder="grok-4"></label><label>Worker provider (local)<input id="hWorkerProvider" placeholder="ollama"></label><label>Worker model<input id="hWorkerModel" placeholder="qwen3-coder:30b"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveHierarchy()">Save hierarchy</button><span class="muted">Trusted project config; director plans/reviews; delegate &amp; campaign default to worker.</span></div><p class="muted" id="hierarchyNote"></p></div></div>
 <div class="cards"><div class="card"><h3>Model / provider (user selection)</h3><div class="grid2"><label>Provider<select id="mProvider"></select></label><label>Model<input id="mModel" placeholder="model id / leave blank auto"></label><label>Base URL override<input id="mUrl" placeholder="profile default"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveModel()">Save user model</button><button class="btn" onclick="resetModel()">Reset selection</button></div></div>
 <div class="card"><h3>Project config (.harness/config.json)</h3><div class="grid2"><label>provider<input id="cProvider"></label><label>model<input id="cModel"></label><label>base_url<input id="cBaseUrl"></label><label>approval<select id="cApproval"><option>ask</option><option>auto</option><option>read-only</option></select></label><label>max_steps<input id="cMaxSteps" type="number"></label><label>max_context_chars<input id="cMaxCtx" type="number"></label><label>context_tokens<input id="cCtxTok" type="number"></label><label>max_output_tokens<input id="cMaxOut" type="number"></label><label>max_retries<input id="cRetries" type="number"></label><label>temperature<input id="cTemp" type="number" step="0.05"></label><label>timeout_secs<input id="cTimeout" type="number"></label><label>retention_days<input id="cRetention" type="number"></label><label>forced_final<select id="cForced"><option value="true">true</option><option value="false">false</option></select></label><label>auto_learn<select id="cLearn"><option value="true">true</option><option value="false">false</option></select></label><label>stream<select id="cStream"><option value="false">false</option><option value="true">true</option></select></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveConfig()">Save config</button><span class="muted">Untrusted/locked workspace ignores provider/model/roles/loop/sandbox config — use profile developer.</span></div></div>
 <div class="card"><h3>Sandbox policy</h3><div class="grid2"><label>mode<select id="sMode"><option>auto</option><option>none</option><option>sandbox-exec</option><option>bwrap</option><option>docker</option></select></label><label>network (run_command / custom)<select id="sNet"><option value="false">denied</option><option value="true">allowed</option></select></label><label>build_network (trusted build/test/lint)<select id="sBuildNet"><option value="true">allowed</option><option value="false">denied</option></select></label><label>writable (comma separated)<input id="sWritable"></label><label>docker image<input id="sImage"></label></div><p class="muted" id="sbAvail"></p></div></div>
@@ -896,17 +987,21 @@ function showTab(id,btn){document.querySelectorAll('section').forEach(s=>s.class
 async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
-<div class="card"><h3>Model / endpoint</h3>${m.error?kv('error',esc(m.error),'bad'):kv('provider',esc(m.provider_name||m.provider)+` <span class="muted">(${esc(m.provider_source)})</span>`)+kv('model',esc(m.model||'(auto-detect)')+` <span class="muted">(${esc(m.model_source)})</span>`)+kv('endpoint',esc(m.base_url||'')+` <span class="muted">(${esc(m.base_url_source)})</span>`)+kv('context window',(m.context_tokens||0)+' tokens')+kv('API keys',Object.entries(o.api_keys||{}).map(([k,v])=>`${k}: ${v?'set':'unset'}`).join(' · '))}</div>
+<div class="card"><h3>Model / endpoint</h3>${m.error?kv('error',esc(m.error),'bad'):kv('provider',esc(m.provider_name||m.provider)+` <span class="muted">(${esc(m.provider_source)})</span>`)+kv('model',esc(m.model||'(auto-detect)')+` <span class="muted">(${esc(m.model_source)})</span>`)+kv('endpoint',esc(m.base_url||'')+` <span class="muted">(${esc(m.base_url_source)})</span>`)+kv('context window',(m.context_tokens||0)+' tokens')+kv('hierarchy','director='+esc((o.hierarchy||{}).director||'(inherit)')+' · worker='+esc((o.hierarchy||{}).worker||'(inherit)'))+kv('API keys',Object.entries(o.api_keys||{}).map(([k,v])=>`${k}: ${v?'set':'unset'}`).join(' · '))}</div>
 <div class="card"><h3>Sandbox</h3>${sb.error?kv('error',esc(sb.error),'bad'):kv('active',esc(sb.active))+kv('network (run_command/custom)',sb.network?'allowed':'denied')+kv('build network (trusted)',sb.build_network?'allowed':'denied')+kv('availability',esc(sb.availability||''))}</div>
 <div class="card"><h3>Project / counts</h3>${kv('facts',c.facts)}${kv('skills',`${c.skills} (${c.learned_skills} learned)`)}${kv('MCP client servers',c.mcp_client_servers+(c.mcp_client_error?` <span class="bad">(${esc(c.mcp_client_error)})</span>`:''))}${kv('hooks',c.hooks+(c.hooks_error?` <span class="bad">(${esc(c.hooks_error)})</span>`:''))}${kv('tasks',`${c.tasks} ${JSON.stringify(c.task_statuses||{})}`)}${kv('sessions',c.sessions)}${kv('git',`${o.git.branch||'?'} · ${o.git.dirty_files==null?'?':o.git.dirty_files} dirty`)}</div>
 <div class="card"><h3>Latest session</h3>${o.latest_session?kv('id',esc(o.latest_session.id))+kv('messages',o.latest_session.messages)+kv('model',esc(o.latest_session.model))+kv('tokens',o.latest_session.tokens||0)+(o.latest_session.cost!=null?kv('cost','$'+Number(o.latest_session.cost).toFixed(6)):''):'<span class="muted">No sessions yet</span>'}</div>`;
 el('ovPolicy').textContent=JSON.stringify({effective_config:o.effective_config,counts:c,git:o.git},null,2);el('rawOverview').textContent=JSON.stringify(o,null,2)}catch(e){el('live').textContent='offline';el('live').className='badge bad';toast('Overview: '+e.message)}}
 async function loadTrace(){try{const q=el('trSession').value;const t=await api('/api/trace'+(q?'?session='+encodeURIComponent(q):''));el('trSession').innerHTML='<option value="latest">latest</option>'+t.sessions.map(s=>`<option value="${esc(s.id)}" ${s.id===t.session?'selected':''}>${esc(s.id)} (${s.messages} msg, ${s.total_tokens||0} tok)</option>`).join('');el('trEvents').textContent=(t.events||[]).map(e=>JSON.stringify(e)).join('\n')||'No events yet.'}catch(e){toast('Trace: '+e.message)}}
-async function loadControlForms(){try{const c=await api('/api/config');const cfg=c.config;el('cProvider').value=cfg.provider||'';el('cModel').value=cfg.model||'';el('cBaseUrl').value=cfg.base_url||'';el('cApproval').value=cfg.approval||'ask';el('cMaxSteps').value=cfg.max_steps;el('cMaxCtx').value=cfg.max_context_chars;el('cCtxTok').value=cfg.context_tokens;el('cMaxOut').value=cfg.max_output_tokens;el('cRetries').value=cfg.max_retries;el('cTemp').value=cfg.temperature;el('cTimeout').value=cfg.timeout_secs;el('cRetention').value=cfg.retention_days;el('cForced').value=String(cfg.forced_final);el('cLearn').value=String(cfg.auto_learn);el('cStream').value=String(cfg.stream);const sb=cfg.sandbox||{};el('sMode').value=sb.mode||'auto';el('sNet').value=String(!!sb.network);el('sBuildNet').value=String(sb.build_network!==false);el('sWritable').value=(sb.writable||['.']).join(',');el('sImage').value=sb.image||'ubuntu:24.04';el('profNote').textContent=`profile=${c.profile}, trusted=${c.trusted}. locked ignores project config; developer enables project config/hooks/plays/tools/roles + auto edits inside sandbox.`;const p=await api('/api/providers');el('mProvider').innerHTML='<option value="">(none / infer)</option>'+p.profiles.map(x=>`<option value="${esc(x.id)}" ${p.selection.provider===x.id?'selected':''}>${esc(x.id)} — ${esc(x.name)}${x.env_key_set?' ✓key':''}</option>`).join('');el('mModel').value=p.selection.model||'';el('mUrl').value=p.selection.base_url||'';el('sbAvail').textContent='Backends: '+(lastOverview&&lastOverview.sandbox&&lastOverview.sandbox.availability||'')}catch(e){toast('Controls: '+e.message)}}
+async function loadControlForms(){try{const c=await api('/api/config');const cfg=c.config;el('cProvider').value=cfg.provider||'';el('cModel').value=cfg.model||'';el('cBaseUrl').value=cfg.base_url||'';el('cApproval').value=cfg.approval||'ask';el('cMaxSteps').value=cfg.max_steps;el('cMaxCtx').value=cfg.max_context_chars;el('cCtxTok').value=cfg.context_tokens;el('cMaxOut').value=cfg.max_output_tokens;el('cRetries').value=cfg.max_retries;el('cTemp').value=cfg.temperature;el('cTimeout').value=cfg.timeout_secs;el('cRetention').value=cfg.retention_days;el('cForced').value=String(cfg.forced_final);el('cLearn').value=String(cfg.auto_learn);el('cStream').value=String(cfg.stream);const sb=cfg.sandbox||{};el('sMode').value=sb.mode||'auto';el('sNet').value=String(!!sb.network);el('sBuildNet').value=String(sb.build_network!==false);el('sWritable').value=(sb.writable||['.']).join(',');el('sImage').value=sb.image||'ubuntu:24.04';el('profNote').textContent=`profile=${c.profile}, trusted=${c.trusted}. locked ignores project config; developer enables project config/hooks/plays/tools/roles + auto edits inside sandbox.`;const p=await api('/api/providers');el('mProvider').innerHTML='<option value="">(none / infer)</option>'+p.profiles.map(x=>`<option value="${esc(x.id)}" ${p.selection.provider===x.id?'selected':''}>${esc(x.id)} — ${esc(x.name)}${x.env_key_set?' ✓key':''}</option>`).join('');el('mModel').value=p.selection.model||'';el('mUrl').value=p.selection.base_url||'';const h=cfg.hierarchy||{};const hd=h.director||{};const hw=h.worker||{};el('hDirProvider').value=hd.provider||'';el('hDirModel').value=hd.model||'';el('hWorkerProvider').value=hw.provider||'';el('hWorkerModel').value=hw.model||'';el('hierarchyNote').textContent='Effective: director='+(hd.provider?hd.provider+':'+(hd.model||'auto'):'(inherit)')+' · worker='+(hw.provider?hw.provider+':'+(hw.model||'auto'):'(inherit)')+(c.trusted?'':' (locked/untrusted: ignored until uh trust)');loadKeys();el('sbAvail').textContent='Backends: '+(lastOverview&&lastOverview.sandbox&&lastOverview.sandbox.availability||'')}catch(e){toast('Controls: '+e.message)}}
 async function setProfile(p){try{await api('/api/profile',{method:'POST',body:{profile:p}});toast('Profile → '+p);loadOverview();loadControlForms()}catch(e){toast(e.message)}}
 async function saveModel(){try{await api('/api/model',{method:'POST',body:{provider:el('mProvider').value,model:el('mModel').value,base_url:el('mUrl').value}});toast('Saved user model selection');loadOverview();loadControlForms()}catch(e){toast(e.message)}}
 async function resetModel(){try{await api('/api/model',{method:'POST',body:{reset:true}});toast('Model selection reset');loadOverview();loadControlForms()}catch(e){toast(e.message)}}
 async function saveConfig(){try{const num=(id)=>Number(el(id).value);const body={provider:el('cProvider').value,model:el('cModel').value,base_url:el('cBaseUrl').value,approval:el('cApproval').value,max_steps:num('cMaxSteps'),max_context_chars:num('cMaxCtx'),context_tokens:num('cCtxTok'),max_output_tokens:num('cMaxOut'),max_retries:num('cRetries'),temperature:num('cTemp'),timeout_secs:num('cTimeout'),retention_days:num('cRetention'),forced_final:el('cForced').value==='true',auto_learn:el('cLearn').value==='true',stream:el('cStream').value==='true',sandbox:{mode:el('sMode').value,network:el('sNet').value==='true',build_network:el('sBuildNet').value==='true',writable:el('sWritable').value.split(',').map(s=>s.trim()).filter(Boolean),image:el('sImage').value}};await api('/api/config',{method:'POST',body});toast('Config saved');loadOverview();loadControlForms()}catch(e){toast(e.message)}}
+async function loadKeys(){try{const k=await api('/api/keys');window.lastKeys=k;el('keyRows').innerHTML=k.keys.filter(x=>x.set).map(x=>`<div class="kv"><span>${esc(x.name)} <span class="muted">${esc(x.env_key)}</span></span><span class="badge ok">set (${esc(x.source)})</span></div>`).join('')||'<span class="muted">No provider API keys stored yet. Paste one below for any hosted provider.</span>';const prev=el('keyProvider').value;el('keyProvider').innerHTML=k.keys.map(x=>`<option value="${esc(x.provider)}">${esc(x.provider)} — ${esc(x.name)} (${esc(x.env_key)})${x.set?' ✓':''}</option>`).join('');if(prev&&k.keys.some(x=>x.provider===prev))el('keyProvider').value=prev;el('keyNote').textContent='Stored per-user: '+k.backend+'. Local models ('+((k.local_providers||[]).map(p=>p.provider).join(', ')||'ollama')+') need no key. Environment variables override stored secrets; values are never returned to the page.'}catch(e){toast('Keys: '+e.message)}}
+async function saveKey(){const provider=el('keyProvider').value;const key=el('keyValue').value;if(!key.trim()){toast('Paste an API key first');return}try{const r=await api('/api/keys',{method:'POST',body:{provider,key}});el('keyValue').value='';toast('Saved '+r.env_key+' ('+r.source+')');await loadKeys();loadControlForms();loadOverview()}catch(e){toast(e.message)}}
+async function removeKey(){const provider=el('keyProvider').value;try{const r=await api('/api/keys/remove',{method:'POST',body:{provider}});toast(r.removed?('Removed stored '+r.env_key):'No stored key for '+r.provider);await loadKeys();loadControlForms();loadOverview()}catch(e){toast(e.message)}}
+async function saveHierarchy(){try{const h={director:{provider:el('hDirProvider').value.trim(),model:el('hDirModel').value.trim()},worker:{provider:el('hWorkerProvider').value.trim(),model:el('hWorkerModel').value.trim()}};const r=await api('/api/config',{method:'POST',body:{hierarchy:h}});toast('Hierarchy saved');el('hierarchyNote').textContent='director='+(r.config.hierarchy.director.provider||'(inherit)')+':'+(r.config.hierarchy.director.model||'auto')+' · worker='+(r.config.hierarchy.worker.provider||'(inherit)')+':'+(r.config.hierarchy.worker.model||'auto');loadControlForms();loadOverview()}catch(e){toast(e.message)}}
 async function loadCaps(){try{const c=await api('/api/capabilities');el('capsJson').textContent=JSON.stringify(c,null,2)}catch(e){toast(e.message)}}
 async function loadConnections(){try{const m=await api('/api/mcp');el('mcpList').innerHTML=(m.raw.servers||[]).map((s,i)=>`<div class="kv"><span>${esc(s.name)} <span class="muted">${esc(s.command)} ${esc((s.args||[]).join(' '))}</span></span><button class="btn" onclick="toggleMcp('${esc(s.name)}',${s.enabled===false})">${s.enabled===false?'enable':'disable'}</button></div>`).join('')||'<span class="muted">No MCP client servers configured. Add .harness/mcp_servers.json; loaded only in developer/trusted workspaces.</span>';el('mcpNote').textContent=m.error?('Manifest error: '+m.error):'';const h=await api('/api/hooks');el('hooksList').innerHTML=(h.hooks||[]).map((x,i)=>`<div class="kv"><span>${esc(x.event)} · <span class="muted">${esc(x.command)}</span></span><button class="btn" onclick="toggleHook(${i},${!x.enabled})">${x.enabled?'disable':'enable'}</button></div>`).join('')||'<span class="muted">No hooks configured.</span>';el('hookNote').textContent=h.trusted?'Workspace trusted — enabled hooks run.':'Workspace locked/untrusted — hooks are skipped until `uh trust`.';el('surfaces').textContent=JSON.stringify(m.server_surfaces,null,2);const c=await api('/api/capabilities');el('skillsPlays').innerHTML='<b>Skills</b><br>'+c.skills.map(s=>`${esc(s.name)} <span class="muted">[${esc(s.source)}]</span>`).join(' · ')+'<br><br><b>Built-in plays</b>: '+esc(c.plays.builtin.join(', '))+'<br><b>Custom plays</b>: '+esc(c.plays.custom.join(', ')||'(none)')+'<br><b>Roles</b>: '+esc(c.roles.join(', ')||'(none)')}catch(e){toast('Connections: '+e.message)}}
 async function toggleMcp(name,enabled){try{await api('/api/mcp/toggle',{method:'POST',body:{name,enabled}});toast('MCP server '+name+' '+(enabled?'enabled':'disabled'));loadConnections();loadOverview()}catch(e){toast(e.message)}}

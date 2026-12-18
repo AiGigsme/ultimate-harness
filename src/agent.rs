@@ -410,7 +410,8 @@ impl AgentSession {
         options: AgentOptions,
     ) -> Result<Self, String> {
         let paths = HarnessPaths::new(root);
-        let trusted = crate::config::is_trusted(&paths.root);
+        let trusted = crate::config::is_trusted(&paths.root)
+            || crate::config::is_trusted_harness_worktree(&paths.root);
         let profile = crate::config::workspace_profile(&paths.root);
         // Trusted workspaces may launch project-configured MCP servers; untrusted repos cannot.
         let mcp = if trusted {
@@ -433,15 +434,18 @@ impl AgentSession {
                 ui::warn(warning);
             }
         }
-        let role_name = options
+        let mut role_name = options
             .role
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let role_cfg = role_name
-            .as_ref()
-            .and_then(|r| config.roles.get(r))
-            .cloned();
+        let explicit_target = [&options.provider, &options.model, &options.base_url]
+            .iter()
+            .any(|v| v.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false));
+        if role_name.is_none() && !explicit_target && !config.hierarchy.director.is_empty() {
+            role_name = Some("director".to_string());
+        }
+        let role_cfg = role_name.as_ref().and_then(|r| config.role_config(r));
         let role_max_steps = role_cfg.as_ref().and_then(|r| r.max_steps);
         if let Some(rc) = &role_cfg {
             if !rc.provider.trim().is_empty() {
@@ -454,7 +458,7 @@ impl AgentSession {
                 config.base_url = rc.base_url.trim().trim_end_matches('/').to_string();
             }
         }
-        let env_get = |key: &str| std::env::var(key).ok();
+        let env_get = |key: &str| crate::credentials::env_or_stored(key);
         let selection = provider::load_selection();
         let target = provider::resolve_target(
             &TargetRequest {
@@ -1390,11 +1394,14 @@ impl AgentSession {
             Some(t) if !t.trim().is_empty() => t.trim().to_string(),
             _ => return tools::ToolResult::err("delegate requires a non-empty `task` string"),
         };
-        let role = args
+        let mut role = args
             .get("role")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        if role.is_none() && !self.config.hierarchy.worker.is_empty() {
+            role = Some("worker".to_string());
+        }
         let max_steps = args
             .get("max_steps")
             .and_then(|v| v.as_u64())
@@ -1464,7 +1471,7 @@ impl AgentSession {
         );
         let role_known = role
             .as_ref()
-            .map(|r| self.config.roles.contains_key(r))
+            .map(|r| self.config.has_role(r))
             .unwrap_or(false);
         let child_opts = AgentOptions {
             model: if role_known {
@@ -1483,7 +1490,11 @@ impl AgentSession {
             } else {
                 Some(self.base_url.clone())
             },
-            api_key: self.api_key.clone(),
+            api_key: if role_known {
+                None
+            } else {
+                self.api_key.clone()
+            },
             max_steps: Some(max_steps),
             approval: self.approval,
             session_id: None,

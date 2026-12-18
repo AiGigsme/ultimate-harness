@@ -592,11 +592,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "delegate",
-            "Delegate a self-contained coding task to a child agent session in an isolated git worktree/branch. Returns evidence and changed files without modifying the parent workspace; merge later with `uh tasks merge <id>`.",
+            "Delegate a self-contained coding task to a child agent session in an isolated git worktree/branch. Uses the configured hierarchy worker model by default (if set), otherwise inherits the parent model. Returns evidence and changed files without modifying the parent workspace; merge later with `uh tasks merge <id>`.",
             obj(
                 json!({
                     "task": {"type": "string", "description": "Clear, self-contained task for the child agent"},
-                    "role": {"type": "string", "description": "Optional role for model routing (plan/edit/review from trusted config roles.*)"},
+                    "role": {"type": "string", "description": "Optional role for model routing (director/worker hierarchy or plan/edit/review from trusted config roles.*)"},
                     "max_steps": {"type": "integer", "description": "Child model-call steps budget (default 4, max 16)"}
                 }),
                 &["task"],
