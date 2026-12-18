@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.5.0 — 2026-12-18 (capability work: MCP client + automatic skill/memory distillation)
+
+- **MCP client:** `.harness/mcp_servers.json` configures external stdio MCP servers (`name`, `command`,
+  `args`, `env`, `enabled`; validated, loaded only in trusted workspaces, fail clearly on startup
+  errors). `mcp_client.rs` performs `initialize` → `notifications/initialized` → `tools/list` and
+  exposes tools as `mcp_<server>__<tool>` (OpenAI/Anthropic tool schemas), calls `tools/call` with
+  Ask/ReadOnly/Auto approval gating, truncates/caps results, and kills child servers on drop.
+- **Automatic skill synthesis + memory distillation:** new `learn.rs` deterministically distills a
+  durable session (goal, touched files, tools/commands, outcome) into
+  `.harness/skills/learned-<id>.md` plus a deduplicated, secret-checked project fact
+  (`distilled`/`session` tags). `config.auto_learn` (default true) automatically learns on session
+  finish when the session had tool activity in an auto-approved non-read-only run; `uh learn
+  [latest|SESSION] [--json]` and REPL `/learn` run it explicitly. `init` scaffolds
+  `.harness/mcp_servers.json`.
+
 ## v0.4.0 — 2026-12-18 (Trust & Flow: autonomy profiles + sandbox-aware build networking)
 
 - **One consent boundary:** per-workspace autonomy profiles `plan | developer | locked` stored per-user

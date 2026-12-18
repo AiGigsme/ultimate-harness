@@ -594,3 +594,24 @@ are sandboxed even when invoked from another harness.
 - **Tests:** 82 unit + 24 CLI = 106 tests, plus offline `uh eval` 9/9 scenarios / 52 checks. New CLI
   test covers one-boundary trust, developer auto write without prompt, plan read-only, locked reset,
   and locked-vs-developer build network behavior under a native sandbox.
+
+## 16. v0.5.0 capability addendum
+
+- **MCP client (`mcp_client.rs`):** `.harness/mcp_servers.json` validated (`name`, `command`, `args`,
+  `env`, `enabled`; duplicates/empty/bad names rejected). `AgentSession::new` starts configured
+  servers only when the workspace is trusted; each client runs `initialize` (protocol 2024-11-05),
+  `notifications/initialized`, `tools/list`, exposes tools as `mcp_<server>__<tool>` (validated
+  unique names, schemas appended to model tool definitions), and implements `tools/call` content
+  extraction/error handling. Tool calls go through the agent approval pipeline (ReadOnly deny, Ask
+  prompt with server/tool/args, Auto pass); clients are killed/waited on `Drop`. Untrusted repos
+  never launch project-configured MCP servers.
+- **Learning (`learn.rs`):** deterministic distillation of session events into a project skill
+  (frontmatter + goal/files/tools/steps/outcome/reuse checklist) and a deduplicated secret-checked
+  memory fact. Triggered automatically in `AgentSession::finish` when `config.auto_learn` is true,
+  approval is not ReadOnly, and the session made at least one tool call; explicit CLI `uh learn`
+  and REPL `/learn`; outcome logged as `learned`/`learn_error` events. No model/network required.
+- **Config/init:** `auto_learn` default true; `init` creates empty `.harness/mcp_servers.json`.
+- **Tests:** 84 unit + 25 CLI = 109 tests; new CLI test exercises a real Python stdio MCP server
+  (`initialize`/`tools/list`/`tools/call`), verifies `mcp_fake__echo` schema + `echo:hi` result
+  reaches the model, verifies auto-learned skill/fact + manual `uh learn` dedupe + skill list, and
+  proves untrusted workspace does not expose MCP tools.

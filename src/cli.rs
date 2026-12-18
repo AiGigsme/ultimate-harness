@@ -12,6 +12,7 @@ use crate::config::{self, AutonomyProfile, Config, HarnessPaths};
 use crate::detect;
 use crate::hooks;
 use crate::init;
+use crate::learn;
 use crate::mcp;
 use crate::memory;
 use crate::plays::{self, PlayRunOptions};
@@ -141,6 +142,7 @@ MEMORY & SKILLS
   recall [query]                  Search saved facts
   memory list|add|edit|forget|search|compact|sessions
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
+  learn [latest|SESSION] [--json] Distill a session into a learned skill + memory fact
   gc [--days N] [--dry-run] [--yes]  Apply retention policy to sessions/checkpoints
   restore [--session S] [--list] [--yes] <file>
                                   List or restore pre-edit file checkpoints
@@ -945,7 +947,7 @@ fn print_launch_banner(session: &AgentSession, interactive: bool) {
 
 fn print_repl_help() {
     println!(
-        "{}\n  /help                 Show this help\n  /status               Session, provider/model sources, sandbox, context, memory, todos, stack\n  /usage                Session token totals, optional cost, estimated context usage\n  /model [name]         Change the model for this session (persist with `uh model`)\n  /approval [mode]      Show or set approval mode: ask | auto | read-only\n  /stream [on|off]      Show or toggle SSE streaming for this session\n  /understand           Refresh deterministic project map + rules snapshot\n  /build [--fix]        Run build play (optionally with agent repair)\n  /test [--fix]         Run test play (optionally with agent repair)\n  /verify               Run build + tests + optional lint\n  /memory [query]       Search project facts (empty = recent)\n  /remember <text>      Save a durable project fact\n  /skills               List skills\n  /skill <name>         Load a skill\n  /todo                 Show session todo list\n  /compact              Drop earlier turns from active context (log is preserved)\n  /new                  Start a fresh session\n  /resume [session]     Resume latest or named session\n  /exit, /quit          End session and exit",
+        "{}\n  /help                 Show this help\n  /status               Session, provider/model sources, sandbox, context, memory, todos, stack\n  /usage                Session token totals, optional cost, estimated context usage\n  /model [name]         Change the model for this session (persist with `uh model`)\n  /approval [mode]      Show or set approval mode: ask | auto | read-only\n  /stream [on|off]      Show or toggle SSE streaming for this session\n  /understand           Refresh deterministic project map + rules snapshot\n  /build [--fix]        Run build play (optionally with agent repair)\n  /test [--fix]         Run test play (optionally with agent repair)\n  /verify               Run build + tests + optional lint\n  /memory [query]       Search project facts (empty = recent)\n  /remember <text>      Save a durable project fact\n  /skills               List skills\n  /skill <name>         Load a skill\n  /todo                 Show session todo list\n  /compact              Drop earlier turns from active context (log is preserved)\n  /learn                Distill this session into a learned skill + memory fact\n  /new                  Start a fresh session\n  /resume [session]     Resume latest or named session\n  /exit, /quit          End session and exit",
         ui::bold("Slash commands:")
     );
 }
@@ -1158,6 +1160,15 @@ fn handle_slash(session: &mut AgentSession, line: &str) -> ReplAction {
                 ui::ok("Streaming disabled for this session.");
             }
             _ => ui::warn("usage: /stream [on|off]"),
+        },
+        "/learn" => match learn::distill_session(&session.paths, &session.session_id) {
+            Ok(out) => ui::ok(&format!(
+                "Learned skill `{}` → {} (+ memory fact {})",
+                out.skill_name,
+                out.skill_path,
+                out.fact_id.as_deref().unwrap_or("(none)")
+            )),
+            Err(e) => ui::err(&e),
         },
         "/understand" => match repl_play(session, "understand") {
             Ok(_) => {}
@@ -1928,7 +1939,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks completions help version";
+    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -1952,6 +1963,75 @@ fn cmd_completions(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn cmd_learn(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh learn [latest|SESSION] [--json] [--workspace PATH]\n\nDeterministically distill a durable session into a reusable learned skill (.harness/skills/learned-<id>.md) plus a deduplicated project memory fact (tags distilled/session). Sessions with tool activity in auto-approved non-read-only runs are distilled automatically on finish when config auto_learn=true (default)."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let id = match learn::resolve_session_arg(&paths, p.positionals.first().map(|s| s.as_str())) {
+        Ok(id) => id,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    match learn::distill_session(&paths, &id) {
+        Ok(out) => {
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::ok(&format!(
+                    "Learned skill `{}` → {}",
+                    out.skill_name, out.skill_path
+                ));
+                ui::info(&format!(
+                    "memory fact: {} · files touched: {} · tools: {}",
+                    out.fact_id.as_deref().unwrap_or("(none)"),
+                    if out.files_touched.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        out.files_touched.join(", ")
+                    },
+                    if out.tools_used.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        out.tools_used.join(", ")
+                    }
+                ));
+            }
+            0
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
 }
 
 fn cmd_tasks(args: &[String]) -> i32 {
@@ -3950,6 +4030,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "restore",
     "tasks",
     "task",
+    "learn",
     "completions",
 ];
 const GLOBAL_VALUE_FLAGS: &[&str] = &[
@@ -4093,6 +4174,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "gc" => cmd_gc(rest),
         "restore" => cmd_restore(rest),
         "tasks" | "task" => cmd_tasks(rest),
+        "learn" => cmd_learn(rest),
         "completions" => cmd_completions(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];

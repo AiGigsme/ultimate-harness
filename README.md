@@ -135,6 +135,8 @@ key. Keys are never written to config, memory, logs, or output.
 | `uh model [name] [--provider ID] [--base-url URL] [--reset] [--json]` | Show active resolution or persist a user-level provider/model selection in `~/.ultimate-harness/model.json` |
 | `uh eval [--suite core] [--json] [--save] [--list]` | Run deterministic offline policy/behavior scenarios with scripted local model servers (see [`docs/EVALS.md`](docs/EVALS.md)) |
 | `uh mcp [--allow-write] [--allow-exec] [--print-config]` | Serve tools over MCP stdio (read-only by default) |
+| `.harness/mcp_servers.json` | **MCP client:** external stdio MCP servers loaded in trusted workspaces; tools exposed to the agent as `mcp_<server>__<tool>` (MCP `initialize`/`tools/list`/`tools/call`) |
+| `uh learn [latest\|SESSION] [--json]` | Distill a session into `.harness/skills/learned-<id>.md` + a deduplicated memory fact (also automatic on finish with `auto_learn`) |
 | `uh hooks list` / `uh hooks test <event>` | Inspect hooks or explicitly test one event |
 | `uh trust [--revoke] [--list]` | One consent boundary: trust workspace → `developer` profile (unlocks project config/hooks/plays/tools/roles + sandboxed auto edits); `--revoke` returns to `locked` |
 | `uh profile [plan\|developer\|locked] [--json]` | Show/set the per-workspace autonomy profile and effective capabilities (`auto-edits`, build network, run_command network) |
@@ -428,6 +430,25 @@ box; `run_command`, custom plays, custom tools, and locked workspaces keep netwo
   rendering; streaming here means protocol-level incremental accumulation, not token-by-token
   terminal painting.
 
+## Capability work (v0.5.0): MCP client + automatic learning
+
+- **MCP client:** add `.harness/mcp_servers.json`:
+  ```json
+  { "servers": [ { "name": "docs", "command": "npx", "args": ["-y", "@example/mcp-server"], "env": { "KEY": "value" } } ] }
+  ```
+  In a trusted (`developer`) workspace the harness starts each enabled server, runs MCP
+  `initialize`/`notifications/initialized`/`tools/list`, and exposes tools to the model as
+  `mcp_<server>__<tool>` (schema + description included). Tool calls go through `tools/call` with
+  Ask/ReadOnly/Auto approval gating; results are capped/truncated; child servers are killed on drop.
+  Untrusted/locked workspaces never launch repo-configured MCP servers. Malformed manifests or
+  startup errors fail clearly at session start.
+- **Automatic skill synthesis + memory distillation:** after a session with tool activity finishes
+  in an auto-approved non-read-only run (`auto_learn: true`, default), `learn.rs` deterministically
+  distills the observed goal, touched files, tools/commands, and outcome into a reusable
+  `.harness/skills/learned-<id>.md` skill and a deduplicated, secret-checked memory fact
+  (`distilled`/`session` tags). Run manually with `uh learn [latest|SESSION] [--json]` or REPL
+  `/learn`; `auto_learn: false` disables automatic distillation.
+
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
@@ -538,6 +559,7 @@ containment, destructive-command blocks, read-before-edit base hashes, and read-
   "max_output_tokens": 4096,
   "max_retries": 2,
   "stream": false,
+  "auto_learn": true,
   "prices": {},
   "sandbox": { "mode": "auto", "network": false, "build_network": true, "writable": ["."], "image": "ubuntu:24.04" },
   "forced_final": true,
@@ -605,17 +627,15 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Version `0.4.0` — **Trust & Flow** follow-up to the completed AIB P0/P1/P2. Adds per-workspace
-profiles (`plan` / `developer` / `locked`) with one consent boundary (`uh trust` = developer:
-project config, hooks, plays, custom tools, roles, and auto-approved workspace edits/builds/tests/
-custom tools inside the sandbox), sandbox-aware `build_network` for trusted builds, and visible
-policy in banner/status/doctor/profile. See [`CHANGELOG.md`](CHANGELOG.md). Verified locally on
-macOS (arm64) with Rust 1.100.1: 82 unit + 24 end-to-end CLI tests (106 total) passing, Clippy
-`-D warnings` clean, `cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks; live
-Ollama `gpt-oss:20b` evidence from 0.2/0.3 remains applicable. Published at `https://github.com/AiGigsme/ultimate-harness` with CI green on Ubuntu + macOS
-(run 50390764600) and release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.4.0`
-(`uh-macos-aarch64` Developer ID signed, `uh-linux-x86_64`, `SHA256SUMS`); live
-`uh update --apply --json` upgraded the installed 0.3.0 binary to 0.4.0 with SHA-256 verification.
+Version `0.5.0` — capability work on top of the complete AIB P0/P1/P2 and the v0.4.0 Trust & Flow
+fix. Adds the MCP client (`.harness/mcp_servers.json` → external stdio MCP servers exposed as
+`mcp_<server>__<tool>` with discovery, schemas, approval gating, and sandboxed agent context) and
+automatic deterministic skill synthesis + memory distillation (`uh learn`, REPL `/learn`,
+`auto_learn: true`, learned skill files + deduplicated facts). Verified locally on macOS (arm64)
+with Rust 1.100.1: 84 unit + 25 end-to-end CLI tests (109 total) passing, Clippy `-D warnings` clean,
+`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks; live Ollama and release evidence
+for v0.2-v0.4 remains applicable. Still next: concurrent/background campaigns, external benchmark
+runs, and a TUI/editor surface.
 ## License
 
 MIT

@@ -116,6 +116,8 @@ pub struct Config {
     /// Role-based routing: plan / edit / review -> provider/model/base_url/max_steps.
     #[serde(default)]
     pub roles: HashMap<String, RoleConfig>,
+    /// Automatically distill sessions with tool activity into a learned skill + memory fact.
+    pub auto_learn: bool,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -146,6 +148,7 @@ impl Default for Config {
             timeout_secs: 180,
             retention_days: 30,
             roles: HashMap::new(),
+            auto_learn: true,
         }
     }
 }

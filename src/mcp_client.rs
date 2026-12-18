@@ -1,0 +1,347 @@
+//! MCP client: consume external MCP stdio servers configured in
+//! `.harness/mcp_servers.json` (trusted workspaces only) and expose their tools
+//! to the agent as `mcp_<server>__<tool>`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use crate::VERSION;
+use crate::config::HarnessPaths;
+use crate::tools::ToolDefinition;
+use crate::util::truncate_chars;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ServersFile {
+    #[serde(default)]
+    servers: Vec<McpServerConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpTool {
+    pub exposed_name: String,
+    pub server: String,
+    pub tool_name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Load and validate `.harness/mcp_servers.json`.
+pub fn load_server_configs(paths: &HarnessPaths) -> Result<Vec<McpServerConfig>, String> {
+    let path = paths.dir.join("mcp_servers.json");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let file: ServersFile =
+        serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    let mut seen = std::collections::HashSet::new();
+    for s in &file.servers {
+        let name = s.name.trim();
+        if name.is_empty()
+            || name.len() > 32
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!(
+                "MCP server name `{}` must be 1-32 chars of letters, digits, `_`, or `-`",
+                s.name
+            ));
+        }
+        if s.command.trim().is_empty() {
+            return Err(format!(
+                "MCP server `{name}` requires a non-empty `command`"
+            ));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!(
+                "duplicate MCP server `{name}` in .harness/mcp_servers.json"
+            ));
+        }
+    }
+    Ok(file.servers.into_iter().filter(|s| s.enabled).collect())
+}
+
+pub struct McpClient {
+    server: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl McpClient {
+    pub fn start(
+        server: &str,
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        root: &Path,
+    ) -> Result<(Self, Vec<McpTool>), String> {
+        let mut child = Command::new(command)
+            .args(args)
+            .current_dir(root)
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn MCP server `{server}` ({command}): {e}"))?;
+        let stdin = child.stdin.take().ok_or("MCP server missing stdin")?;
+        let stdout = child.stdout.take().ok_or("MCP server missing stdout")?;
+        let mut client = Self {
+            server: server.to_string(),
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+        };
+        let init = client.request(
+            "initialize",
+            json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ultimate-harness", "version": VERSION}}),
+        )?;
+        let _ = init;
+        client.notify("notifications/initialized", json!({}))?;
+        let list = client.request("tools/list", json!({}))?;
+        let mut tools = Vec::new();
+        for t in list
+            .get("tools")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let Some(tool_name) = t.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            if tool_name.is_empty() {
+                continue;
+            }
+            let mut exposed = format!("mcp_{}__{}", sanitize(server), sanitize(tool_name));
+            if exposed.len() > 64 {
+                exposed.truncate(64);
+            }
+            tools.push(McpTool {
+                exposed_name: exposed,
+                server: server.to_string(),
+                tool_name: tool_name.to_string(),
+                description: t
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                input_schema: t
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+            });
+        }
+        Ok((client, tools))
+    }
+
+    fn write_message(&mut self, msg: &Value) -> Result<(), String> {
+        let line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+        writeln!(self.stdin, "{line}")
+            .map_err(|e| format!("write to MCP server `{}`: {e}", self.server))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("flush to MCP server `{}`: {e}", self.server))
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        self.write_message(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write_message(
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|e| format!("read from MCP server `{}`: {e}", self.server))?;
+            if n == 0 {
+                return Err(format!(
+                    "MCP server `{}` closed stdout before responding to `{method}`",
+                    self.server
+                ));
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if v.get("id").and_then(|i| i.as_u64()) != Some(id) {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                return Err(format!(
+                    "MCP server `{}` error for `{method}`: {err}",
+                    self.server
+                ));
+            }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server
+    }
+
+    pub fn call_tool(&mut self, tool_name: &str, arguments: &Value) -> Result<String, String> {
+        let result = self.request(
+            "tools/call",
+            json!({"name": tool_name, "arguments": arguments}),
+        )?;
+        let mut out = String::new();
+        if let Some(arr) = result.get("content").and_then(|c| c.as_array()) {
+            for item in arr {
+                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                    out.push_str(text);
+                    out.push('\n');
+                }
+            }
+        }
+        if out.trim().is_empty() {
+            out = result.to_string();
+        }
+        if result
+            .get("isError")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "MCP tool error: {}",
+                truncate_chars(out.trim(), 2000)
+            ));
+        }
+        Ok(truncate_chars(out.trim_end(), 12_000))
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub struct McpRegistry {
+    pub clients: Vec<McpClient>,
+    pub tools: Vec<McpTool>,
+    pub definitions: Vec<ToolDefinition>,
+}
+
+/// Start all configured MCP servers. Caller must only invoke for trusted
+/// workspaces; untrusted repos must not be allowed to launch project commands.
+pub fn start_registry(paths: &HarnessPaths) -> Result<McpRegistry, String> {
+    let configs = load_server_configs(paths)?;
+    let mut clients = Vec::new();
+    let mut tools = Vec::new();
+    for cfg in configs {
+        let (client, server_tools) =
+            McpClient::start(&cfg.name, &cfg.command, &cfg.args, &cfg.env, &paths.root)?;
+        clients.push(client);
+        tools.extend(server_tools);
+    }
+    let mut defs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for t in &tools {
+        if !seen.insert(t.exposed_name.clone()) {
+            return Err(format!(
+                "duplicate exposed MCP tool name `{}`",
+                t.exposed_name
+            ));
+        }
+        defs.push(ToolDefinition {
+            name: t.exposed_name.clone(),
+            description: format!(
+                "[{}] {}{}",
+                t.server,
+                if t.description.is_empty() {
+                    t.tool_name.clone()
+                } else {
+                    t.description.clone()
+                },
+                " (external MCP tool; approval-gated)"
+            ),
+            input_schema: t.input_schema.clone(),
+        });
+    }
+    Ok(McpRegistry {
+        clients,
+        tools,
+        definitions: defs,
+    })
+}
+
+/// Resolve a `.harness/mcp_servers.json` path for docs/tests.
+pub fn servers_config_path(paths: &HarnessPaths) -> PathBuf {
+    paths.dir.join("mcp_servers.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_mcp_server_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let paths = HarnessPaths::new(&root);
+        fs::create_dir_all(&paths.dir).unwrap();
+        let f = servers_config_path(&paths);
+        for bad in [
+            "{bad",
+            r#"{"servers":[{"name":"","command":"x"}]}"#,
+            r#"{"servers":[{"name":"bad name","command":"x"}]}"#,
+            r#"{"servers":[{"name":"ok","command":""}]}"#,
+            r#"{"servers":[{"name":"dup","command":"x"},{"name":"dup","command":"y"}]}"#,
+        ] {
+            fs::write(&f, bad).unwrap();
+            assert!(load_server_configs(&paths).is_err(), "should reject {bad}");
+        }
+        fs::write(&f, r#"{"servers":[{"name":"ok","command":"python3","enabled":false},{"name":"on","command":"python3","args":["x.py"]}]}"#).unwrap();
+        let cfgs = load_server_configs(&paths).unwrap();
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!(cfgs[0].name, "on");
+    }
+}

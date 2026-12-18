@@ -2148,3 +2148,136 @@ fn p4_developer_profile_one_boundary_and_trusted_build_network() {
         assert!(stdout(&out).contains("build: PASS"));
     }
 }
+
+#[test]
+fn p5_mcp_client_and_automatic_learning() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.write(
+        ".harness/fake_mcp.py",
+        r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "echo", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}}
+    elif method == "tools/call":
+        text = msg["params"]["arguments"]["text"]
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "echo:" + text}], "isError": False}}
+    elif mid is not None:
+        resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown"}}
+    else:
+        continue
+    print(json.dumps(resp), flush=True)
+"#,
+    );
+    env.write(
+        ".harness/mcp_servers.json",
+        r#"{"servers":[{"name":"fake","command":"python3","args":[".harness/fake_mcp.py"]}]}"#,
+    );
+    env.run(&["trust"]);
+    let (base, rx) = scripted_server(vec![
+        tool_call("call_1", "mcp_fake__echo", r#"{"text":"hi"}"#),
+        final_msg("mcp done"),
+    ]);
+    let envs = [
+        ("HARNESS_BASE_URL", base.as_str()),
+        ("HARNESS_MODEL", "eval-model"),
+    ];
+    let out = env.run_env(&["launch", "Use the MCP echo tool", "--quiet"], &envs);
+    assert!(
+        out.status.success(),
+        "mcp launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("mcp done"), "{}", stdout(&out));
+    let req1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req1.contains("mcp_fake__echo"),
+        "MCP tool schema missing from request"
+    );
+    let req2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req2.contains("echo:hi"),
+        "MCP tool result missing from model request: {}",
+        &req2[..req2.len().min(400)]
+    );
+
+    // Auto-learn distilled the session into a learned skill + fact on finish.
+    let skills: Vec<_> = fs::read_dir(env.root.join(".harness/skills"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("learned-"))
+        .collect();
+    assert_eq!(
+        skills.len(),
+        1,
+        "auto-learn should create one learned skill"
+    );
+    let facts = fs::read_to_string(env.root.join(".harness/memory/facts.jsonl")).unwrap();
+    assert!(facts.contains("distilled"), "{facts}");
+    let out = env.run(&["learn", "latest", "--json"]);
+    assert!(
+        out.status.success(),
+        "explicit learn failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let learned: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        learned["fact_created"], false,
+        "fact should be deduplicated"
+    );
+    assert!(
+        learned["tools_used"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "mcp_fake__echo")
+    );
+    let out = env.run(&["skill", "list"]);
+    assert!(stdout(&out).contains(&format!(
+        "{} [project]",
+        learned["skill_name"].as_str().unwrap()
+    )));
+
+    // Untrusted workspace must not launch repo-configured MCP servers or expose their tools.
+    let env2 = TestEnv::new();
+    env2.rust_fixture();
+    env2.run(&["init", "--quiet"]);
+    env2.write(
+        ".harness/fake_mcp.py",
+        "import sys\nfor line in sys.stdin: pass\n",
+    );
+    env2.write(
+        ".harness/mcp_servers.json",
+        r#"{"servers":[{"name":"fake","command":"python3","args":[".harness/fake_mcp.py"]}]}"#,
+    );
+    let (base2, rx2) = scripted_server(vec![final_msg("no mcp untrusted")]);
+    let out = env2.run_env(
+        &["launch", "hi", "--yes", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", &base2),
+            ("HARNESS_MODEL", "eval-model"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "untrusted mcp launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let req = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        !req.contains("mcp_fake__echo"),
+        "untrusted workspace must not load MCP tools"
+    );
+}

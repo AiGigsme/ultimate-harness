@@ -11,6 +11,7 @@ use crate::context;
 use crate::detect::ProjectInfo;
 use crate::hooks;
 use crate::http;
+use crate::mcp_client::{self, McpRegistry};
 use crate::memory;
 use crate::provider::{self, ApiKind, ResolvedTarget, TargetRequest};
 use crate::sandbox::{ResolvedSandbox, SandboxMode};
@@ -374,6 +375,7 @@ pub struct AgentSession {
     pub approval: ApprovalMode,
     pub profile: AutonomyProfile,
     pub trusted: bool,
+    pub mcp: McpRegistry,
     pub sandbox: ResolvedSandbox,
     pub max_steps: usize,
     pub timeout_secs: u64,
@@ -410,6 +412,17 @@ impl AgentSession {
         let paths = HarnessPaths::new(root);
         let trusted = crate::config::is_trusted(&paths.root);
         let profile = crate::config::workspace_profile(&paths.root);
+        // Trusted workspaces may launch project-configured MCP servers; untrusted repos cannot.
+        let mcp = if trusted {
+            mcp_client::start_registry(&paths)
+                .map_err(|e| format!("MCP server startup failed: {e}"))?
+        } else {
+            McpRegistry {
+                clients: Vec::new(),
+                tools: Vec::new(),
+                definitions: Vec::new(),
+            }
+        };
         // Reject malformed .harness/tools.json before any model call.
         tools::load_custom_tools(&paths)?;
         let (mut config, config_warnings) = config.effective_for_trust(trusted);
@@ -611,6 +624,7 @@ impl AgentSession {
             approval: options.approval,
             profile,
             trusted,
+            mcp,
             sandbox,
             max_steps,
             timeout_secs,
@@ -727,6 +741,35 @@ impl AgentSession {
                     &self.session_id,
                     json!({"type": "hook", "event": "session_end", "results": out.results}),
                 );
+            }
+        }
+        if self.config.auto_learn
+            && self.approval != ApprovalMode::ReadOnly
+            && self.tool_call_counter > 0
+        {
+            match crate::learn::distill_session(&self.paths, &self.session_id) {
+                Ok(out) => {
+                    self.log_internal(json!({
+                        "type": "learned",
+                        "skill": out.skill_name,
+                        "skill_path": out.skill_path,
+                        "fact_id": out.fact_id,
+                        "fact_created": out.fact_created,
+                        "files_touched": out.files_touched.len(),
+                    }));
+                    if !self.quiet {
+                        println!(
+                            "{}",
+                            ui::dim(&format!(
+                                "  learned skill `{}` from this session (+ memory fact)",
+                                out.skill_name
+                            ))
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.log_internal(json!({"type": "learn_error", "error": e}));
+                }
             }
         }
         memory::log_session_end(&self.paths, &self.session_id, reason);
@@ -954,11 +997,14 @@ impl AgentSession {
         include_tools: bool,
         budget_note: Option<&str>,
     ) -> Result<ModelReply, CompleteError> {
-        let tool_defs = if include_tools {
+        let mut tool_defs = if include_tools {
             tools::tool_definitions_for(&self.paths).map_err(CompleteError::Other)?
         } else {
             Vec::new()
         };
+        if include_tools {
+            tool_defs.extend(self.mcp.definitions.iter().cloned());
+        }
         let req = provider::ModelRequest {
             model: &self.model,
             system: &self.system_prompt,
@@ -1240,6 +1286,8 @@ impl AgentSession {
         }
         let mut result = if name == "delegate" {
             self.run_delegate(&args)
+        } else if name.starts_with("mcp_") {
+            self.run_mcp_tool(name, &args)
         } else {
             let ctx = tools::ToolContext {
                 paths: self.paths.clone(),
@@ -1282,6 +1330,59 @@ impl AgentSession {
         let content = truncate_chars(&result.content, 20_000);
         print_tool_status(name, &content, result.is_error, self.quiet);
         (content, result.is_error)
+    }
+
+    fn run_mcp_tool(&mut self, exposed_name: &str, args: &Value) -> tools::ToolResult {
+        let Some(meta) = self
+            .mcp
+            .tools
+            .iter()
+            .find(|t| t.exposed_name == exposed_name)
+            .cloned()
+        else {
+            return tools::ToolResult::err(format!("Unknown MCP tool `{exposed_name}`"));
+        };
+        if self.approval == ApprovalMode::ReadOnly {
+            return tools::ToolResult::err("MCP tool execution is disabled in read-only mode");
+        }
+        if self.approval == ApprovalMode::Ask {
+            ui::warn(&format!(
+                "Approval required: external MCP tool `{exposed_name}` (server `{}`)",
+                meta.server
+            ));
+            println!(
+                "{}",
+                ui::dim(&format!(
+                    "arguments: {}",
+                    truncate_chars(&args.to_string(), 1200)
+                ))
+            );
+            if !ui::confirm(&format!(
+                "Allow MCP tool `{}:{}`?",
+                meta.server, meta.tool_name
+            )) {
+                return tools::ToolResult::err(format!(
+                    "User denied MCP tool `{exposed_name}` on server `{}`",
+                    meta.server
+                ));
+            }
+        }
+        let Some(client) = self
+            .mcp
+            .clients
+            .iter_mut()
+            .find(|c| c.server_name() == meta.server)
+        else {
+            return tools::ToolResult::err(format!("MCP server `{}` is not running", meta.server));
+        };
+        match client.call_tool(&meta.tool_name, args) {
+            Ok(text) => tools::ToolResult::ok(format!(
+                "[mcp {}:{}]
+{}",
+                meta.server, meta.tool_name, text
+            )),
+            Err(e) => tools::ToolResult::err(e),
+        }
     }
 
     fn run_delegate(&mut self, args: &Value) -> tools::ToolResult {

@@ -452,3 +452,26 @@ runs, UI/TUI editor surface.
   `{"current":"0.3.0","message":"Updated /Users/mackbook/.local/bin/uh from v0.3.0 to v0.4.0 (SHA-256 verified)","ok":true}`;
   installed `uh --version` = 0.4.0, sha256 matches signed macOS asset, TeamIdentifier 525H784R3B,
   installed `uh eval --json` 9/9 scenarios / 52/52 checks.
+
+### Post-AIB capability work v0.5.0 (MCP client + automatic learning)
+
+- **[x] MCP client.** `.harness/mcp_servers.json` (`name`, `command`, `args`, `env`, `enabled`;
+  validated, trusted workspaces only) starts external stdio MCP servers, performs
+  `initialize` → `notifications/initialized` → `tools/list`, exposes tools as
+  `mcp_<server>__<tool>` with schemas in model requests, routes `tools/call` through
+  Ask/ReadOnly/Auto gating, caps/truncates results, and kills child servers on drop. Untrusted
+  workspaces never launch repo-configured servers. Tested end-to-end with a real Python stdio MCP
+  server in `tests/cli.rs::p5_mcp_client_and_automatic_learning` (schema `mcp_fake__echo` and result
+  `echo:hi` reach the model; untrusted request omits MCP tools).
+- **[x] Automatic skill synthesis + memory distillation.** `learn.rs` deterministically distills a
+  session (goal, files touched, tools/commands, outcome) into `.harness/skills/learned-<id>.md` and
+  a deduplicated, secret-checked memory fact (`distilled`/`session` tags). `config.auto_learn`
+  (default true) runs on `finish` for tool-using auto-approved non-read-only sessions; explicit
+  `uh learn [latest|SESSION] [--json]` and REPL `/learn`; outcome logged as `learned`. Tested in
+  the same CLI test: auto-learned skill file + fact on finish, manual `uh learn latest --json`
+  dedupes the fact and reports `tools_used` including `mcp_fake__echo`, and `uh skill list` shows
+  the learned project skill.
+- **Tests:** 84 unit + 25 CLI = 109 tests; offline `uh eval` 9/9 52 checks; fmt/clippy clean.
+- **Still open:** concurrent/background campaigns (worktree delegate exists; orchestration is
+  sequential per parent), external benchmark dataset runs, TUI/editor surface, automatic hosted
+  MCP OAuth flows.

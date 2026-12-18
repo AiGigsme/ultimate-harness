@@ -188,6 +188,16 @@ pub fn init_workspace(root: &Path) -> Result<InitOutcome, String> {
         &mut kept,
         &root,
     );
+    write_new_file(
+        &paths.dir.join("mcp_servers.json"),
+        &format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({"servers": []})).unwrap()
+        ),
+        &mut created,
+        &mut kept,
+        &root,
+    );
     write_new_file(&paths.facts, "", &mut created, &mut kept, &root);
 
     // Deterministic understanding: scan + write state/UNDERSTANDING.md.
