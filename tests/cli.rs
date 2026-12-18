@@ -1467,9 +1467,13 @@ fn sandbox_enforces_workspace_and_network_and_doctor_reports_it() {
         "ok"
     );
 
-    // Write outside workspace (outside /tmp) is blocked.
-    let outside = std::env::temp_dir().join(format!(
-        "uh-sandbox-outside-{}-{}.txt",
+    // Write outside workspace (and outside allowed temp dirs) is blocked.
+    // Use $HOME so the path is not under /tmp, which is intentionally writable temp.
+    let outside_base = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let outside = outside_base.join(format!(
+        ".uh-sandbox-outside-{}-{}.txt",
         std::process::id(),
         harness::util::unix_millis()
     ));
