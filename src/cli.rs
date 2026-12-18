@@ -179,6 +179,31 @@ fn ensure_harness(root: &Path) -> Result<(HarnessPaths, bool), String> {
     Ok((HarnessPaths::new(root), auto))
 }
 
+/// Like `ensure_harness`, but read-only runs must not create scaffold files.
+fn ensure_harness_for_mode(root: &Path, read_only: bool) -> Result<(HarnessPaths, bool), String> {
+    if read_only {
+        Ok((HarnessPaths::new(root), false))
+    } else {
+        ensure_harness(root)
+    }
+}
+
+/// Refresh project state only for writable runs; read-only runs use cached
+/// state if present or scan in memory without writing UNDERSTANDING.md/state.
+fn load_project_for_mode(
+    paths: &HarnessPaths,
+    read_only: bool,
+) -> Result<detect::ProjectInfo, String> {
+    if read_only {
+        if let Some(info) = detect::load_project_state(paths) {
+            return Ok(info);
+        }
+        detect::scan_project(&paths.root)
+    } else {
+        detect::refresh_and_save(paths)
+    }
+}
+
 fn effective_mode(cfg: &Config, trusted: bool, yes: bool, read_only: bool) -> ApprovalMode {
     tools::effective_approval(&cfg.approval, trusted, yes, read_only)
 }
@@ -261,6 +286,7 @@ fn cmd_init(args: &[String]) -> i32 {
             model: None,
             base_url: None,
             quiet,
+            custom_play: false,
         };
         match plays::run_play(&play, &paths, &opts) {
             Ok(report) => {
@@ -376,7 +402,8 @@ fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
             return 1;
         }
     };
-    let (paths, auto) = match ensure_harness(&root) {
+    let read_only = p.flag("--read-only");
+    let (paths, auto) = match ensure_harness_for_mode(&root, read_only) {
         Ok(v) => v,
         Err(e) => {
             ui::err(&e);
@@ -388,7 +415,7 @@ fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
     }
     let cfg = paths.load_config();
     let quiet = p.flag("--quiet");
-    let info = match detect::refresh_and_save(&paths) {
+    let info = match load_project_for_mode(&paths, read_only) {
         Ok(i) => i,
         Err(e) => {
             ui::err(&e);
@@ -396,7 +423,7 @@ fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
         }
     };
     let trusted = config::is_trusted(&paths.root);
-    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), p.flag("--read-only"));
+    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), read_only);
     let play_name = if p.flag("--fix") {
         if kind == "build" { "fix" } else { "fix-tests" }
     } else {
@@ -416,6 +443,7 @@ fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
         model: p.value("--model").map(|s| s.to_string()),
         base_url: p.value("--base-url").map(|s| s.to_string()),
         quiet,
+        custom_play: false,
     };
     match plays::run_play(&play, &paths, &opts) {
         Ok(report) => {
@@ -462,7 +490,8 @@ fn cmd_verify(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let (paths, _auto) = match ensure_harness(&root) {
+    let read_only = p.flag("--read-only");
+    let (paths, _auto) = match ensure_harness_for_mode(&root, read_only) {
         Ok(v) => v,
         Err(e) => {
             ui::err(&e);
@@ -471,7 +500,7 @@ fn cmd_verify(args: &[String]) -> i32 {
     };
     let cfg = paths.load_config();
     let quiet = p.flag("--quiet");
-    let info = match detect::refresh_and_save(&paths) {
+    let info = match load_project_for_mode(&paths, read_only) {
         Ok(i) => i,
         Err(e) => {
             ui::err(&e);
@@ -479,7 +508,7 @@ fn cmd_verify(args: &[String]) -> i32 {
         }
     };
     let trusted = config::is_trusted(&paths.root);
-    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), p.flag("--read-only"));
+    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), read_only);
     let opts = PlayRunOptions {
         config: cfg,
         project: info.clone(),
@@ -487,6 +516,7 @@ fn cmd_verify(args: &[String]) -> i32 {
         model: p.value("--model").map(|s| s.to_string()),
         base_url: p.value("--base-url").map(|s| s.to_string()),
         quiet,
+        custom_play: false,
     };
     if p.flag("--fix") {
         let build = info.primary().and_then(|s| s.build.clone());
@@ -616,7 +646,8 @@ fn cmd_play(args: &[String]) -> i32 {
                 ui::err("play run requires a play name: uh play run <name>");
                 return 2;
             };
-            let (paths, _) = match ensure_harness(&root) {
+            let read_only = p.flag("--read-only");
+            let (paths, _) = match ensure_harness_for_mode(&root, read_only) {
                 Ok(v) => v,
                 Err(e) => {
                     ui::err(&e);
@@ -625,7 +656,7 @@ fn cmd_play(args: &[String]) -> i32 {
             };
             let cfg = paths.load_config();
             let quiet = p.flag("--quiet");
-            let info = match detect::refresh_and_save(&paths) {
+            let info = match load_project_for_mode(&paths, read_only) {
                 Ok(i) => i,
                 Err(e) => {
                     ui::err(&e);
@@ -633,8 +664,8 @@ fn cmd_play(args: &[String]) -> i32 {
                 }
             };
             let trusted = config::is_trusted(&paths.root);
-            let approval = effective_mode(&cfg, trusted, p.flag("--yes"), p.flag("--read-only"));
-            let play = match plays::resolve_play(name, &info, &paths) {
+            let approval = effective_mode(&cfg, trusted, p.flag("--yes"), read_only);
+            let (play, custom_play) = match plays::resolve_play_with_origin(name, &info, &paths) {
                 Ok(pl) => pl,
                 Err(e) => {
                     ui::err(&e);
@@ -648,6 +679,7 @@ fn cmd_play(args: &[String]) -> i32 {
                 model: p.value("--model").map(|s| s.to_string()),
                 base_url: p.value("--base-url").map(|s| s.to_string()),
                 quiet,
+                custom_play,
             };
             match plays::run_play(&play, &paths, &opts) {
                 Ok(report) => {
@@ -825,7 +857,7 @@ fn print_repl_status(session: &AgentSession) {
 
 fn repl_play(session: &mut AgentSession, play_name: &str) -> Result<bool, String> {
     let paths = HarnessPaths::new(&session.paths.root);
-    let info = detect::refresh_and_save(&paths)?;
+    let info = load_project_for_mode(&paths, session.approval == ApprovalMode::ReadOnly)?;
     let play = plays::builtin_play(play_name, &info)?;
     let opts = PlayRunOptions {
         config: session.config.clone(),
@@ -834,6 +866,7 @@ fn repl_play(session: &mut AgentSession, play_name: &str) -> Result<bool, String
         model: Some(session.model.clone()),
         base_url: Some(session.base_url.clone()),
         quiet: false,
+        custom_play: false,
     };
     let report = plays::run_play(&play, &paths, &opts)?;
     session.refresh_system_prompt();
@@ -1625,9 +1658,9 @@ fn cmd_status(args: &[String]) -> i32 {
     };
     let paths = HarnessPaths::new(&root);
     let initialized = paths.is_initialized();
-    let cfg = paths.load_config();
-    let info = detect::load_project_state(&paths).or_else(|| detect::scan_project(&root).ok());
     let trusted = config::is_trusted(&paths.root);
+    let (cfg, cfg_warnings) = paths.load_config().effective_for_trust(trusted);
+    let info = detect::load_project_state(&paths).or_else(|| detect::scan_project(&root).ok());
     let approval = effective_mode(&cfg, trusted, false, false);
     let model_setting = env_or_config("HARNESS_MODEL", &cfg.model);
     let base_url = agent::normalize_base_url(&env_or_config("HARNESS_BASE_URL", &cfg.base_url));
@@ -1659,6 +1692,7 @@ fn cmd_status(args: &[String]) -> i32 {
             "model": if model_setting.is_empty() { Value::Null } else { Value::String(model_setting) },
             "model_source": if std::env::var("HARNESS_MODEL").map(|v| !v.trim().is_empty()).unwrap_or(false) { "env" } else if !cfg.model.is_empty() { "config" } else { "auto-detect" },
             "base_url": base_url,
+            "config_warnings": cfg_warnings,
             "primary_stack": primary,
             "facts": facts,
             "skills": skill_count,
@@ -1675,6 +1709,9 @@ fn cmd_status(args: &[String]) -> i32 {
         return 0;
     }
     ui::header(&format!("Ultimate Harness v{VERSION} — status"));
+    for warning in &cfg_warnings {
+        ui::warn(warning);
+    }
     ui::key_value("workspace", &root.display().to_string());
     ui::key_value(
         "initialized",
@@ -1798,6 +1835,7 @@ fn cmd_doctor(args: &[String]) -> i32 {
         ));
     }
 
+    let trusted = config::is_trusted(&paths.root);
     let cfg = if paths.config.is_file() {
         match fs::read_to_string(&paths.config)
             .map_err(|e| e.to_string())
@@ -1829,6 +1867,10 @@ fn cmd_doctor(args: &[String]) -> i32 {
         ));
         Config::default()
     };
+    let (cfg, cfg_warnings) = cfg.effective_for_trust(trusted);
+    for warning in &cfg_warnings {
+        checks.push(check_value("config_policy", "warn", warning));
+    }
 
     let git_ok = Command::new("git")
         .arg("--version")
@@ -1953,7 +1995,6 @@ fn cmd_doctor(args: &[String]) -> i32 {
         }
     }
 
-    let trusted = config::is_trusted(&paths.root);
     checks.push(if trusted {
         check_value("trust", "pass", "workspace trusted — project hooks may run")
     } else {

@@ -538,11 +538,17 @@ fn run_check_tool(
 fn handle_project_map(ctx: &ToolContext) -> ToolResult {
     match detect::scan_project(ctx.root()) {
         Ok(info) => {
-            let _ = detect::write_understanding(&ctx.paths, &info);
-            ToolResult::ok(format!(
-                "{}\n\nFull report saved to .harness/UNDERSTANDING.md",
-                detect::render_context(&info)
-            ))
+            if ctx.approval == ApprovalMode::ReadOnly {
+                return ToolResult::ok(format!(
+                    "{}\n\nRead-only mode: report not saved (no files written).",
+                    detect::render_context(&info)
+                ));
+            }
+            let suffix = match detect::write_understanding(&ctx.paths, &info) {
+                Ok(()) => "\n\nFull report saved to .harness/UNDERSTANDING.md".to_string(),
+                Err(e) => format!("\n\nWarning: could not save report: {e}"),
+            };
+            ToolResult::ok(format!("{}{}", detect::render_context(&info), suffix))
         }
         Err(e) => ToolResult::err(e),
     }
@@ -1362,8 +1368,22 @@ mod tests {
         assert!(r.content.contains("Skill: debug"));
         let r = execute_tool(&ctx, "load_skill", &json!({"name":"nope"}));
         assert!(r.is_error);
+        // project_map is side-effect-free in read-only mode.
+        let _ = fs::remove_file(&ctx.paths.understanding_md);
         let r = execute_tool(&ctx, "project_map", &json!({}));
         assert!(!r.is_error);
+        assert!(r.content.contains("no files written"), "{}", r.content);
+        assert!(!ctx.paths.understanding_md.exists());
+        let _ = tmp;
+    }
+
+    #[test]
+    fn project_map_writes_report_outside_read_only() {
+        let (tmp, ctx) = setup(ApprovalMode::Auto);
+        let _ = fs::remove_file(&ctx.paths.understanding_md);
+        let r = execute_tool(&ctx, "project_map", &json!({}));
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("Full report saved"), "{}", r.content);
         assert!(ctx.paths.understanding_md.is_file());
         let _ = tmp;
     }

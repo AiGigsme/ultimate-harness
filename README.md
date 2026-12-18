@@ -263,12 +263,14 @@ uh mcp --print-config
 ```
 
 Default tools (read-only): `project_map`, `list_files`, `read_file`, `search_files`, `git_status`,
-`git_diff`, `recall`, `load_skill`.
+`git_diff`, `recall`, `load_skill`. The default context is side-effect-free: in particular,
+`project_map` returns the map without saving `.harness/UNDERSTANDING.md` or state.
 
 - `--allow-write` adds `write_file`, `edit_file`, `remember`.
 - `--allow-exec` adds `run_command`, `run_build`, `run_test`, `run_lint`.
 
-MCP tool calls do not prompt interactively; enable write/exec flags deliberately.
+`--allow-write` or `--allow-exec` switches the MCP context to writable so `project_map` saves reports
+again. MCP tool calls do not prompt interactively; enable write/exec flags deliberately.
 
 ### Update
 
@@ -289,10 +291,25 @@ MCP tool calls do not prompt interactively; enable write/exec flags deliberately
   `.harness/checkpoints/<session>/`.
 - Approvals: default mode `ask`. Writes, edits, and `run_command` prompt for approval; the prompt
   shows a preview/command and denial is returned to the model as a tool error. `--yes/-y` sets
-  `auto` for the run; `--read-only` denies writes, shell commands, and build/test execution while
-  leaving inspection tools available. A project's `.harness/config.json` can only **tighten**
-  approvals unless the workspace is trusted (an untrusted config saying `auto` is downgraded to
-  `ask`).
+  `auto` for the run. `--read-only` denies write/edit tools, shell commands, `run_build`/`run_test`/
+  `run_lint` tools, and every play command step, and wins over `--yes`. Read-only `build`/`test`/
+  `verify`/`play run` invocations skip auto-init and state refresh, scan in memory if needed, and do
+  not persist play reports, so they execute and create nothing in the project; `project_map` also
+  saves nothing in read-only mode. Inspection tools, skills, todos, memory search, and in-memory
+  scans stay available. When a session actually starts (for example `uh launch --read-only`), the
+  harness scaffold may be auto-created on first use and session/audit logs append under `.harness/`.
+- Project config trust: while a workspace is **untrusted**, `.harness/config.json` can only tighten
+  limits. Its `base_url`, `model`, `auto` approval, and larger `max_steps`/`max_context_chars` are
+  ignored (warnings are printed and logged as a `config_warning` event); the local default endpoint
+  plus auto-detection are used unless the user supplies `HARNESS_BASE_URL`, `HARNESS_MODEL`, or CLI
+  flags. A cloned repository therefore cannot redirect prompts to its own endpoint. After `uh trust`,
+  the project's endpoint/model/budgets/approval config apply. `uh status` and `uh doctor` show the
+  effective values and any ignored-config warnings.
+- Custom play commands: command steps from `.harness/plays.json` (including custom plays that
+  override a built-in name) require explicit consent in `ask` mode on an untrusted workspace — the
+  prompt shows the play, step, and exact command — are denied in `--read-only`, run under an explicit
+  `--yes`, or are pre-approved after `uh trust`. Built-in plays use detected commands and are not
+  affected.
 - Command guard: destructive patterns such as `rm -rf /`, `rm -rf ~`, `sudo`, `mkfs`, `diskutil
   erase`, raw `dd`, fork bombs, `shutdown`/`reboot`, and writes to `/dev/sd*` are refused before any
   approval prompt. This is a best-effort blocklist, **not** a sandbox.
@@ -302,8 +319,8 @@ MCP tool calls do not prompt interactively; enable write/exec flags deliberately
   built. `run_build`/`run_test`/`run_lint` are allowed without an extra prompt in `ask` mode as
   first-class verification; `--read-only` disables them.
 - Hooks run only after explicit `uh trust`, which is stored outside the repository. Trusting enables
-  hook commands and trusted project `auto` approval config; it does not disable approvals in `ask`
-  mode or command-risk blocks.
+  hook commands, project endpoint/model/budget config, custom-play pre-approval, and trusted project
+  `auto` approval config; it does not disable approvals in `ask` mode or command-risk blocks.
 - Memory rejects credential-looking text using pattern heuristics (`sk-`, `ghp_`, PEM keys, AWS
   secret markers, long high-entropy tokens) — heuristics are not perfect. Never store secrets.
 - Session logs, checkpoints, and state can contain project file contents. `.harness/.gitignore`
@@ -311,8 +328,9 @@ MCP tool calls do not prompt interactively; enable write/exec flags deliberately
 - Context compaction drops oldest whole turns when over `max_context_chars` and logs a `compaction`
   event; the full transcript stays in the session log. It is not semantic summarization.
 - HTTPS and update checks shell out to `curl`; plain HTTP uses std TCP. No TLS library is linked.
-- `uh mcp` defaults to read-only tools; with `--allow-write` and `--allow-exec` the MCP client has the
-  same filesystem/command access as your user, with no interactive prompts.
+- `uh mcp` defaults to read-only tools with a side-effect-free `project_map`; with `--allow-write`
+  and `--allow-exec` the MCP client has the same filesystem/command access as your user, with no
+  interactive prompts, and `project_map` saves its report.
 
 ## Configuration
 
@@ -331,8 +349,10 @@ MCP tool calls do not prompt interactively; enable write/exec flags deliberately
 
 `model: ""` means auto-detect from the endpoint (preferring coding-capable installed models and
 skipping embeddings). Precedence: CLI flag > environment variable > config file > auto-detect for
-model; CLI flag > `HARNESS_BASE_URL` > config for base URL. API keys are environment-only:
-`HARNESS_API_KEY` or `OPENAI_API_KEY`.
+model; CLI flag > `HARNESS_BASE_URL` > config for base URL. **Project config is trust-gated:** an
+untrusted workspace's `base_url`/`model` are ignored, budgets are capped at defaults, and `auto`
+approval is downgraded to `ask`; `uh trust` opts into the project's endpoint/model/budgets/approval.
+API keys are environment-only: `HARNESS_API_KEY` or `OPENAI_API_KEY`; they are never stored.
 
 Environment variables: `HARNESS_BASE_URL`, `HARNESS_MODEL`, `HARNESS_API_KEY` / `OPENAI_API_KEY`,
 `HARNESS_TIMEOUT_SECS`, `HARNESS_HOME`, `HARNESS_UPDATE_REPO`, `HARNESS_NO_COLOR` / `NO_COLOR`.
@@ -349,20 +369,26 @@ cargo build --release
 Test layout: unit tests live beside modules (detection, containment, memory, skills, hooks, tools,
 play gating, agent loop against a scripted fake OpenAI-compatible server, MCP RPC, update parsing,
 config/trust); `tests/cli.rs` drives the real `uh` binary end-to-end for init/understand/build/test/
-verify/custom plays, launch auto-init + real tool loop + resume + trace, read-only denial, MCP stdio
-with and without flags, REPL slash commands, memory/skills/hooks/trust/status, and doctor health
-checks.
+verify/custom plays, launch auto-init + real tool loop + resume + trace, read-only denial across
+tools/plays/build/verify, custom play consent/trust, untrusted config endpoint isolation, MCP stdio
+side-effect checks with and without flags, REPL slash commands, memory/skills/hooks/trust/status, and
+doctor health checks.
 
 Architecture details and design decisions are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+The prioritized action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Version `0.1.0` — first complete, tested build. Verified locally on macOS (arm64) with Rust 1.100.1,
-55 unit tests + 9 end-to-end CLI tests passing, Clippy clean with `-D warnings`, and live checks
-against Ollama `gpt-oss:20b`: tool-calling `read_file` answer, durable session resume, and
-`uh test --fix --yes` repairing a deliberately failing Rust test (edit → verify → re-run, ~8s).
-The GitHub release/self-update apply path is unit-tested for version/asset/checksum logic but has
-not been exercised against a published release yet (no release exists for the default repo).
+Version `0.1.1` — safety hotfix on top of the first complete 0.1.0 build (see [`AIB.md`](AIB.md) P0).
+It enforces `--read-only` across plays/build/test/verify, blocks untrusted project config from
+redirecting the model endpoint, makes read-only/MCP `project_map` side-effect-free, and requires
+consent or trust for custom-play commands in untrusted workspaces. Verified locally on macOS (arm64)
+with Rust 1.100.1: 59 unit tests + 12 end-to-end CLI tests (71 total) passing, Clippy clean with
+`-D warnings`, `cargo fmt --check` clean, and live checks against Ollama `gpt-oss:20b` including
+tool-calling `read_file`, durable session resume, `uh test --fix --yes` repairing a failing Rust test
+(edit → verify → re-run, ~8s), and the 0.1.1 read-only smoke. The GitHub release/self-update apply
+path is unit-tested for version/asset/checksum logic but has not been exercised against a published
+release yet (no release exists for the default repo).
 
 ## License
 

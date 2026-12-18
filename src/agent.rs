@@ -488,9 +488,16 @@ impl AgentSession {
         config: Config,
         options: AgentOptions,
     ) -> Result<Self, String> {
-        let config = config.normalized();
         let paths = HarnessPaths::new(root);
         let trusted = crate::config::is_trusted(&paths.root);
+        let (config, config_warnings) = config.effective_for_trust(trusted);
+        for warning in &config_warnings {
+            if options.quiet {
+                eprintln!("uh: warning: {warning}");
+            } else {
+                ui::warn(warning);
+            }
+        }
         let base_url = resolve_base_url(&options, &config);
         let api_key = resolve_api_key(&options);
         let model = resolve_model(
@@ -572,6 +579,13 @@ impl AgentSession {
             skipped_hook_note: false,
             tool_call_counter: 0,
         };
+        if !config_warnings.is_empty() {
+            let _ = memory::log_event(
+                &session.paths,
+                &session.session_id,
+                json!({"type": "config_warning", "warnings": &config_warnings}),
+            );
+        }
         if !session.resumed {
             session.run_session_start_hook();
         }

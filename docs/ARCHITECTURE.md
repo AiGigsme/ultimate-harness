@@ -55,7 +55,7 @@ Dependencies are deliberately minimal: `serde` + `serde_json` at runtime; `tempf
   HARNESS.md                 user-owned rules + managed snapshot block (markers)
   AGENTS.md                  existing content preserved; managed block appended once
   .harness/
-    config.json              user config; auto-approval needs trust to take effect
+    config.json              project config; endpoint/model/budgets/auto-approval are trust-gated
     .gitignore               sessions/, state/, checkpoints/
     hooks.json               lifecycle hooks (trust-gated)
     plays.json               custom play graphs
@@ -88,7 +88,7 @@ A tool call passes through:
    arguments, session}}`; any non-zero exit blocks the tool with a message.
 3. **Approval mode / risk checks** — inside `tools::execute_tool`:
    - `read-only`: inspection tools, memory writes, todos, skill loading allowed; write/edit/shell and
-     build/test/lint return errors.
+     build/test/lint return errors. `project_map` returns the map without saving reports/state.
    - `ask`: write/edit/run_command print a preview or command and call `ui::confirm`; EOF/non-yes denies.
    - `auto`: mutating tools execute without prompt. Destructive command patterns are still denied.
 4. **Implementation** — workspace containment, symlink checks, size/line caps, output caps and
@@ -117,6 +117,11 @@ Inspection: `project_map`, `list_files`, `read_file`, `search_files`, `git_statu
 Mutation: `write_file`, `edit_file` (unique exact replacement unless `replace_all`), `run_command`.
 Verification: `run_build`, `run_test`, `run_lint` (detected primary-stack commands).
 State: `remember`, `recall`, `todo_write`, `load_skill`.
+
+`project_map` is read-only-aware: in `ReadOnly` mode (agent read-only runs and default MCP) it scans
+in memory and returns the compact map with a "no files written" notice. Outside read-only mode (or
+when MCP writes/exec are enabled) it also saves `.harness/UNDERSTANDING.md`, state, and the managed
+rules snapshot.
 
 ### Command execution
 
@@ -246,10 +251,11 @@ Execution is declaration order with gating:
 1. If `when_failed` is set, the step runs only when that earlier step's status is `fail` (otherwise
    `skip`). If `needs` is set, every dependency must be `pass` (otherwise `skip`).
 2. Step kinds:
-   - `scan` runs `scan_project` + `write_understanding`.
+   - `scan` runs `scan_project` + `write_understanding`; in `ReadOnly` mode it scans in memory only
+     and writes nothing.
    - `note` prints/records its command/prompt/description and passes.
    - `command` runs via the shell runner with optional pre/post build hooks (trusted only), live echo
-     unless quiet, timeout clamped 1..=3600s.
+     unless quiet, timeout clamped 1..=3600s. In `ReadOnly` mode the step fails without executing.
    - `agent` starts a durable `AgentSession` with the play's approval/model/endpoint/quiet settings.
      If gated by `when_failed`, it appends the failing step's captured output tail to the prompt. If
      `verify` is set, that command runs after the agent finishes and determines step pass/fail.
@@ -259,7 +265,7 @@ Execution is declaration order with gating:
    passed. Overall success = no unresolved required failure. A pure check pass skips the agent step
    entirely (`when_failed` not triggered), so no model is called.
 5. The report (play name, timestamps, success, per-step status/message/exit code/output tail/timing)
-   is written to `.harness/state/last_play.json`.
+   is written to `.harness/state/last_play.json` for writable runs; `ReadOnly` runs do not persist it.
 
 Built-in plays are generated from the current scan:
 
@@ -272,8 +278,20 @@ Built-in plays are generated from the current scan:
 - `review`: one agent step reviewing `git_status`/`git_diff`, no edits required.
 
 `uh verify --fix` composes `fix` (when build exists), `fix-tests` (when tests exist), then a final
-clean `verify` pass. Custom plays with the same name override built-ins. `play run` approval uses the
-same flags (`--yes`, `--read-only`) and endpoint/model overrides.
+clean `verify` pass. Custom plays with the same name override built-ins. `resolve_play_with_origin`
+reports whether the chosen play is built-in or repo-supplied; custom origin survives name overrides
+of built-ins.
+
+Command-step approval matrix for custom plays:
+
+| Workspace / mode | `ask` | `--yes` (auto) | `--read-only` |
+|---|---|---|---|
+| Untrusted | Prompt with play/step/exact command; denial fails step | Runs (explicit opt-in auto consent) | Denied without execution |
+| Trusted (`uh trust`) | Pre-approved project play, runs | Runs | Denied without execution |
+
+Built-in plays use detector-generated commands and do not show the custom-play prompt. CLI
+`build`/`test`/`verify`/`play run` in read-only mode skip auto-init and state refresh (using cached
+state or an in-memory scan) so no scaffold/state/report files are created by those paths.
 
 ## 8. Memory, skills, hooks
 
@@ -306,12 +324,36 @@ execution; `pre_build` failures block command steps; `session_start` runs once f
 appends results. Hook results are logged as events. Hook loading/parse errors are reported, never
 fatal to the loop.
 
-### Trust
+### Trust and project-config policy
 
 `config::set_trusted_at` writes `trust.json` under `HARNESS_HOME`/`~/.ultimate-harness` with owner-only
 directory/file permissions on Unix, storing canonical workspace paths. `is_trusted` is consulted by
 agent/session/play/CLI each run. Tests use isolated `HARNESS_HOME` directories or explicit
 `*_at(home, root)` helpers to avoid global-state races.
+
+`Config::effective_for_trust(trusted)` applies the project-config boundary. For an **untrusted**
+workspace it clears project `model`, resets `base_url` to the default `http://127.0.0.1:11434/v1`,
+caps `max_steps` and `max_context_chars` at defaults, downgrades `auto` approval to `ask`, and returns
+human-readable warnings for ignored endpoint/model values. Environment variables
+(`HARNESS_BASE_URL`, `HARNESS_MODEL`) and CLI flags remain user-controlled overrides. `AgentSession::new`
+prints warnings (stderr if quiet) before model resolution and logs a `config_warning` event; `status`
+and `doctor` show effective values and warnings. For a **trusted** workspace the normalized project
+config applies unchanged (endpoint, model, budgets, approval).
+
+Trust also gates hooks, trusted project `auto` approval, and pre-approval of custom-play command
+steps. It never disables read-only denial, destructive-command blocks, or `ask`-mode prompts for
+agent tools.
+
+### Read-only contract
+
+`--read-only` (or approval mode `read-only`) denies tool writes/edits, shell commands, build/test/lint
+tools, and play command steps, and wins over `--yes`. Read-only build/test/verify/play runs do not
+auto-initialize the harness, do not refresh project state, use cached state or scan in memory, and do
+not write `last_play.json`; `project_map` and MCP's default keyless context return maps without saving
+reports. Memory writes (`remember`), todos, and skills remain available to the agent as
+non-source-mutating state tools. A session that actually starts (e.g. `uh launch --read-only`) may
+auto-create the scaffold on first use and appends its audit log under `.harness/sessions/`; this is
+documented as harness overhead, not project mutation.
 
 ## 9. CLI and UX
 
@@ -329,8 +371,9 @@ functions. `/build`, `/test`, `/verify`, `/understand` refresh the system prompt
 `doctor` computes checks once and emits either colored lines or `{version, workspace, ok, checks}`.
 Checks: workspace, harness initialized, config parse validity, git, curl, project detection,
 endpoint models (`GET {base}/models` with Ollama `/api/tags` fallback), configured/auto-selected
-model, trust, memory/session counts, custom plays parse, hooks parse if present. Only `fail` makes the
-exit code 1.
+model, trust, memory/session counts, custom plays parse, hooks parse if present. Untrusted project
+config values that are ignored produce `config_policy` warnings. Only `fail` makes the exit code 1.
+`status [--json]` applies the same effective-config policy and includes `config_warnings`.
 
 `trace` lists sessions (newest first) or formats events compactly: user/assistant/tool messages, tool
 call names/args, todos, compaction counts, turn summaries, hooks, mutations, errors. `--json` returns
@@ -351,8 +394,11 @@ over stdin lines. `parse_and_handle` sends each non-empty line to `handle_rpc`:
 - Unknown methods → `-32601`.
 
 Tool allowlist: read tools by default; `--allow-write` adds write/edit/remember; `--allow-exec` adds
-commands/build/test/lint. stdout carries only protocol JSON; nothing else is printed there. MCP calls
-use approval `Auto` but only for tools explicitly enabled by flags.
+commands/build/test/lint. stdout carries only protocol JSON; nothing else is printed there. The
+default MCP context (neither write nor exec enabled) uses `ApprovalMode::ReadOnly`, so
+`project_map` does not save reports/state and read tools are side-effect-free. Enabling `--allow-write`
+or `--allow-exec` switches the context to `Auto` (tools are still restricted to the enabled allowlist);
+`project_map` then saves its report like normal operation.
 
 ## 11. Update design
 
@@ -372,25 +418,31 @@ use approval `Auto` but only for tools explicitly enabled by flags.
 
 ## 12. Testing and verification evidence
 
-- **Unit tests (55):** config defaults/trust, util time/truncation/containment/symlinks/secrets,
-  exec capture/timeout, HTTP parsing/chunked decode, detection for Rust/Node/Python/Makefile/empty
-  projects/sensitive filenames/snapshot markers, skills overrides, hooks trust/blocking/JSON input/
-  malformed config, memory facts/search/dedupe/sessions, tools approval modes/containment/symlink
-  escape/backups/edit ambiguity/risk blocklist/command output/todo/skill/memory, play built-ins/
-  gating/optional lint/repair resolution/invalid custom definitions, agent response parsing/model
-  picking/scripted tool loop/resume/read-only denial/forced final answer/compaction, MCP RPC
-  initialize/list/call/flag gating/errors, update version/asset/checksum logic, context prompt
-  assembly and managed-block stripping.
-- **End-to-end CLI tests (9, `tests/cli.rs`):** real binary for init/understand/idempotence,
+- **Unit tests (59):** config defaults/trust/effective-for-trust endpoint isolation, util
+  time/truncation/containment/symlinks/secrets, exec capture/timeout, HTTP parsing/chunked decode,
+  detection for Rust/Node/Python/Makefile/empty projects/sensitive filenames/snapshot markers, skills
+  overrides, hooks trust/blocking/JSON input/malformed config, memory facts/search/dedupe/sessions,
+  tools approval modes/containment/symlink escape/backups/edit ambiguity/risk blocklist/command
+  output/todo/skill/memory/project_map read-only vs writable, play built-ins/gating/optional lint/
+  repair resolution/invalid custom definitions/read-only blocking+no-write scan, agent response
+  parsing/model picking/scripted tool loop/resume/read-only denial/forced final answer/compaction,
+  MCP RPC initialize/list/call/flag gating/errors, update version/asset/checksum logic, context
+  prompt assembly and managed-block stripping.
+- **End-to-end CLI tests (12, `tests/cli.rs`):** real binary for init/understand/idempotence,
   build/test/verify/custom play/failure exit code, launch auto-init + scripted model tool loop +
-  trace + durable resume, read-only denial, MCP stdio with and without `--allow-write`/`--allow-exec`,
-  REPL slash commands, memory/skills/hooks/trust/status, doctor unreachable/healthy endpoint checks,
-  help/version/unknown command.
+  trace + durable resume, read-only tool denial, read-only blocking of build/test/verify/custom-play
+  commands with no scaffold or report writes, custom-play consent (`n`/`y`/`--yes`/trust), untrusted
+  project-config endpoint/model isolation (warnings, status JSON, trusted behavior), MCP stdio
+  side-effect checks with and without `--allow-write`/`--allow-exec`, REPL slash commands,
+  memory/skills/hooks/trust/status, doctor unreachable/healthy endpoint checks, help/version/unknown
+  command.
 - **Local live verification:** release build with Rust 1.100.1 produces a ~1.4 MiB binary; Ollama with
   `gpt-oss:20b` on `127.0.0.1:11434` — `read_file` tool call + answer (9.1s wall),
   session resume answered from prior history, and `uh test --fix --yes` on a failing Rust fixture
   edited `src/lib.rs`, ran tests, re-verified, and exited 0 (~8s). `uh doctor` listed 2 local models
-  and auto-selected `gpt-oss:20b`; `uh update` returned the expected not-published guidance.
+  and auto-selected `gpt-oss:20b`; `uh update` returned the expected not-published guidance. The
+  0.1.1 safety hotfix was re-verified live with a read-only launch smoke and the full offline test
+  suite; P0 action items and evidence are tracked in `AIB.md`.
 
 ## 13. Known limitations / deliberate trade-offs
 

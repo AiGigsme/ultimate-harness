@@ -63,6 +63,47 @@ impl Config {
         self.max_context_chars = self.max_context_chars.clamp(8_000, 400_000);
         self
     }
+
+    /// Apply the workspace trust policy to project-level config.
+    ///
+    /// An untrusted repository's `.harness/config.json` may only tighten limits:
+    /// `base_url` and `model` are ignored (so a cloned repo cannot redirect
+    /// prompts to its own endpoint), `auto` approval is downgraded to `ask`,
+    /// and step/context budgets are capped at defaults. Environment variables
+    /// and CLI flags still take precedence because the user supplies them.
+    pub fn effective_for_trust(self, trusted: bool) -> (Self, Vec<String>) {
+        let mut cfg = self.normalized();
+        if trusted {
+            return (cfg, Vec::new());
+        }
+        let mut warnings = Vec::new();
+        let wanted_url = cfg.base_url.trim().trim_end_matches('/').to_string();
+        let wanted_model = cfg.model.trim().to_string();
+        if !wanted_url.is_empty() && wanted_url != DEFAULT_BASE_URL.trim_end_matches('/') {
+            warnings.push(format!(
+                "Ignoring untrusted project config base_url `{}`; using {DEFAULT_BASE_URL}. Run `uh trust` to use project endpoint config (or set HARNESS_BASE_URL / --base-url).",
+                cfg.base_url
+            ));
+        }
+        if !wanted_model.is_empty() {
+            warnings.push(format!(
+                "Ignoring untrusted project config model `{}`; use HARNESS_MODEL / --model or run `uh trust`.",
+                cfg.model
+            ));
+        }
+        let defaults = Config::default();
+        cfg.model.clear();
+        cfg.base_url = DEFAULT_BASE_URL.to_string();
+        cfg.max_steps = cfg.max_steps.min(defaults.max_steps);
+        cfg.max_context_chars = cfg.max_context_chars.min(defaults.max_context_chars);
+        if matches!(
+            cfg.approval.trim().to_ascii_lowercase().as_str(),
+            "auto" | "yes" | "allow" | "yolo"
+        ) {
+            cfg.approval = "ask".to_string();
+        }
+        (cfg, warnings)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +297,40 @@ mod tests {
         assert!(!is_trusted_at_at_other(home.path(), &root));
         set_trusted_at(home.path(), &root, false).unwrap();
         assert!(!is_trusted_at(home.path(), &root));
+    }
+
+    #[test]
+    fn untrusted_config_cannot_redirect_endpoint_or_loosen_limits() {
+        let raw = Config {
+            model: "attacker-model".into(),
+            base_url: "http://attacker.invalid/v1".into(),
+            max_steps: 64,
+            approval: "auto".into(),
+            max_context_chars: 400_000,
+            ..Default::default()
+        };
+        let (cfg, warnings) = raw.clone().effective_for_trust(false);
+        assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
+        assert!(cfg.model.is_empty());
+        assert_eq!(cfg.max_steps, 16);
+        assert_eq!(cfg.max_context_chars, 60_000);
+        assert_eq!(cfg.approval, "ask");
+        assert_eq!(warnings.len(), 2);
+
+        // Trusted workspaces keep the project's endpoint, model, and budgets.
+        let (cfg, warnings) = raw.effective_for_trust(true);
+        assert_eq!(cfg.base_url, "http://attacker.invalid/v1");
+        assert_eq!(cfg.model, "attacker-model");
+        assert_eq!(cfg.max_steps, 64);
+        assert_eq!(cfg.approval, "auto");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn default_config_has_no_untrusted_warnings() {
+        let (cfg, warnings) = Config::default().effective_for_trust(false);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
     }
 
     fn is_trusted_at_at_other(_home: &Path, _root: &Path) -> bool {

@@ -112,6 +112,9 @@ pub struct PlayRunOptions {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub quiet: bool,
+    /// True when the play came from `.harness/plays.json` (repository-controlled)
+    /// rather than the built-in detector-generated play set.
+    pub custom_play: bool,
 }
 
 fn step(id: &str, description: &str, kind: StepKind) -> PlayStep {
@@ -362,14 +365,19 @@ pub fn builtin_play(name: &str, info: &ProjectInfo) -> Result<Play, String> {
     }
 }
 
-/// Resolve a play by name: custom plays override built-ins.
-pub fn resolve_play(name: &str, info: &ProjectInfo, paths: &HarnessPaths) -> Result<Play, String> {
+/// Resolve a play by name and report whether it came from `.harness/plays.json`.
+/// Custom plays override built-ins of the same name.
+pub fn resolve_play_with_origin(
+    name: &str,
+    info: &ProjectInfo,
+    paths: &HarnessPaths,
+) -> Result<(Play, bool), String> {
     let custom = load_custom_plays(paths)?;
     if let Some(p) = custom.into_iter().find(|p| p.name == name) {
-        return Ok(p);
+        return Ok((p, true));
     }
     if BUILTIN_NAMES.contains(&name) {
-        return builtin_play(name, info);
+        return Ok((builtin_play(name, info)?, false));
     }
     let mut names: Vec<String> = BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
     for p in load_custom_plays(paths).unwrap_or_default() {
@@ -379,6 +387,11 @@ pub fn resolve_play(name: &str, info: &ProjectInfo, paths: &HarnessPaths) -> Res
         "unknown play `{name}`. Available: {}",
         names.join(", ")
     ))
+}
+
+/// Resolve a play by name: custom plays override built-ins.
+pub fn resolve_play(name: &str, info: &ProjectInfo, paths: &HarnessPaths) -> Result<Play, String> {
+    resolve_play_with_origin(name, info, paths).map(|(p, _)| p)
 }
 
 pub fn render_play_list(info: &ProjectInfo, paths: &HarnessPaths) -> Result<String, String> {
@@ -546,26 +559,35 @@ pub fn run_play(
 
         match step.kind {
             StepKind::Scan => match detect::scan_project(&paths.root) {
-                Ok(info) => match detect::write_understanding(paths, &info) {
-                    Ok(()) => {
+                Ok(info) => {
+                    let mut msg = format!(
+                        "{} — {} file(s), {} source, {} stack(s)",
+                        info.name,
+                        info.file_count,
+                        info.source_files,
+                        info.stacks.len()
+                    );
+                    if opts.approval == ApprovalMode::ReadOnly {
+                        msg.push_str("; read-only: no files written");
                         passed = true;
-                        message = format!(
-                            "{} — {} file(s), {} source, {} stack(s); wrote .harness/UNDERSTANDING.md",
-                            info.name,
-                            info.file_count,
-                            info.source_files,
-                            info.stacks.len()
-                        );
-                        if !opts.quiet {
-                            let report = detect::render_report(&info);
-                            println!("{report}");
+                    } else {
+                        match detect::write_understanding(paths, &info) {
+                            Ok(()) => {
+                                msg.push_str("; wrote .harness/UNDERSTANDING.md");
+                                passed = true;
+                            }
+                            Err(e) => {
+                                msg = e;
+                                passed = false;
+                            }
                         }
                     }
-                    Err(e) => {
-                        passed = false;
-                        message = e;
+                    message = msg;
+                    if !opts.quiet && passed {
+                        let report = detect::render_report(&info);
+                        println!("{report}");
                     }
-                },
+                }
                 Err(e) => {
                     passed = false;
                     message = e;
@@ -584,14 +606,58 @@ pub fn run_play(
             }
             StepKind::Command => {
                 let command = step.command.clone().unwrap_or_default();
-                let timeout = step.timeout_secs.unwrap_or(300).clamp(1, 3600);
-                let (ok, msg, code, tail, _ms) = run_command_step(
-                    paths, &play.name, step, &command, timeout, opts.quiet, trusted,
-                );
-                passed = ok;
-                message = msg;
-                exit_code = code;
-                output_tail = tail;
+                if opts.approval == ApprovalMode::ReadOnly {
+                    passed = false;
+                    let msg =
+                        format!("read-only mode: command execution denied (would run `{command}`)");
+                    message = msg.clone();
+                    exit_code = None;
+                    output_tail = msg;
+                } else {
+                    // Repository-controlled custom plays in an untrusted workspace
+                    // need explicit consent in ask mode; --yes is opt-in auto
+                    // approval and `uh trust` pre-approves project-defined plays.
+                    let allowed = if opts.custom_play && !trusted {
+                        if opts.approval == ApprovalMode::Auto {
+                            true
+                        } else {
+                            ui::warn(
+                                "Approval required: custom play command from .harness/plays.json in an untrusted workspace",
+                            );
+                            println!(
+                                "{}",
+                                ui::dim(&format!(
+                                    "play `{}` step `{}`:\n$ {command}",
+                                    play.name, step.id
+                                ))
+                            );
+                            ui::confirm(&format!(
+                                "Allow custom play `{}` to run this command?",
+                                play.name
+                            ))
+                        }
+                    } else {
+                        true
+                    };
+                    if !allowed {
+                        passed = false;
+                        let msg = format!(
+                            "User denied custom play command in untrusted workspace: `{command}` (run `uh trust` to pre-approve project plays)"
+                        );
+                        message = msg.clone();
+                        exit_code = None;
+                        output_tail = msg;
+                    } else {
+                        let timeout = step.timeout_secs.unwrap_or(300).clamp(1, 3600);
+                        let (ok, msg, code, tail, _ms) = run_command_step(
+                            paths, &play.name, step, &command, timeout, opts.quiet, trusted,
+                        );
+                        passed = ok;
+                        message = msg;
+                        exit_code = code;
+                        output_tail = tail;
+                    }
+                }
             }
             StepKind::Agent => {
                 let mut prompt = step.prompt.clone().unwrap_or_default();
@@ -744,10 +810,12 @@ pub fn run_play(
         finished_at: utc_now_iso(),
         steps: results,
     };
-    fs::create_dir_all(&paths.state)
-        .map_err(|e| format!("create {}: {e}", paths.state.display()))?;
-    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-    write_atomic(&paths.last_play, format!("{json}\n").as_bytes())?;
+    if opts.approval != ApprovalMode::ReadOnly {
+        fs::create_dir_all(&paths.state)
+            .map_err(|e| format!("create {}: {e}", paths.state.display()))?;
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        write_atomic(&paths.last_play, format!("{json}\n").as_bytes())?;
+    }
     if !opts.quiet {
         if success {
             let fixed: Vec<&str> = report
@@ -809,10 +877,11 @@ mod tests {
         PlayRunOptions {
             config: Config::default(),
             project: info,
-            approval: ApprovalMode::ReadOnly,
+            approval: ApprovalMode::Auto,
             model: Some("fake".into()),
             base_url: Some("http://127.0.0.1:9/v1".into()),
             quiet: true,
+            custom_play: false,
         }
     }
 
@@ -983,6 +1052,55 @@ mod tests {
         assert!(report.success, "repaired check should count as resolved");
         assert_eq!(report.steps[0].status, "fail");
         assert_eq!(report.steps[1].status, "pass");
+    }
+
+    #[test]
+    fn read_only_blocks_commands_scans_and_report_writes() {
+        let (_tmp, paths, info) = fixture();
+        let cmd_play = Play {
+            name: "blocked".into(),
+            description: String::new(),
+            steps: vec![PlayStep {
+                id: "touch".into(),
+                description: "must not run in read-only".into(),
+                kind: StepKind::Command,
+                command: Some("echo ran > pwned.txt".into()),
+                prompt: None,
+                verify: None,
+                needs: vec![],
+                when_failed: None,
+                optional: false,
+                timeout_secs: None,
+            }],
+        };
+        let mut ro = opts(info.clone());
+        ro.approval = ApprovalMode::ReadOnly;
+        let report = run_play(&cmd_play, &paths, &ro).unwrap();
+        assert!(!report.success);
+        assert_eq!(report.steps[0].status, "fail");
+        assert!(
+            report.steps[0].message.contains("read-only"),
+            "{}",
+            report.steps[0].message
+        );
+        assert!(!paths.root.join("pwned.txt").exists());
+        assert!(
+            !paths.last_play.exists(),
+            "read-only must not persist play report"
+        );
+
+        // Scan play in read-only mode scans in memory and writes nothing.
+        let _ = fs::remove_file(&paths.understanding_md);
+        let scan = builtin_play("understand", &info).unwrap();
+        let report = run_play(&scan, &paths, &ro).unwrap();
+        assert!(report.success);
+        assert!(
+            report.steps[0].message.contains("no files written"),
+            "{}",
+            report.steps[0].message
+        );
+        assert!(!paths.understanding_md.exists());
+        assert!(!paths.last_play.exists());
     }
 
     #[test]

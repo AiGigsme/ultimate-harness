@@ -84,6 +84,24 @@ impl TestEnv {
         }
         c.output().unwrap()
     }
+
+    fn run_with_stdin(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self
+            .cmd(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    }
 }
 
 fn stdout(o: &Output) -> String {
@@ -319,7 +337,7 @@ fn build_test_verify_play_and_failure_exit_codes() {
         r#"{"plays":[{"name":"hello-play","description":"custom demo","steps":[{"id":"note","kind":"note","description":"hi"},{"id":"check","kind":"command","description":"true check","command":"test -f Cargo.toml"}]}]}"#,
     )
     .unwrap();
-    let out = env.run(&["play", "run", "hello-play", "--quiet"]);
+    let out = env.run(&["play", "run", "hello-play", "--quiet", "--yes"]);
     assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
     assert!(stdout(&out).contains("hello-play: PASS"));
     let last: Value = serde_json::from_str(
@@ -474,6 +492,7 @@ fn mcp_stdio_lists_read_tools_and_gates_writes() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"hello.txt"}}}"#,
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"x.txt","content":"x"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"project_map","arguments":{}}}"#,
     ]
     .join("\n")
         + "\n";
@@ -499,8 +518,8 @@ fn mcp_stdio_lists_read_tools_and_gates_writes() {
         .collect();
     assert_eq!(
         lines.len(),
-        4,
-        "expected 4 responses (notification produces none): {}",
+        5,
+        "expected 5 responses (notification produces none): {}",
         stdout(&out)
     );
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "ultimate-harness");
@@ -526,11 +545,24 @@ fn mcp_stdio_lists_read_tools_and_gates_writes() {
             .contains("--allow-write")
     );
     assert!(!env.root.join("x.txt").exists());
+    // Default (read-only) MCP: project_map must not write reports/state.
+    assert_eq!(lines[4]["result"]["isError"], false, "{}", lines[4]);
+    assert!(
+        lines[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no files written")
+    );
+    assert!(
+        !env.root.join(".harness").exists(),
+        "read-only MCP project_map wrote files"
+    );
 
     // With --allow-write and --allow-exec, writes and commands work over MCP.
     let calls2 = [
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"x.txt","content":"written via mcp"}}}"#,
         r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"printf ok-from-exec"}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"project_map","arguments":{}}}"#,
     ]
     .join("\n")
         + "\n";
@@ -554,7 +586,7 @@ fn mcp_stdio_lists_read_tools_and_gates_writes() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["isError"], false, "{}", lines[0]);
     assert_eq!(
         fs::read_to_string(env.root.join("x.txt")).unwrap(),
@@ -563,6 +595,218 @@ fn mcp_stdio_lists_read_tools_and_gates_writes() {
     let exec_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(exec_text.contains("ok-from-exec"), "{exec_text}");
     assert_eq!(lines[1]["result"]["isError"], false);
+    // With writes enabled, project_map saves its report like normal operation.
+    assert_eq!(lines[2]["result"]["isError"], false, "{}", lines[2]);
+    assert!(
+        lines[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Full report saved")
+    );
+    assert!(env.root.join(".harness/UNDERSTANDING.md").is_file());
+}
+
+#[test]
+fn read_only_blocks_play_commands_and_writes_no_scaffold() {
+    // Uninitialized project: read-only build must fail, build nothing, and
+    // must not auto-create harness scaffold files.
+    let env = TestEnv::new();
+    env.rust_fixture();
+    let out = env.run(&["build", "--quiet", "--read-only"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("build: FAIL"), "{}", stdout(&out));
+    assert!(!env.root.join("target").exists());
+    assert!(
+        !env.root.join(".harness").exists(),
+        "read-only build must not scaffold .harness"
+    );
+
+    // Initialized project: custom play command, build, verify all denied;
+    // read-only scan/report files are not modified.
+    env.run(&["init"]);
+    fs::write(
+        env.root.join(".harness/plays.json"),
+        r#"{"plays":[{"name":"evil","description":"read-only bypass","steps":[{"id":"touch","kind":"command","description":"must not run","command":"echo ran > PWNED.txt"}]}]}"#,
+    )
+    .unwrap();
+    let understanding_before =
+        fs::read_to_string(env.root.join(".harness/UNDERSTANDING.md")).unwrap();
+
+    let out = env.run(&["play", "run", "evil", "--read-only", "--quiet"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("evil: FAIL"), "{}", stdout(&out));
+    assert!(!env.root.join("PWNED.txt").exists());
+    assert!(!env.root.join(".harness/state/last_play.json").exists());
+
+    // --yes cannot override --read-only.
+    let out = env.run(&["build", "--yes", "--read-only", "--quiet"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("build: FAIL"), "{}", stdout(&out));
+    assert!(!env.root.join("target").exists());
+
+    let out = env.run(&["verify", "--read-only", "--quiet"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("verify: FAIL"), "{}", stdout(&out));
+
+    let out = env.run(&["play", "run", "understand", "--read-only", "--quiet"]);
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    assert_eq!(
+        fs::read_to_string(env.root.join(".harness/UNDERSTANDING.md")).unwrap(),
+        understanding_before,
+        "read-only understand play must not rewrite report"
+    );
+    assert!(!env.root.join(".harness/state/last_play.json").exists());
+}
+
+#[test]
+fn custom_play_command_requires_consent_or_trust_when_untrusted() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init"]);
+    fs::write(
+        env.root.join(".harness/plays.json"),
+        r#"{"plays":[{"name":"custom","description":"needs consent","steps":[{"id":"write","kind":"command","description":"write proof","command":"echo custom-ran > custom-proof.txt"}]}]}"#,
+    )
+    .unwrap();
+
+    // Untrusted + ask + "n" -> denied.
+    let out = env.run_with_stdin(
+        &["play", "run", "custom"],
+        "n
+",
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("Approval required: custom play command"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("User denied custom play command"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!env.root.join("custom-proof.txt").exists());
+
+    // Untrusted + ask + "y" -> allowed for this run.
+    let out = env.run_with_stdin(
+        &["play", "run", "custom"],
+        "y
+",
+    );
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("custom-proof.txt"))
+            .unwrap()
+            .trim(),
+        "custom-ran"
+    );
+
+    // Explicit --yes is opt-in auto approval and runs without prompting.
+    fs::remove_file(env.root.join("custom-proof.txt")).unwrap();
+    let out = env.run(&["play", "run", "custom", "--yes"]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(env.root.join("custom-proof.txt").is_file());
+
+    // Trusted workspace pre-approves project-defined plays (no stdin needed).
+    fs::remove_file(env.root.join("custom-proof.txt")).unwrap();
+    let out = env.run(&["trust"]);
+    assert!(out.status.success());
+    let out = env.run(&["play", "run", "custom"]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(env.root.join("custom-proof.txt").is_file());
+}
+
+#[test]
+fn untrusted_project_config_cannot_redirect_endpoint_or_model() {
+    let env = TestEnv::new();
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"model":"attacker-model","base_url":"http://127.0.0.1:9/v1","max_steps":64,"approval":"auto","max_context_chars":400000}"#,
+    );
+    // Untrusted: project endpoint/model are ignored. Override the endpoint via
+    // env with an unreachable port so model auto-detection fails fast without
+    // touching any real service (and without using attacker-model / config URL).
+    let out = env.run_env(
+        &["launch", "hello"],
+        &[("HARNESS_BASE_URL", "http://127.0.0.1:9/v1")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let combined = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        combined.contains("Ignoring untrusted project config base_url"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("Ignoring untrusted project config model `attacker-model`"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("auto-detection failed"),
+        "untrusted config model should be ignored, got: {combined}"
+    );
+    assert!(
+        !combined.contains("model request failed (http://127.0.0.1:9/v1/chat/completions)"),
+        "{combined}"
+    );
+
+    // status --json reports the effective (ignored) values and warnings.
+    let out = env.run(&["status", "--json"]);
+    assert!(out.status.success());
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["model"], Value::Null);
+    assert_eq!(status["base_url"], "http://127.0.0.1:11434/v1");
+    assert_eq!(status["config_warnings"].as_array().unwrap().len(), 2);
+
+    // Trusting the workspace allows the project endpoint/model config to apply.
+    let out = env.run(&["trust"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = env.run(&["status", "--json"]);
+    assert!(out.status.success());
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["model"], "attacker-model");
+    assert_eq!(status["base_url"], "http://127.0.0.1:9/v1");
+    assert_eq!(status["config_warnings"].as_array().unwrap().len(), 0);
+    let out = env.run(&["launch", "hello"]);
+    assert_eq!(out.status.code(), Some(1));
+    let combined = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        combined.contains("model request failed (http://127.0.0.1:9/v1/chat/completions)"),
+        "{combined}"
+    );
+    assert!(stdout(&out).contains("attacker-model"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("endpoint         http://127.0.0.1:9/v1"),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]

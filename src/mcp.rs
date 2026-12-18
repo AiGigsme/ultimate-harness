@@ -125,7 +125,13 @@ pub fn run_stdio(workspace: &Path, allow_write: bool, allow_exec: bool) -> i32 {
     let paths = HarnessPaths::new(&root);
     let ctx = ToolContext {
         paths,
-        approval: ApprovalMode::Auto,
+        // Read-only by default: no tools that mutate files, and tools such as
+        // project_map also avoid saving reports. Writes/exec must be enabled.
+        approval: if allow_write || allow_exec {
+            ApprovalMode::Auto
+        } else {
+            ApprovalMode::ReadOnly
+        },
         trusted: false,
         session_id: "mcp".into(),
     };
