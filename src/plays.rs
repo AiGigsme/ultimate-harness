@@ -516,6 +516,7 @@ pub fn run_play(
         opts.sandbox_network,
         &paths.root,
     )?;
+    let build_sandbox = sandbox.for_build(trusted);
 
     if !opts.quiet {
         ui::header(&format!("Play: {} — {}", play.name, play.description));
@@ -673,9 +674,24 @@ pub fn run_play(
                         output_tail = msg;
                     } else {
                         let timeout = step.timeout_secs.unwrap_or(300).clamp(1, 3600);
+                        let step_sandbox = if !opts.custom_play
+                            || matches!(
+                                play.name.as_str(),
+                                "build" | "test" | "verify" | "fix" | "fix-tests"
+                            ) {
+                            &build_sandbox
+                        } else {
+                            &sandbox
+                        };
                         let (ok, msg, code, tail, _ms) = run_command_step(
-                            paths, &play.name, step, &command, timeout, opts.quiet, trusted,
-                            &sandbox,
+                            paths,
+                            &play.name,
+                            step,
+                            &command,
+                            timeout,
+                            opts.quiet,
+                            trusted,
+                            step_sandbox,
                         );
                         passed = ok;
                         message = msg;
@@ -735,6 +751,15 @@ pub fn run_play(
                                     if !opts.quiet {
                                         ui::info(&format!("verifying with `{verify_cmd}`"));
                                     }
+                                    let verify_sandbox = if !opts.custom_play
+                                        || matches!(
+                                            play.name.as_str(),
+                                            "build" | "test" | "verify" | "fix" | "fix-tests"
+                                        ) {
+                                        &build_sandbox
+                                    } else {
+                                        &sandbox
+                                    };
                                     let (ok, vmsg, code, tail, _ms) = run_command_step(
                                         paths,
                                         &play.name,
@@ -743,7 +768,7 @@ pub fn run_play(
                                         step.timeout_secs.unwrap_or(600).clamp(1, 3600),
                                         opts.quiet,
                                         trusted,
-                                        &sandbox,
+                                        verify_sandbox,
                                     );
                                     passed = ok;
                                     message = format!("{message}; verify: {vmsg}");

@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.4.0 — 2026-12-18 (Trust & Flow: autonomy profiles + sandbox-aware build networking)
+
+- **One consent boundary:** per-workspace autonomy profiles `plan | developer | locked` stored per-user
+  in `trust.json` (`uh profile [plan|developer|locked] [--json]`). `uh trust` now means developer
+  profile: trusted project config (provider/model/roles/loop/sandbox), hooks, plays, custom tools,
+  roles, and auto-approved workspace edits/builds/tests/custom tools inside the sandbox. `--read-only`
+  and `plan` deny everything; `locked`/untrusted keeps the conservative gates; `--yes` remains an
+  explicit per-run override.
+- **Collapsed duplicate prompts:** trusted developer workspaces no longer require separate consent
+  for custom plays/tools/roles/hooks; `ask` prompts remain for locked workspaces; destructive blocks,
+  workspace containment, and read-only still apply.
+- **Sandbox-aware build networking:** `sandbox.build_network` (default true) allows dependency-fetching
+  network for trusted `build`/`test`/`lint` and built-in repair plays, while `run_command`, custom
+  plays, custom tools, and locked workspaces keep network denied unless explicitly allowed via
+  `sandbox.network`/`--sandbox-network`. `uh doctor` shows the build-network state.
+- **Visible policy:** banner/`/status`/`uh status`/`uh profile`/`uh doctor` show profile, effective
+  approval, `auto-edits on/off`, sandbox mode, and capability/unlock state. `uh trust` prints exactly
+  what it unlocks and how to switch/undo.
+
 ## v0.3.0 — 2026-12-18 (P2: customization, orchestration, hardening, release)
 
 - Customization: optional `.harness/prompts/system.md`; `.harness/tools.json` custom command tools

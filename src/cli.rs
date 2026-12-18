@@ -8,7 +8,7 @@ use std::process::Command;
 
 use crate::VERSION;
 use crate::agent::{self, AgentOptions, AgentSession};
-use crate::config::{self, Config, HarnessPaths};
+use crate::config::{self, AutonomyProfile, Config, HarnessPaths};
 use crate::detect;
 use crate::hooks;
 use crate::init;
@@ -150,7 +150,8 @@ INTEGRATIONS & OPS
   mcp [--allow-write] [--allow-exec] [--print-config]
                                   Serve tools over MCP stdio (read-only by default)
   hooks list | test <event>       Inspect or explicitly test .harness/hooks.json hooks
-  trust [--revoke] [--list]       Trust this workspace so project hooks may run
+  trust [--revoke] [--list]       One consent boundary: trust workspace → developer profile
+  profile [plan|developer|locked] Show/set per-workspace autonomy profile
   status [--json]                 Show harness/project/session status
   doctor [--json]                 Audit config, endpoint, model, tools, trust, detection
   trace [session] [--limit N]     List sessions or inspect a session event trace
@@ -224,8 +225,14 @@ fn load_project_for_mode(
     }
 }
 
-fn effective_mode(cfg: &Config, trusted: bool, yes: bool, read_only: bool) -> ApprovalMode {
-    tools::effective_approval(&cfg.approval, trusted, yes, read_only)
+fn effective_mode(
+    cfg: &Config,
+    trusted: bool,
+    profile: AutonomyProfile,
+    yes: bool,
+    read_only: bool,
+) -> ApprovalMode {
+    tools::effective_approval_with_profile(&cfg.approval, trusted, profile, yes, read_only)
 }
 
 fn sandbox_mode_from(p: &Parsed) -> Result<Option<SandboxMode>, String> {
@@ -506,7 +513,8 @@ fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
         }
     };
     let trusted = config::is_trusted(&paths.root);
-    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), read_only);
+    let profile = config::workspace_profile(&paths.root);
+    let approval = effective_mode(&cfg, trusted, profile, p.flag("--yes"), read_only);
     let play_name = if p.flag("--fix") {
         if kind == "build" { "fix" } else { "fix-tests" }
     } else {
@@ -598,7 +606,8 @@ fn cmd_verify(args: &[String]) -> i32 {
         }
     };
     let trusted = config::is_trusted(&paths.root);
-    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), read_only);
+    let profile = config::workspace_profile(&paths.root);
+    let approval = effective_mode(&cfg, trusted, profile, p.flag("--yes"), read_only);
     let opts = match play_opts_from_flags(&p, cfg, info.clone(), approval, quiet, false) {
         Ok(o) => o,
         Err(e) => {
@@ -761,7 +770,8 @@ fn cmd_play(args: &[String]) -> i32 {
                 }
             };
             let trusted = config::is_trusted(&paths.root);
-            let approval = effective_mode(&cfg, trusted, p.flag("--yes"), read_only);
+            let profile = config::workspace_profile(&paths.root);
+            let approval = effective_mode(&cfg, trusted, profile, p.flag("--yes"), read_only);
             let (play, custom_play) = match plays::resolve_play_with_origin(name, &info, &paths) {
                 Ok(pl) => pl,
                 Err(e) => {
@@ -882,8 +892,14 @@ fn print_launch_banner(session: &AgentSession, interactive: bool) {
     ui::key_value(
         "mode",
         &format!(
-            "approval={} · sandbox={} · stream={} · workspace={} · hooks={}",
+            "profile={} · approval={} · auto-edits={} · sandbox={} · stream={} · workspace={} · hooks={}",
+            session.profile.label(),
             session.approval.label(),
+            if session.approval == ApprovalMode::Auto {
+                "on"
+            } else {
+                "off"
+            },
             session.sandbox.label(),
             if session.stream { "on" } else { "off" },
             if session.trusted {
@@ -959,7 +975,19 @@ fn print_repl_status(session: &AgentSession) {
         "endpoint",
         &format!("{} ({})", session.base_url, session.base_url_source),
     );
-    ui::key_value("approval", session.approval.label());
+    ui::key_value(
+        "profile",
+        &format!(
+            "{} · approval={} · auto-edits={}",
+            session.profile.label(),
+            session.approval.label(),
+            if session.approval == ApprovalMode::Auto {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+    );
     ui::key_value(
         "sandbox",
         &format!(
@@ -1310,7 +1338,14 @@ Interactive slash commands: /help /status /usage /model /approval /stream /under
     }
     let cfg = paths.load_config();
     let trusted = config::is_trusted(&paths.root);
-    let approval = effective_mode(&cfg, trusted, p.flag("--yes"), p.flag("--read-only"));
+    let profile = config::workspace_profile(&paths.root);
+    let approval = effective_mode(
+        &cfg,
+        trusted,
+        profile,
+        p.flag("--yes"),
+        p.flag("--read-only"),
+    );
 
     let mut session_id = p.value("--session").map(|s| s.to_string());
     let resume = p.flag("--resume") || session_id.is_some();
@@ -1893,7 +1928,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust mcp status doctor update trace gc restore tasks completions help version";
+    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -2317,6 +2352,112 @@ Commands run via `sh -c` with event JSON on stdin and HARNESS_EVENT / HARNESS_WO
     }
 }
 
+fn cmd_profile(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh profile [plan|developer|locked] [--json] [--workspace PATH]\n\nShow or set the per-workspace autonomy profile (stored per-user in ~/.ultimate-harness/trust.json, never in the repo):\n  plan       read-only/plan: inspect, search, memory search; denies writes/commands/builds\n  developer  trusted one-boundary default: project config/hooks/plays/tools/roles + auto-approved workspace edits/builds/tests/custom tools inside the sandbox (trusted builds may use network; run_command network still denied)\n  locked     untrusted: project config ignored, hooks skipped, ask before mutating tools\nProfiles can be overridden per run with --read-only/--yes."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    if let Some(arg) = p.positionals.first() {
+        let profile = match AutonomyProfile::parse(arg) {
+            Ok(pr) => pr,
+            Err(e) => {
+                ui::err(&e);
+                return 2;
+            }
+        };
+        if let Err(e) = config::set_workspace_profile(&root, profile) {
+            ui::err(&e);
+            return 1;
+        }
+        if !p.flag("--json") {
+            ui::ok(&format!(
+                "Workspace {} → profile={} (trusted={})",
+                root.display(),
+                profile.label(),
+                profile != AutonomyProfile::Locked
+            ));
+        }
+    }
+    let profile = config::workspace_profile(&root);
+    let trusted = config::is_trusted(&root);
+    let cfg = HarnessPaths::new(&root).load_config();
+    let (effective_cfg, _) = cfg.effective_for_trust(trusted);
+    let approval = effective_mode(&effective_cfg, trusted, profile, false, false);
+    let auto_edits = approval == ApprovalMode::Auto;
+    if p.flag("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "workspace": root,
+                "profile": profile.label(),
+                "trusted": trusted,
+                "effective_approval": approval.label(),
+                "auto_edits": auto_edits,
+                "capabilities": {
+                    "project_config": trusted,
+                    "hooks": trusted,
+                    "custom_plays": trusted,
+                    "custom_tools": trusted,
+                    "role_routing": trusted,
+                    "workspace_edits": approval != ApprovalMode::ReadOnly,
+                    "build_test_lint": approval != ApprovalMode::ReadOnly,
+                    "trusted_build_network": trusted && effective_cfg.sandbox.build_network,
+                    "run_command_network": effective_cfg.sandbox.network
+                }
+            }))
+            .unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        ui::header(&format!("Profile — {}", root.display()));
+        ui::key_value("profile", profile.label());
+        ui::key_value("trusted", if trusted { "yes" } else { "no" });
+        ui::key_value(
+            "effective",
+            &format!(
+                "approval={} · auto-edits={}",
+                approval.label(),
+                if auto_edits { "on" } else { "off" }
+            ),
+        );
+        ui::key_value(
+            "unlocked",
+            &format!(
+                "config={} hooks={} plays={} custom-tools={} roles={}",
+                trusted, trusted, trusted, trusted, trusted
+            ),
+        );
+        ui::key_value(
+            "sandbox",
+            &format!(
+                "trusted build/test network={} · run_command network={}",
+                trusted && effective_cfg.sandbox.build_network,
+                effective_cfg.sandbox.network
+            ),
+        );
+    }
+    0
+}
+
 fn cmd_trust(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -2331,7 +2472,7 @@ fn cmd_trust(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh trust [--revoke] [--list] [--workspace PATH]\n\nTrust is stored per-user (outside the repo) in ~/.ultimate-harness/trust.json. Trusting a workspace lets its .harness/hooks.json hooks run and lets a project config's `auto` approval setting take effect. It does NOT bypass destructive-command blocks or turn off approvals when mode is ask."
+            "USAGE: uh trust [--revoke] [--list] [--workspace PATH]\n\nOne consent boundary: `uh trust` stores the workspace per-user in ~/.ultimate-harness/trust.json and sets profile=developer. That unlocks trusted project config (provider/model/roles/loop/sandbox), hooks, plays, custom tools, and auto-approved workspace edits/builds/tests/custom tools inside the sandbox (trusted builds may fetch dependencies via sandbox.build_network). It never bypasses --read-only/plan mode, destructive-command blocks, workspace escape checks, or run_command network policy. Use `uh profile plan|developer|locked` to switch; `uh trust --revoke` locks."
         );
         return 0;
     }
@@ -2358,12 +2499,12 @@ fn cmd_trust(args: &[String]) -> i32 {
         Ok(_) => {
             if revoke {
                 ui::ok(&format!(
-                    "Revoked trust for {}. Project hooks are now skipped.",
+                    "Locked {} (trust revoked, profile=locked). Project config, hooks, plays, tools, roles, and auto edits are disabled.",
                     root.display()
                 ));
             } else {
                 ui::ok(&format!(
-                    "Trusted {}. Project hooks in .harness/hooks.json may now run during harness steps.",
+                    "Trusted {} — profile=developer: project config/hooks/plays/tools/roles enabled; workspace edits, builds, tests, and project custom tools auto-approved inside the sandbox. Use `uh profile plan` for read-only or `uh profile locked` to undo.",
                     root.display()
                 ));
             }
@@ -2467,7 +2608,8 @@ fn cmd_status(args: &[String]) -> i32 {
     let trusted = config::is_trusted(&paths.root);
     let (cfg, cfg_warnings) = paths.load_config().effective_for_trust(trusted);
     let info = detect::load_project_state(&paths).or_else(|| detect::scan_project(&root).ok());
-    let approval = effective_mode(&cfg, trusted, false, false);
+    let profile = config::workspace_profile(&paths.root);
+    let approval = effective_mode(&cfg, trusted, profile, false, false);
     let selection = provider::load_selection();
     let target = resolve_target_for(&cfg, None, None, None, &selection);
     let model_setting = target
@@ -2536,7 +2678,9 @@ fn cmd_status(args: &[String]) -> i32 {
             "config": paths.config,
             "rules": paths.rules,
             "trusted": trusted,
+            "profile": profile.label(),
             "approval_mode": approval.label(),
+            "auto_edits": approval == ApprovalMode::Auto,
             "provider": provider_id,
             "provider_name": provider_name,
             "provider_source": provider_source,
@@ -2588,8 +2732,20 @@ fn cmd_status(args: &[String]) -> i32 {
         },
     );
     ui::key_value(
+        "profile",
+        &format!("{} (trusted={})", profile.label(), trusted),
+    );
+    ui::key_value(
         "approval",
-        &format!("{} (effective default)", approval.label()),
+        &format!(
+            "{} (effective default; auto-edits={})",
+            approval.label(),
+            if approval == ApprovalMode::Auto {
+                "on"
+            } else {
+                "off"
+            }
+        ),
     );
     if let Ok(t) = target.as_ref() {
         ui::key_value(
@@ -3211,10 +3367,11 @@ fn cmd_doctor(args: &[String]) -> i32 {
                     "sandbox",
                     "pass",
                     &format!(
-                        "active={} [mode {}; {} writable path(s)]; {}",
+                        "active={} [mode {}; {} writable path(s); trusted build network={}]; {}",
                         sb.label(),
                         cfg.sandbox.mode.label(),
                         sb.writable.len(),
+                        trusted && sb.build_network,
                         availability
                     ),
                 ));
@@ -3223,13 +3380,26 @@ fn cmd_doctor(args: &[String]) -> i32 {
         Err(e) => checks.push(check_value("sandbox", "fail", &e)),
     }
 
+    let doc_profile = config::workspace_profile(&paths.root);
     checks.push(if trusted {
-        check_value("trust", "pass", "workspace trusted — project hooks may run")
+        check_value(
+            "trust",
+            "pass",
+            &format!(
+                "profile={} — project config/hooks/plays/tools/roles enabled{}",
+                doc_profile.label(),
+                if doc_profile == AutonomyProfile::Developer {
+                    "; auto-approved workspace work inside sandbox"
+                } else {
+                    " (plan: read-only)"
+                }
+            ),
+        )
     } else {
         check_value(
             "trust",
             "warn",
-            "workspace untrusted — project hooks are skipped until `uh trust`",
+            "profile=locked (untrusted) — run `uh trust` for one-step developer profile (auto edits/hooks/plays/tools inside sandbox) or `uh profile developer`",
         )
     });
     let facts = memory::load_facts(&paths).len();
@@ -3758,6 +3928,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "plays",
     "providers",
     "provider",
+    "profile",
+    "profiles",
     "model",
     "eval",
     "memory",
@@ -3935,6 +4107,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "skill" | "skills" => cmd_skill(rest),
         "hooks" | "hook" => cmd_hooks(rest),
         "trust" => cmd_trust(rest),
+        "profile" | "profiles" => cmd_profile(rest),
         "mcp" => cmd_mcp(rest),
         "status" => cmd_status(rest),
         "doctor" => cmd_doctor(rest),

@@ -10,6 +10,38 @@ use crate::util::{canonical_dir, harness_home, write_atomic};
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
+/// Per-workspace autonomy profiles: one consent boundary instead of piecemeal gates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutonomyProfile {
+    /// Read-only/plan: inspections and memory search work; no writes or commands.
+    Plan,
+    /// Trusted developer mode: project config/hooks/plays/tools/roles enabled;
+    /// workspace edits/builds/tests/custom tools auto-approved inside the sandbox.
+    Developer,
+    /// Untrusted/locked: project config ignored, hooks skipped, ask before mutations.
+    Locked,
+}
+
+impl AutonomyProfile {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plan" | "read-only" | "readonly" => Ok(AutonomyProfile::Plan),
+            "developer" | "dev" | "trusted" | "auto" => Ok(AutonomyProfile::Developer),
+            "locked" | "untrusted" | "safe" => Ok(AutonomyProfile::Locked),
+            other => Err(format!(
+                "unknown profile `{other}` (use plan, developer, or locked)"
+            )),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            AutonomyProfile::Plan => "plan",
+            AutonomyProfile::Developer => "developer",
+            AutonomyProfile::Locked => "locked",
+        }
+    }
+}
+
 fn default_version() -> u32 {
     1
 }
@@ -299,6 +331,8 @@ impl HarnessPaths {
 struct TrustFile {
     #[serde(default)]
     trusted: Vec<String>,
+    #[serde(default)]
+    profiles: HashMap<String, String>,
 }
 
 fn set_private_dir(path: &Path) -> Result<(), String> {
@@ -328,14 +362,22 @@ fn trust_path_at(home: &Path) -> PathBuf {
     home.join("trust.json")
 }
 
-pub fn is_trusted_at(home: &Path, root: &Path) -> bool {
-    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let key = canon.to_string_lossy().to_string();
+fn read_trust_file(home: &Path) -> TrustFile {
     fs::read_to_string(trust_path_at(home))
         .ok()
         .and_then(|t| serde_json::from_str::<TrustFile>(&t).ok())
-        .map(|f| f.trusted.iter().any(|p| p == &key))
-        .unwrap_or(false)
+        .unwrap_or_default()
+}
+
+fn write_trust_file(home: &Path, file: &TrustFile) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
+    write_private(&trust_path_at(home), &format!("{text}\n"))
+}
+
+pub fn is_trusted_at(home: &Path, root: &Path) -> bool {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let key = canon.to_string_lossy().to_string();
+    read_trust_file(home).trusted.iter().any(|p| p == &key)
 }
 
 pub fn is_trusted(root: &Path) -> bool {
@@ -345,30 +387,77 @@ pub fn is_trusted(root: &Path) -> bool {
 pub fn set_trusted_at(home: &Path, root: &Path, trusted: bool) -> Result<bool, String> {
     let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let key = canon.to_string_lossy().to_string();
-    let path = trust_path_at(home);
-    let mut file = fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<TrustFile>(&t).ok())
-        .unwrap_or_default();
+    let mut file = read_trust_file(home);
     let before = file.trusted.iter().any(|p| p == &key);
     if trusted {
         if !before {
-            file.trusted.push(key);
+            file.trusted.push(key.clone());
         }
+        // Trusting unlocks the developer profile in one decision.
+        file.profiles
+            .entry(key)
+            .or_insert_with(|| "developer".to_string());
     } else {
         file.trusted.retain(|p| p != &key);
+        file.profiles.remove(&key);
     }
-    let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-    write_private(&path, &format!("{text}\n"))?;
+    write_trust_file(home, &file)?;
     Ok(trusted)
 }
 
+/// Effective profile for a workspace: plan/developer when trusted (legacy
+/// trusted entries default to developer), locked when untrusted.
+pub fn workspace_profile_at(home: &Path, root: &Path) -> AutonomyProfile {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let key = canon.to_string_lossy().to_string();
+    let file = read_trust_file(home);
+    if !file.trusted.iter().any(|p| p == &key) {
+        return AutonomyProfile::Locked;
+    }
+    match file.profiles.get(&key).map(|s| s.as_str()) {
+        Some("plan") => AutonomyProfile::Plan,
+        Some("developer") => AutonomyProfile::Developer,
+        _ => AutonomyProfile::Developer,
+    }
+}
+
+pub fn workspace_profile(root: &Path) -> AutonomyProfile {
+    workspace_profile_at(&harness_home(), root)
+}
+
+pub fn set_workspace_profile_at(
+    home: &Path,
+    root: &Path,
+    profile: AutonomyProfile,
+) -> Result<AutonomyProfile, String> {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let key = canon.to_string_lossy().to_string();
+    let mut file = read_trust_file(home);
+    match profile {
+        AutonomyProfile::Locked => {
+            file.trusted.retain(|p| p != &key);
+            file.profiles.remove(&key);
+        }
+        AutonomyProfile::Developer | AutonomyProfile::Plan => {
+            if !file.trusted.iter().any(|p| p == &key) {
+                file.trusted.push(key.clone());
+            }
+            file.profiles.insert(key, profile.label().to_string());
+        }
+    }
+    write_trust_file(home, &file)?;
+    Ok(profile)
+}
+
+pub fn set_workspace_profile(
+    root: &Path,
+    profile: AutonomyProfile,
+) -> Result<AutonomyProfile, String> {
+    set_workspace_profile_at(&harness_home(), root, profile)
+}
+
 pub fn list_trusted_at(home: &Path) -> Vec<String> {
-    fs::read_to_string(trust_path_at(home))
-        .ok()
-        .and_then(|t| serde_json::from_str::<TrustFile>(&t).ok())
-        .map(|f| f.trusted)
-        .unwrap_or_default()
+    read_trust_file(home).trusted
 }
 
 pub fn set_trusted(root: &Path, trusted: bool) -> Result<bool, String> {
@@ -453,6 +542,43 @@ mod tests {
         let (cfg, warnings) = Config::default().effective_for_trust(false);
         assert!(warnings.is_empty());
         assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn trust_and_profiles_are_one_user_boundary() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        assert_eq!(
+            workspace_profile_at(home.path(), &root),
+            AutonomyProfile::Locked
+        );
+        set_trusted_at(home.path(), &root, true).unwrap();
+        assert_eq!(
+            workspace_profile_at(home.path(), &root),
+            AutonomyProfile::Developer
+        );
+        set_workspace_profile_at(home.path(), &root, AutonomyProfile::Plan).unwrap();
+        assert!(is_trusted_at(home.path(), &root));
+        assert_eq!(
+            workspace_profile_at(home.path(), &root),
+            AutonomyProfile::Plan
+        );
+        set_workspace_profile_at(home.path(), &root, AutonomyProfile::Locked).unwrap();
+        assert!(!is_trusted_at(home.path(), &root));
+        assert_eq!(
+            workspace_profile_at(home.path(), &root),
+            AutonomyProfile::Locked
+        );
+        fs::write(
+            home.path().join("trust.json"),
+            format!("{{\"trusted\":[\"{}\"]}}", root.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_profile_at(home.path(), &root),
+            AutonomyProfile::Developer
+        );
     }
 
     fn is_trusted_at_at_other(_home: &Path, _root: &Path) -> bool {

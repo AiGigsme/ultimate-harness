@@ -401,3 +401,41 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
 | Observability | JSONL events, trace tokens/cost/retries/overflow, play reports, doctor/status, eval reports | Cross-provider cost tables, routing budgets |
 | Benchmarks | 87 tests + `uh eval` 9/9 52 checks + Terminal-Bench/Harbor recipe | External Terminal-Bench/τ²-bench dataset run + published baseline |
 | Release | Local commit, CI workflow file, no GitHub release | Published repo, green CI, signed checksums, live self-update |
+
+---
+
+## Post-AIB — v0.4.0 "Trust & Flow" ergonomics fix (implemented)
+
+**Problem accepted from review:** capabilities were gated behind too many separate consent desks
+(untrusted default, trust + config auto + per-play/tool prompts), and sandbox defaults denied network
+for normal dependency-fetching builds.
+
+- **[x] One consent boundary — autonomy profiles.** Per-workspace profiles `plan | developer |
+  locked` stored per-user in `trust.json` (`profiles` map; legacy trusted entries map to developer).
+  `uh profile [plan|developer|locked] [--json]` shows/sets; `uh trust` = developer profile (project
+  config/hooks/plays/tools/roles enabled + workspace edits/builds/tests/custom tools auto-approved
+  inside sandbox); `uh trust --revoke` = locked. `--read-only` always plan; `--yes` per-run override.
+- **[x] Collapsed duplicate prompts.** Trusted developer workspaces need no separate consent for
+  custom plays/tools/roles/hooks; custom tools auto-pass in developer Auto; locked/untrusted keeps
+  ask prompts; workspace containment, destructive blocks, read-only, read-before-edit still apply.
+- **[x] Sandbox-aware build networking.** `sandbox.build_network` default `true`;
+  `ResolvedSandbox::for_build(trusted)` allows network for trusted `run_build`/`run_test`/`run_lint`
+  and built-in build/test/verify/fix/fix-tests command steps, while `run_command`, custom plays,
+  custom tools, and locked workspaces stay network-denied unless `sandbox.network`/
+  `--sandbox-network` explicitly opts in. Untrusted config resets sandbox policy as before.
+- **[x] Visible policy.** Banner mode line shows `profile=… · approval=… · auto-edits=on/off ·
+  sandbox=…`; `/status`, `uh status --json`, `uh doctor`, and `uh profile --json` report profile,
+  effective approval, auto-edits, capability unlocks, trusted build network, and run_command network.
+- **[x] Tests/evidence.** Unit tests for profile/trust boundary, profile-aware approval matrix,
+  `for_build` network policy, and config trust/profile roundtrip. CLI
+  `p4_developer_profile_one_boundary_and_trusted_build_network` proves: fresh workspace
+  locked/ask/auto-edits-off; `uh trust` → developer/auto/auto-edits-on and all capabilities
+  unlocked; a write_file tool call executes with **no `--yes` and no prompt**; `uh profile plan` →
+  read-only with project config still trusted and write denied; `uh profile locked` → untrusted/ask;
+  under a native sandbox a Makefile build fetching a local socket fails in locked profile and
+  succeeds in developer profile via trusted build network. Offline `uh eval` 9/9 52 checks remains;
+  82 unit + 24 CLI = 106 tests; fmt/clippy clean.
+
+**Explicitly deferred (not gates, capability work):** concurrent/background campaign execution,
+automatic skill synthesis/auto-memory distillation, MCP client support, real external benchmark
+runs, UI/TUI editor surface.

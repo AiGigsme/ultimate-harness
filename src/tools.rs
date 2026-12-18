@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::config::HarnessPaths;
+use crate::config::{AutonomyProfile, HarnessPaths};
 use crate::detect::{self, ProjectInfo};
 use crate::exec::run_shell_sandboxed;
 use crate::hooks;
@@ -48,8 +48,38 @@ impl ApprovalMode {
     }
 }
 
-/// Combine CLI flags, config, and workspace trust into the effective mode.
-/// An untrusted project config may tighten approvals but never loosen them.
+/// Combine CLI flags, project config, trust, and the workspace autonomy profile
+/// into the effective mode. One trust boundary (`developer`) auto-approves
+/// workspace work inside the sandbox; locked/untrusted config cannot loosen it.
+pub fn effective_approval_with_profile(
+    config_value: &str,
+    trusted: bool,
+    profile: AutonomyProfile,
+    yes: bool,
+    read_only: bool,
+) -> ApprovalMode {
+    if read_only || profile == AutonomyProfile::Plan {
+        return ApprovalMode::ReadOnly;
+    }
+    if yes {
+        return ApprovalMode::Auto;
+    }
+    if trusted && profile == AutonomyProfile::Developer {
+        // A trusted project config can still tighten to read-only; ask/auto both
+        // resolve to developer auto inside the sandbox.
+        if ApprovalMode::parse(config_value) == ApprovalMode::ReadOnly {
+            return ApprovalMode::ReadOnly;
+        }
+        return ApprovalMode::Auto;
+    }
+    let configured = ApprovalMode::parse(config_value);
+    if configured == ApprovalMode::Auto && !trusted {
+        return ApprovalMode::Ask;
+    }
+    configured
+}
+
+/// Legacy helper for callers/tests without a workspace profile.
 pub fn effective_approval(
     config_value: &str,
     trusted: bool,
@@ -812,13 +842,14 @@ fn run_check_tool(
             primary.kind
         ));
     };
+    let build_sandbox = ctx.sandbox.for_build(ctx.trusted);
     if ctx.trusted {
         let pre = hooks::run_event_in(
             &ctx.paths,
             "pre_build",
             &json!({"step": kind, "command": command}),
             ctx.trusted,
-            &ctx.sandbox,
+            &build_sandbox,
         );
         if pre.blocked() {
             return ToolResult::err(format!(
@@ -834,7 +865,7 @@ fn run_check_tool(
         false,
         None,
         &[],
-        &ctx.sandbox,
+        &build_sandbox,
     );
     let mut content = format!(
         "$ {command}\n{}\n[{} in {:.1}s]",
@@ -848,7 +879,7 @@ fn run_check_tool(
             "post_build",
             &json!({"step": kind, "command": command, "ok": out.success(), "exit_code": out.exit_code}),
             ctx.trusted,
-            &ctx.sandbox,
+            &build_sandbox,
         );
         if post.ran() {
             content.push_str("\n[hooks]\n");
@@ -1802,6 +1833,37 @@ mod tests {
             "beta\nedited\n"
         );
         let _ = tmp;
+    }
+
+    #[test]
+    fn developer_profile_unlocks_auto_only_when_trusted() {
+        use crate::config::AutonomyProfile;
+        assert_eq!(
+            effective_approval_with_profile("ask", true, AutonomyProfile::Developer, false, false),
+            ApprovalMode::Auto
+        );
+        assert_eq!(
+            effective_approval_with_profile("auto", false, AutonomyProfile::Locked, false, false),
+            ApprovalMode::Ask
+        );
+        assert_eq!(
+            effective_approval_with_profile("ask", true, AutonomyProfile::Plan, false, false),
+            ApprovalMode::ReadOnly
+        );
+        assert_eq!(
+            effective_approval_with_profile("ask", true, AutonomyProfile::Developer, true, true),
+            ApprovalMode::ReadOnly
+        );
+        assert_eq!(
+            effective_approval_with_profile(
+                "read-only",
+                true,
+                AutonomyProfile::Developer,
+                false,
+                false
+            ),
+            ApprovalMode::ReadOnly
+        );
     }
 
     #[test]

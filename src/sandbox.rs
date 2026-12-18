@@ -57,12 +57,19 @@ fn default_writable() -> Vec<String> {
 fn default_image() -> String {
     DEFAULT_DOCKER_IMAGE.to_string()
 }
+fn default_build_network() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SandboxPolicy {
     pub mode: SandboxMode,
     pub network: bool,
+    /// Allow network for trusted build/test/lint commands so dependency fetching works.
+    /// `run_command`, custom plays, and custom tools keep the strict `network` policy.
+    #[serde(default = "default_build_network")]
+    pub build_network: bool,
     pub writable: Vec<String>,
     pub image: String,
 }
@@ -72,6 +79,7 @@ impl Default for SandboxPolicy {
         Self {
             mode: SandboxMode::Auto,
             network: false,
+            build_network: default_build_network(),
             writable: default_writable(),
             image: default_image(),
         }
@@ -82,6 +90,7 @@ impl Default for SandboxPolicy {
 pub struct ResolvedSandbox {
     pub backend: SandboxMode,
     pub network: bool,
+    pub build_network: bool,
     pub image: String,
     pub writable: Vec<PathBuf>,
 }
@@ -91,6 +100,7 @@ impl ResolvedSandbox {
         Self {
             backend: SandboxMode::None,
             network: false,
+            build_network: false,
             image: DEFAULT_DOCKER_IMAGE.to_string(),
             writable: Vec::new(),
         }
@@ -169,9 +179,21 @@ impl ResolvedSandbox {
         Ok(Self {
             backend,
             network,
+            build_network: policy.build_network,
             image,
             writable,
         })
+    }
+
+    /// Sandbox variant for trusted build/test/lint commands: allows network when
+    /// `sandbox.build_network` is enabled. `run_command`/custom tools use the
+    /// strict policy via the original resolved sandbox.
+    pub fn for_build(&self, trusted: bool) -> Self {
+        let mut s = self.clone();
+        if trusted && self.build_network {
+            s.network = true;
+        }
+        s
     }
 
     /// Build the OS command wrapper for `sh -c command`.
@@ -415,6 +437,7 @@ mod tests {
         ResolvedSandbox {
             backend,
             network,
+            build_network: true,
             image: DEFAULT_DOCKER_IMAGE.to_string(),
             writable: vec![PathBuf::from("/tmp")],
         }
@@ -474,6 +497,29 @@ mod tests {
             args.iter()
                 .any(|a| a.contains(&format!("{}:{}", root.display(), root.display())))
         );
+    }
+
+    #[test]
+    fn build_network_applies_only_to_trusted_build_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let policy = SandboxPolicy::default();
+        assert!(policy.build_network);
+        assert!(!policy.network);
+        let sb = ResolvedSandbox::resolve(&policy, Some(SandboxMode::None), None, &root).unwrap();
+        assert!(!sb.for_build(false).network);
+        assert!(sb.for_build(true).network);
+        let strict = ResolvedSandbox::resolve(
+            &SandboxPolicy {
+                build_network: false,
+                ..policy
+            },
+            Some(SandboxMode::None),
+            None,
+            &root,
+        )
+        .unwrap();
+        assert!(!strict.for_build(true).network);
     }
 
     #[test]

@@ -39,10 +39,14 @@ harness, rules, memory, plays, approvals, and traces stay the same.
   `uh model <name> --provider <id>` persists a user-level selection. Native Anthropic Messages
   adapter alongside the OpenAI-compatible transport; provenance (provider/model/endpoint source)
   is shown in the banner, `/status`, `status`, and `doctor`.
-- **Safe by default and sandboxed** — workspace-contained paths, symlink-escape refusal, approval
-  prompts before writes/commands, destructive-pattern denial, secret-looking memory rejection,
-  per-user workspace trust for hooks, OS-level command sandboxing (`sandbox-exec` on macOS,
-  bubblewrap or Docker on Linux), and API keys read from the environment only.
+- **One consent boundary, then flow** — per-workspace profiles `plan` (read-only), `developer`
+  (`uh trust`; trusted project config/hooks/plays/tools/roles + auto-approved workspace edits, builds,
+  tests, and project tools inside the sandbox), and `locked` (untrusted/conservative). Visible in the
+  banner, `uh profile`, `/status`, `uh status`, and `uh doctor`; `--read-only`/`--yes` override per run.
+- **Safe by default and sandboxed** — workspace-contained paths, symlink-escape refusal, destructive-
+  pattern denial, secret-looking memory rejection, OS-level command sandboxing (`sandbox-exec` on
+  macOS, bubblewrap or Docker on Linux), trusted-build networking in developer profile, and API keys
+  read from the environment only.
 - **Observable and measurable** — per-call token usage and optional cost from your price table,
   bounded retries with backoff for 429/5xx/transport errors, context-overflow recovery, SSE
   streaming accumulation, JSONL session traces with usage totals, and `uh eval` deterministic
@@ -132,8 +136,9 @@ key. Keys are never written to config, memory, logs, or output.
 | `uh eval [--suite core] [--json] [--save] [--list]` | Run deterministic offline policy/behavior scenarios with scripted local model servers (see [`docs/EVALS.md`](docs/EVALS.md)) |
 | `uh mcp [--allow-write] [--allow-exec] [--print-config]` | Serve tools over MCP stdio (read-only by default) |
 | `uh hooks list` / `uh hooks test <event>` | Inspect hooks or explicitly test one event |
-| `uh trust [--revoke] [--list]` | Per-user workspace trust (stored outside the repo) enabling project hooks |
-| `uh status [--json]` | Effective provider/model/endpoint provenance, context window, sandbox policy, trust, stack, counts, latest session |
+| `uh trust [--revoke] [--list]` | One consent boundary: trust workspace → `developer` profile (unlocks project config/hooks/plays/tools/roles + sandboxed auto edits); `--revoke` returns to `locked` |
+| `uh profile [plan\|developer\|locked] [--json]` | Show/set the per-workspace autonomy profile and effective capabilities (`auto-edits`, build network, run_command network) |
+| `uh status [--json]` | Effective profile/trust/approval/auto-edits, provider/model/endpoint provenance, context window, sandbox policy, stack, counts, latest session |
 | `uh doctor [--json]` | Audit config, git/curl, detection, provider/endpoint reachability and model choice, sandbox backend/policy, trust, memory, plays, hooks |
 | `uh trace [session\|latest] [--limit N] [--json]` | List sessions or inspect a session event trace |
 | `uh tasks [list\|show\|add\|set\|merge] [--json]` | Durable campaign board (`.harness/tasks.jsonl`) and worktree merge gate |
@@ -369,7 +374,10 @@ Modes: `auto` (default) picks a usable native backend — `sandbox-exec` on macO
 and falls back to `none` only when neither is usable; `none`, `sandbox-exec`, `bwrap`, and `docker`
 are explicit. Explicitly requested backends fail closed when unavailable. `--sandbox MODE` overrides
 the policy per invocation (`launch`, `build`, `test`, `verify`, `play run`), and `--sandbox-network`
-opts into network access for that run.
+opts into network access for that run. `sandbox.build_network` (default `true`) allows network for
+**trusted** `build`/`test`/`lint` and built-in repair plays so dependency fetching works out of the
+box; `run_command`, custom plays, custom tools, and locked workspaces keep network denied unless
+`sandbox.network: true` or `--sandbox-network` explicitly authorizes it.
 
 - **Wrapped surfaces:** `run_command` tool, `run_build`/`run_test`/`run_lint`, play command steps
   (including repair verification), and trusted lifecycle hooks (`session_start/end`, `pre/post_tool`,
@@ -431,6 +439,22 @@ Current suite `core` has **9 scenarios / 52 checks**: `read-only`, `untrusted-co
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
 [`benchmarks/terminal-bench/README.md`](benchmarks/terminal-bench/README.md).
+
+## Trust & Flow: autonomy profiles (v0.4.0)
+
+| Profile | Set with | Trusted project config / hooks / plays / custom tools / roles | Workspace edits / builds / tests / custom tools | Network |
+|---|---|---|---|---|
+| `plan` | `uh profile plan` | yes (trusted) | **denied** (read-only) | denied |
+| `developer` | `uh trust` / `uh profile developer` | yes | **auto-approved inside sandbox**, no per-tool prompts | trusted build/test/lint allowed via `build_network`; `run_command`/custom tools denied unless `sandbox.network`/`--sandbox-network` |
+| `locked` | `uh profile locked` / `uh trust --revoke` | ignored/skipped | ask prompts (untrusted); `--yes` explicit override | denied |
+
+Profiles are per-user/per-workspace in `~/.ultimate-harness/trust.json`, never repo-controlled.
+`--read-only` always forces plan; `--yes` opts into auto for one run. `uh profile --json` reports
+exact capabilities (`project_config`, `hooks`, `custom_plays`, `custom_tools`, `role_routing`,
+`workspace_edits`, `build_test_lint`, `trusted_build_network`, `run_command_network`), and the launch
+banner / `/status` / `uh status` / `uh doctor` show `profile`, effective approval, and
+`auto-edits on/off`. This replaces piecemeal consent prompts with one explicit boundary; workspace
+containment, destructive-command blocks, read-before-edit base hashes, and read-only remain.
 
 ## Security model and honest limits
 
@@ -515,7 +539,7 @@ Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
   "max_retries": 2,
   "stream": false,
   "prices": {},
-  "sandbox": { "mode": "auto", "network": false, "writable": ["."], "image": "ubuntu:24.04" },
+  "sandbox": { "mode": "auto", "network": false, "build_network": true, "writable": ["."], "image": "ubuntu:24.04" },
   "forced_final": true,
   "temperature": 0.2,
   "timeout_secs": 180,
@@ -581,18 +605,15 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Version `0.3.0` — P2 delivery completes the AIB (see [`AIB.md`](AIB.md) P0/P1/P2). Adds configurable
-prompts/custom tools/loop policy, trusted role routing, durable task board + isolated worktree
-`delegate` with merge gate, memory editing/forgetting, log secret redaction, session locks,
-read-before-edit base hashes, checkpoint restore, `uh gc` retention, global flag reordering,
-completions, HOME/root init guard, `--no-init`, and release engineering (see [`CHANGELOG.md`](CHANGELOG.md)).
-Verified locally on macOS (arm64) with Rust 1.100.1: 79 unit tests + 23 end-to-end CLI tests (102
-total) passing, Clippy clean with `-D warnings`, `cargo fmt --check` clean, and offline eval suite;
-0.2.0 live Ollama `gpt-oss:20b` evidence remains applicable (real read_file tool use, token trace,
-sandbox active, provider/status/doctor). Published at `https://github.com/AiGigsme/ultimate-harness` with CI green on Ubuntu + macOS and
-release `v0.3.0` assets (`uh-macos-aarch64` Developer ID signed, `uh-linux-x86_64`, `SHA256SUMS`);
-live `uh update --apply` upgraded the installed 0.2.0 binary to 0.3.0 with SHA-256 verification
-(see AIB P2-4 evidence for hashes and links).
+Version `0.4.0` — **Trust & Flow** follow-up to the completed AIB P0/P1/P2. Adds per-workspace
+profiles (`plan` / `developer` / `locked`) with one consent boundary (`uh trust` = developer:
+project config, hooks, plays, custom tools, roles, and auto-approved workspace edits/builds/tests/
+custom tools inside the sandbox), sandbox-aware `build_network` for trusted builds, and visible
+policy in banner/status/doctor/profile. See [`CHANGELOG.md`](CHANGELOG.md). Verified locally on
+macOS (arm64) with Rust 1.100.1: 82 unit + 24 end-to-end CLI tests (106 total) passing, Clippy
+`-D warnings` clean, `cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks; live
+Ollama `gpt-oss:20b` evidence from 0.2/0.3 remains applicable. Published repo/release `v0.3.0` with
+green CI and live `uh update --apply`; v0.4.0 release evidence is appended below when tagged.
 ## License
 
 MIT

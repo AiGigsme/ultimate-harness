@@ -573,3 +573,24 @@ are sandboxed even when invoked from another harness.
   checkpoint restore, global flag reorder, completions, and HOME/root guard.
 - Supported platforms are explicitly macOS and Linux; Windows is not supported (shell execution and
   hooks rely on Unix `sh`/process-group semantics; CI covers macOS + Linux only).
+
+## 15. v0.4.0 "Trust & Flow" addendum
+
+- **Autonomy profiles (`config::AutonomyProfile`):** per-workspace `plan | developer | locked`
+  stored per-user in `trust.json` (`profiles` map; legacy trusted entries default to developer).
+  `workspace_profile_at` returns `Locked` whenever the workspace is not trusted, otherwise the stored
+  profile (default `Developer`). `set_workspace_profile_at` trusts for `plan`/`developer`, and removes
+  trust+profile for `locked`; `set_trusted_at(true)` seeds `developer`; revoke removes profile.
+- **Approval resolution (`tools::effective_approval_with_profile`):** `--read-only` and `plan` always
+  produce `ReadOnly`; `--yes` always `Auto`; trusted `developer` produces `Auto` inside the sandbox
+  unless trusted project config explicitly tightens to read-only; locked/untrusted keeps ask and
+  downgrades project `auto`. CLI computes approval from profile; `AgentSession.profile` is shown in
+  banner/`/status` and runtime config events; `uh profile --json` reports capability matrix.
+- **Sandbox build networking:** `SandboxPolicy.build_network` (default true) + `ResolvedSandbox`
+  `build_network`/`for_build(trusted)`. Tools `run_build`/`run_test`/`run_lint` and built-in
+  build/test/verify/fix/fix-tests play command/verify steps use the trusted-build sandbox (network
+  allowed only when trusted + build_network); `run_command`, custom plays, custom tools, and untrusted
+  runs use the strict sandbox. `uh doctor` includes trusted build network state in the sandbox check.
+- **Tests:** 82 unit + 24 CLI = 106 tests, plus offline `uh eval` 9/9 scenarios / 52 checks. New CLI
+  test covers one-boundary trust, developer auto write without prompt, plan read-only, locked reset,
+  and locked-vs-developer build network behavior under a native sandbox.

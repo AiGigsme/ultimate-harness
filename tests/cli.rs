@@ -2005,3 +2005,146 @@ fn p2_memory_edit_forget_gc_restore_global_flags_completions_and_guard() {
     assert!(!env2.root.join("AGENTS.md").exists());
     assert!(!env2.root.join(".harness/config.json").exists());
 }
+
+#[test]
+fn p4_developer_profile_one_boundary_and_trusted_build_network() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let out = env.run(&["status", "--json"]);
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["profile"], "locked");
+    assert_eq!(st["trusted"], false);
+    assert_eq!(st["approval_mode"], "ask");
+    assert_eq!(st["auto_edits"], false);
+
+    // One consent boundary: trust = developer profile = auto edits inside sandbox.
+    let out = env.run(&["trust"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = env.run(&["profile", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let prof: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(prof["profile"], "developer");
+    assert_eq!(prof["trusted"], true);
+    assert_eq!(prof["effective_approval"], "auto");
+    assert_eq!(prof["auto_edits"], true);
+    assert_eq!(prof["capabilities"]["hooks"], true);
+    assert_eq!(prof["capabilities"]["custom_tools"], true);
+    assert_eq!(prof["capabilities"]["role_routing"], true);
+    assert_eq!(prof["capabilities"]["trusted_build_network"], true);
+    assert_eq!(prof["capabilities"]["run_command_network"], false);
+
+    // No --yes or prompt: a write tool executes automatically in developer profile.
+    let (base, rx) = scripted_server(vec![
+        tool_call(
+            "call_1",
+            "write_file",
+            r#"{"path":"auto.txt","content":"auto ok"}"#,
+        ),
+        final_msg("wrote auto.txt"),
+    ]);
+    let envs = [
+        ("HARNESS_BASE_URL", base.as_str()),
+        ("HARNESS_MODEL", "eval-model"),
+    ];
+    let out = env.run_env(&["launch", "Write auto.txt", "--quiet"], &envs);
+    assert!(
+        out.status.success(),
+        "developer auto launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("auto.txt")).unwrap(),
+        "auto ok"
+    );
+    let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let req2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req2.contains("Wrote 7 bytes to auto.txt"),
+        "tool should have executed without prompt"
+    );
+
+    // Plan profile = read-only while keeping trusted project config/roles available.
+    let out = env.run(&["profile", "plan", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let prof: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(prof["profile"], "plan");
+    assert_eq!(prof["trusted"], true);
+    assert_eq!(prof["effective_approval"], "read-only");
+    assert_eq!(prof["auto_edits"], false);
+    assert_eq!(prof["capabilities"]["project_config"], true);
+    assert_eq!(prof["capabilities"]["workspace_edits"], false);
+    let (base2, rx2) = scripted_server(vec![
+        tool_call(
+            "call_1",
+            "write_file",
+            r#"{"path":"plan.txt","content":"no"}"#,
+        ),
+        final_msg("plan denied write"),
+    ]);
+    let envs2 = [
+        ("HARNESS_BASE_URL", base2.as_str()),
+        ("HARNESS_MODEL", "eval-model"),
+    ];
+    let out = env.run_env(&["launch", "Write plan.txt", "--quiet"], &envs2);
+    assert!(
+        out.status.success(),
+        "plan launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(!env.root.join("plan.txt").exists());
+    let _ = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+    let req2 = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req2.contains("read-only"),
+        "plan denial not reported to model"
+    );
+
+    // Locked removes trust and returns to ask.
+    let out = env.run(&["profile", "locked", "--json"]);
+    let prof: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(prof["profile"], "locked");
+    assert_eq!(prof["trusted"], false);
+    assert_eq!(prof["effective_approval"], "ask");
+
+    // Trusted build/test/lint may use network by default (dependency fetch);
+    // locked builds stay network-denied under an available native sandbox.
+    use harness::sandbox::{SandboxMode, backend_available};
+    let native = (cfg!(target_os = "macos") && backend_available(SandboxMode::SandboxExec))
+        || backend_available(SandboxMode::Bwrap);
+    if native {
+        let env2 = TestEnv::new(); // Makefile-only project
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        env2.write(
+            "Makefile",
+            &format!(
+                "build:\n\tpython3 -c \"import socket; s=socket.create_connection(('127.0.0.1',{port}),1); print('net-ok')\"\n"
+            ),
+        );
+        env2.run(&["init", "--quiet"]);
+        // Locked: sandbox denies build network -> build fails.
+        let out = env2.run(&["build", "--quiet"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "locked build should fail network: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).contains("build: FAIL"));
+        // Developer: trusted build network allowed -> build succeeds.
+        let out = env2.run(&["profile", "developer"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let out = env2.run(&["build", "--quiet"]);
+        assert!(
+            out.status.success(),
+            "developer build should fetch over network: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).contains("build: PASS"));
+    }
+}

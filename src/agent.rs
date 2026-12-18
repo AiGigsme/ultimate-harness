@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, HarnessPaths};
+use crate::config::{AutonomyProfile, Config, HarnessPaths};
 use crate::context;
 use crate::detect::ProjectInfo;
 use crate::hooks;
@@ -372,6 +372,7 @@ pub struct AgentSession {
     pub role: Option<String>,
     pub api: ApiKind,
     pub approval: ApprovalMode,
+    pub profile: AutonomyProfile,
     pub trusted: bool,
     pub sandbox: ResolvedSandbox,
     pub max_steps: usize,
@@ -408,6 +409,7 @@ impl AgentSession {
     ) -> Result<Self, String> {
         let paths = HarnessPaths::new(root);
         let trusted = crate::config::is_trusted(&paths.root);
+        let profile = crate::config::workspace_profile(&paths.root);
         // Reject malformed .harness/tools.json before any model call.
         tools::load_custom_tools(&paths)?;
         let (mut config, config_warnings) = config.effective_for_trust(trusted);
@@ -607,6 +609,7 @@ impl AgentSession {
             role: role_name,
             api: target.api,
             approval: options.approval,
+            profile,
             trusted,
             sandbox,
             max_steps,
@@ -647,6 +650,7 @@ impl AgentSession {
             json!({
                 "type": "runtime_config",
                 "role": session.role,
+                "profile": session.profile.label(),
                 "provider": session.provider_id,
                 "provider_source": session.provider_source,
                 "base_url": session.base_url,
