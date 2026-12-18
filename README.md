@@ -703,9 +703,14 @@ per-user secret store (`uh keys set grok`; macOS Keychain, else 0600 file, env p
 project/Git storage), dashboard keys + hierarchy cards, and a two-level model hierarchy
 (hosted director → local worker via `delegate`/`uh campaign`). Verified locally on macOS (arm64)
 with Rust 1.100.1: 84 unit + 30 end-to-end CLI tests (114 total) passing, Clippy `-D warnings` clean,
-`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. Still next: external benchmark
-dataset runs, full-screen TUI/editor surface, hosted HTTP/OAuth MCP transports, remote sandbox
-backends.
+`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. Published with CI run
+50410641545 green on Ubuntu + macOS and release
+`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.8.0` (`uh-macos-aarch64` signed
+sha256 `7710afe1…`, `uh-linux-x86_64`, `SHA256SUMS`); live `uh update --apply --json` upgraded
+0.7.2 → 0.8.0 with SHA-256 verification, installed eval 9/9 52/52, and installed keys/dashboard
+smoke passed (macOS Keychain default + dashboard keys/hierarchy cards/APIs). Still next: external
+benchmark dataset runs, full-screen TUI/editor surface, hosted HTTP/OAuth MCP transports, remote
+sandbox backends.
 ## License
 
 MIT

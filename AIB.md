@@ -579,3 +579,17 @@ runs, UI/TUI editor surface.
   `fe08963efbda601d55ad346f9a8b30d99a048b3b3be5b9c9ab0d3fb482ba06cf`, `SHA256SUMS`).
 - Live `uh update --apply --json` upgraded installed 0.7.1 → 0.7.2 (SHA-256 verified); installed
   eval 9/9 52/52.
+
+### Post-AIB v0.8.0 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50410641545` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.8.0` (`uh-macos-aarch64` signed
+  sha256 `7710afe14662a42271e40e4932f0450702baa43d48e7c9586577d7a3c8541082`, `uh-linux-x86_64` sha256
+  `8aadbe99a5e7e0544a3be89f385264e66e00dc48dd67a461e05f82040d7c6a61`, `SHA256SUMS`).
+- Live `uh update --apply --json` upgraded installed 0.7.2 → 0.8.0 (SHA-256 verified); installed
+  `uh eval --json` 9/9 52/52. Installed smoke: `uh keys list --json` uses macOS Keychain by default;
+  dashboard on ephemeral port with temp file-backend home exposes keys/hierarchy cards, `GET
+  /api/keys` lists 11 keyed providers + local providers, `POST /api/keys` `grok` → provider `xai`
+  (`XAI_API_KEY`, source stored) with no secret in response, remove works. macOS Keychain backend
+  smoke verified with a temp HARNESS_HOME (set/list/remove, no file created, item deleted).
