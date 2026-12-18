@@ -612,8 +612,10 @@ custom tools inside the sandbox), sandbox-aware `build_network` for trusted buil
 policy in banner/status/doctor/profile. See [`CHANGELOG.md`](CHANGELOG.md). Verified locally on
 macOS (arm64) with Rust 1.100.1: 82 unit + 24 end-to-end CLI tests (106 total) passing, Clippy
 `-D warnings` clean, `cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks; live
-Ollama `gpt-oss:20b` evidence from 0.2/0.3 remains applicable. Published repo/release `v0.3.0` with
-green CI and live `uh update --apply`; v0.4.0 release evidence is appended below when tagged.
+Ollama `gpt-oss:20b` evidence from 0.2/0.3 remains applicable. Published at `https://github.com/AiGigsme/ultimate-harness` with CI green on Ubuntu + macOS
+(run 50390764600) and release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.4.0`
+(`uh-macos-aarch64` Developer ID signed, `uh-linux-x86_64`, `SHA256SUMS`); live
+`uh update --apply --json` upgraded the installed 0.3.0 binary to 0.4.0 with SHA-256 verification.
 ## License
 
 MIT

@@ -439,3 +439,16 @@ for normal dependency-fetching builds.
 **Explicitly deferred (not gates, capability work):** concurrent/background campaign execution,
 automatic skill synthesis/auto-memory distillation, MCP client support, real external benchmark
 runs, UI/TUI editor surface.
+
+### Post-AIB v0.4.0 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50390764600` green on
+  `ubuntu-latest` (bubblewrap install/probe, sandbox tests, eval) and `macos-latest`.
+- Release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.4.0` assets:
+  `uh-macos-aarch64` (Developer ID signed Larry Grimes / 525H784R3B, sha256
+  `40daec13720c0ef6b58cdfcb45ce56e6eeb7a6e5296f79206478186531357274`), `uh-linux-x86_64` (CI-built,
+  sha256 `37b7eeb5b79579ff1711982c5c6315d5dbc11bb7a0b854028d6f72d1062c19c5`), `SHA256SUMS`.
+- Live self-update from installed 0.3.0: `uh update --apply --json` →
+  `{"current":"0.3.0","message":"Updated /Users/mackbook/.local/bin/uh from v0.3.0 to v0.4.0 (SHA-256 verified)","ok":true}`;
+  installed `uh --version` = 0.4.0, sha256 matches signed macOS asset, TeamIdentifier 525H784R3B,
+  installed `uh eval --json` 9/9 scenarios / 52/52 checks.
