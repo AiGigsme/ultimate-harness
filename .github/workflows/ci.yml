@@ -40,7 +40,15 @@ jobs:
       - name: Smoke test binary
         run: ./target/release/uh --version && ./target/release/uh --help >/dev/null
       - name: Offline eval suite
-        run: ./target/release/uh eval --json > eval-report.json && python3 -c "import json; r=json.load(open('eval-report.json')); print(f\"eval: {r['passed']}/{r['total']} scenarios, {r['checks_passed']}/{r['checks_total']} checks\"); assert r['ok']"
+        shell: bash
+        run: |
+          ./target/release/uh eval --json > eval-report.json
+          python3 - <<'PY'
+          import json
+          r = json.load(open('eval-report.json'))
+          print('eval', r['passed'], '/', r['total'], 'scenarios;', r['checks_passed'], '/', r['checks_total'], 'checks')
+          assert r['ok']
+          PY
       - name: Package release asset
         shell: bash
         run: |
