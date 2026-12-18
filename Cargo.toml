@@ -1,6 +1,6 @@
 [package]
 name = "ultimate-harness"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Ultimate Harness — a universal, plug-and-play Rust agent harness that auto-scaffolds, understands, builds, launches, and updates around any project"
@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

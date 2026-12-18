@@ -14,6 +14,7 @@ use crate::http;
 use crate::memory;
 use crate::provider::{self, ApiKind, ResolvedTarget, TargetRequest};
 use crate::sandbox::{ResolvedSandbox, SandboxMode};
+use crate::tasks;
 use crate::tools::{self, ApprovalMode, TodoItem};
 use crate::ui;
 use crate::util::truncate_chars;
@@ -92,6 +93,7 @@ impl Message {
 pub struct AgentOptions {
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub role: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub max_steps: Option<usize>,
@@ -113,6 +115,7 @@ impl Default for AgentOptions {
         Self {
             model: None,
             provider: None,
+            role: None,
             base_url: None,
             api_key: None,
             max_steps: None,
@@ -366,6 +369,7 @@ pub struct AgentSession {
     pub provider_source: String,
     pub base_url_source: String,
     pub model_source: String,
+    pub role: Option<String>,
     pub api: ApiKind,
     pub approval: ApprovalMode,
     pub trusted: bool,
@@ -377,6 +381,8 @@ pub struct AgentSession {
     pub max_retries: u32,
     pub retry_base_ms: u64,
     pub max_output_tokens: u32,
+    pub temperature: f32,
+    pub forced_final: bool,
     pub context_tokens: u64,
     pub context_budget_chars: usize,
     pub total_prompt_tokens: u64,
@@ -391,6 +397,7 @@ pub struct AgentSession {
     pub ended: bool,
     pub skipped_hook_note: bool,
     pub tool_call_counter: u64,
+    lock_path: Option<std::path::PathBuf>,
 }
 
 impl AgentSession {
@@ -401,12 +408,35 @@ impl AgentSession {
     ) -> Result<Self, String> {
         let paths = HarnessPaths::new(root);
         let trusted = crate::config::is_trusted(&paths.root);
-        let (config, config_warnings) = config.effective_for_trust(trusted);
+        // Reject malformed .harness/tools.json before any model call.
+        tools::load_custom_tools(&paths)?;
+        let (mut config, config_warnings) = config.effective_for_trust(trusted);
         for warning in &config_warnings {
             if options.quiet {
                 eprintln!("uh: warning: {warning}");
             } else {
                 ui::warn(warning);
+            }
+        }
+        let role_name = options
+            .role
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let role_cfg = role_name
+            .as_ref()
+            .and_then(|r| config.roles.get(r))
+            .cloned();
+        let role_max_steps = role_cfg.as_ref().and_then(|r| r.max_steps);
+        if let Some(rc) = &role_cfg {
+            if !rc.provider.trim().is_empty() {
+                config.provider = rc.provider.trim().to_ascii_lowercase();
+            }
+            if !rc.model.trim().is_empty() {
+                config.model = rc.model.trim().to_string();
+            }
+            if !rc.base_url.trim().is_empty() {
+                config.base_url = rc.base_url.trim().trim_end_matches('/').to_string();
             }
         }
         let env_get = |key: &str| std::env::var(key).ok();
@@ -424,19 +454,40 @@ impl AgentSession {
         let api_key =
             provider::resolve_api_key_for_target(options.api_key.as_deref(), &target, &env_get)?;
         let model = resolve_model_for_target(&target, api_key.as_deref())?;
-        let model_source = if target.explicit_model.is_some() {
+        let mut model_source = if target.explicit_model.is_some() {
             target.model_source.clone()
         } else {
             format!("auto-detect ({})", target.provider_id)
         };
-        let max_steps = options.max_steps.unwrap_or(config.max_steps).clamp(1, 64);
+        let mut provider_source = target.provider_source.clone();
+        let mut base_url_source = target.base_url_source.clone();
+        if let (Some(role), Some(rc)) = (&role_name, &role_cfg) {
+            if provider_source == "config"
+                && rc.provider.trim().eq_ignore_ascii_case(&target.provider_id)
+            {
+                provider_source = format!("role:{role}");
+            }
+            if model_source == "config"
+                && rc.model.trim() == target.explicit_model.as_deref().unwrap_or("")
+            {
+                model_source = format!("role:{role}");
+            }
+            if base_url_source == "config" && !rc.base_url.trim().is_empty() {
+                base_url_source = format!("role:{role}");
+            }
+        }
+        let max_steps = options
+            .max_steps
+            .or(role_max_steps)
+            .unwrap_or(config.max_steps)
+            .clamp(1, 64);
         let env_timeout = std::env::var("HARNESS_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok());
         let timeout_secs = options
             .timeout_secs
             .or(env_timeout)
-            .unwrap_or(180)
+            .unwrap_or(config.timeout_secs)
             .clamp(10, 1800);
         let parse_bool = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(true),
@@ -511,7 +562,9 @@ impl AgentSession {
             used_completion,
             used_cost,
             cost_known,
+            lock_path,
         ) = if let Some(id) = existing {
+            let lock = memory::acquire_session_lock(&paths, &id)?;
             let events = memory::read_session_events(&paths, &id);
             let msgs = load_messages_from_events(&events);
             let td = load_todos_from_events(&events);
@@ -526,13 +579,19 @@ impl AgentSession {
                     "workspace": paths.root.to_string_lossy(),
                 }),
             );
-            (id, true, msgs, td, pt, ct, cost, known)
+            (id, true, msgs, td, pt, ct, cost, known, lock)
         } else {
             let id = memory::new_session_id(&paths);
-            memory::log_session_start(&paths, &id, &model, false)?;
-            (id, false, Vec::new(), Vec::new(), 0, 0, 0.0, false)
+            let lock = memory::acquire_session_lock(&paths, &id)?;
+            if let Err(e) = memory::log_session_start(&paths, &id, &model, false) {
+                memory::release_session_lock(&lock);
+                return Err(e);
+            }
+            (id, false, Vec::new(), Vec::new(), 0, 0, 0.0, false, lock)
         };
 
+        let forced_final = config.forced_final;
+        let temperature = config.temperature;
         let mut session = Self {
             paths,
             config,
@@ -542,9 +601,10 @@ impl AgentSession {
             api_key,
             provider_id: target.provider_id.clone(),
             provider_name: target.provider_name.clone(),
-            provider_source: target.provider_source.clone(),
-            base_url_source: target.base_url_source.clone(),
+            provider_source,
+            base_url_source,
             model_source,
+            role: role_name,
             api: target.api,
             approval: options.approval,
             trusted,
@@ -556,6 +616,8 @@ impl AgentSession {
             max_retries,
             retry_base_ms,
             max_output_tokens,
+            temperature,
+            forced_final,
             context_tokens,
             context_budget_chars,
             total_prompt_tokens: used_prompt,
@@ -570,6 +632,7 @@ impl AgentSession {
             ended: false,
             skipped_hook_note: false,
             tool_call_counter: 0,
+            lock_path: Some(lock_path),
         };
         if !config_warnings.is_empty() {
             let _ = memory::log_event(
@@ -583,6 +646,7 @@ impl AgentSession {
             &session.session_id,
             json!({
                 "type": "runtime_config",
+                "role": session.role,
                 "provider": session.provider_id,
                 "provider_source": session.provider_source,
                 "base_url": session.base_url,
@@ -662,6 +726,9 @@ impl AgentSession {
             }
         }
         memory::log_session_end(&self.paths, &self.session_id, reason);
+        if let Some(lock) = self.lock_path.take() {
+            memory::release_session_lock(&lock);
+        }
         self.ended = true;
     }
 
@@ -884,7 +951,7 @@ impl AgentSession {
         budget_note: Option<&str>,
     ) -> Result<ModelReply, CompleteError> {
         let tool_defs = if include_tools {
-            tools::tool_definitions()
+            tools::tool_definitions_for(&self.paths).map_err(CompleteError::Other)?
         } else {
             Vec::new()
         };
@@ -899,6 +966,7 @@ impl AgentSession {
             },
             budget_note,
             max_tokens: self.max_output_tokens,
+            temperature: self.temperature,
             stream: self.stream,
         };
         let provider = provider::provider_for(self.api);
@@ -1166,14 +1234,18 @@ impl AgentSession {
                 return (msg, true);
             }
         }
-        let ctx = tools::ToolContext {
-            paths: self.paths.clone(),
-            approval: self.approval,
-            trusted: self.trusted,
-            session_id: self.session_id.clone(),
-            sandbox: self.sandbox.clone(),
+        let mut result = if name == "delegate" {
+            self.run_delegate(&args)
+        } else {
+            let ctx = tools::ToolContext {
+                paths: self.paths.clone(),
+                approval: self.approval,
+                trusted: self.trusted,
+                session_id: self.session_id.clone(),
+                sandbox: self.sandbox.clone(),
+            };
+            tools::execute_tool(&ctx, name, &args)
         };
-        let mut result = tools::execute_tool(&ctx, name, &args);
         if let Some(items) = result.todo_items.take() {
             self.todos = items;
         }
@@ -1206,6 +1278,220 @@ impl AgentSession {
         let content = truncate_chars(&result.content, 20_000);
         print_tool_status(name, &content, result.is_error, self.quiet);
         (content, result.is_error)
+    }
+
+    fn run_delegate(&mut self, args: &Value) -> tools::ToolResult {
+        let task_text = match args.get("task").and_then(|v| v.as_str()) {
+            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+            _ => return tools::ToolResult::err("delegate requires a non-empty `task` string"),
+        };
+        let role = args
+            .get("role")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let max_steps = args
+            .get("max_steps")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(4)
+            .clamp(1, 16);
+        if self.approval == ApprovalMode::ReadOnly {
+            return tools::ToolResult::err("delegate is disabled in read-only mode");
+        }
+        if self.approval == ApprovalMode::Ask {
+            ui::warn("Approval required: delegate task to an isolated git worktree child agent");
+            println!(
+                "{}",
+                ui::dim(&format!(
+                    "role: {}\nmax_steps: {max_steps}\ntask: {}",
+                    role.as_deref().unwrap_or("(inherit)"),
+                    truncate_chars(&task_text, 1000)
+                ))
+            );
+            if !ui::confirm("Allow delegate to create a worktree and run a child agent?") {
+                return tools::ToolResult::err("User denied delegate task");
+            }
+        }
+        if !tasks::is_git_repo(&self.paths.root) {
+            return tools::ToolResult::err(
+                "delegate requires a git repository workspace (initialize git and commit before delegating)",
+            );
+        }
+        let title = task_text.lines().next().unwrap_or(&task_text);
+        let task = match tasks::add_task(
+            &self.paths,
+            title,
+            role.as_deref().unwrap_or(""),
+            &self.session_id,
+        ) {
+            Ok(t) => t,
+            Err(e) => return tools::ToolResult::err(format!("task board: {e}")),
+        };
+        let (wt, branch) = match tasks::create_worktree(&self.paths.root, &self.paths, &task.id) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tasks::update_task(
+                    &self.paths,
+                    &task.id,
+                    Some("failed"),
+                    None,
+                    Some(&format!("worktree creation failed: {e}")),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                return tools::ToolResult::err(format!("delegate worktree creation failed: {e}"));
+            }
+        };
+        let wt_s = wt.to_string_lossy().to_string();
+        let _ = tasks::update_task(
+            &self.paths,
+            &task.id,
+            Some("in_progress"),
+            role.as_deref(),
+            Some("child agent running in isolated worktree"),
+            Some(&wt_s),
+            Some(&branch),
+            None,
+            None,
+        );
+        let role_known = role
+            .as_ref()
+            .map(|r| self.config.roles.contains_key(r))
+            .unwrap_or(false);
+        let child_opts = AgentOptions {
+            model: if role_known {
+                None
+            } else {
+                Some(self.model.clone())
+            },
+            provider: if role_known {
+                None
+            } else {
+                Some(self.provider_id.clone())
+            },
+            role: role.clone(),
+            base_url: if role_known {
+                None
+            } else {
+                Some(self.base_url.clone())
+            },
+            api_key: self.api_key.clone(),
+            max_steps: Some(max_steps),
+            approval: self.approval,
+            session_id: None,
+            resume: false,
+            quiet: true,
+            timeout_secs: None,
+            stream: None,
+            max_retries: None,
+            retry_base_ms: None,
+            sandbox_mode: Some(self.sandbox.backend),
+            sandbox_network: Some(self.sandbox.network),
+            project: None,
+        };
+        let mut child = match AgentSession::new(&wt, self.config.clone(), child_opts) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tasks::update_task(
+                    &self.paths,
+                    &task.id,
+                    Some("failed"),
+                    None,
+                    Some(&format!("child session failed to start: {e}")),
+                    Some(&wt_s),
+                    Some(&branch),
+                    None,
+                    None,
+                );
+                return tools::ToolResult::err(format!(
+                    "delegate child session failed to start: {e} (worktree {wt_s} kept for inspection)"
+                ));
+            }
+        };
+        let child_sid = child.session_id.clone();
+        let outcome = child.send(&task_text);
+        child.finish(if outcome.is_ok() {
+            "task-complete"
+        } else {
+            "task-error"
+        });
+        match outcome {
+            Err(e) => {
+                let _ = tasks::update_task(
+                    &self.paths,
+                    &task.id,
+                    Some("failed"),
+                    None,
+                    Some(&format!("child session error: {e}")),
+                    Some(&wt_s),
+                    Some(&branch),
+                    Some(&child_sid),
+                    None,
+                );
+                tools::ToolResult::err(format!(
+                    "Delegated task {} failed in worktree {} (branch {branch}, session {child_sid}): {e}. Parent workspace untouched; worktree kept for inspection.",
+                    task.id, wt_s
+                ))
+            }
+            Ok(outcome) => {
+                let changed = tasks::worktree_changed_files(&wt);
+                match tasks::commit_worktree(&wt, &format!("uh task {}: {}", task.id, title)) {
+                    Err(e) => {
+                        let _ = tasks::update_task(
+                            &self.paths,
+                            &task.id,
+                            Some("failed"),
+                            None,
+                            Some(&format!("commit failed: {e}")),
+                            Some(&wt_s),
+                            Some(&branch),
+                            Some(&child_sid),
+                            Some(&outcome.text),
+                        );
+                        tools::ToolResult::err(format!(
+                            "Delegated task {} finished but committing worktree changes failed: {e} (worktree {wt_s} kept)",
+                            task.id
+                        ))
+                    }
+                    Ok(committed) => {
+                        let _ = tasks::update_task(
+                            &self.paths,
+                            &task.id,
+                            Some("done"),
+                            None,
+                            Some("completed in worktree; awaiting parent review/merge"),
+                            Some(&wt_s),
+                            Some(&branch),
+                            Some(&child_sid),
+                            Some(&outcome.text),
+                        );
+                        let files = if changed.is_empty() {
+                            "(no workspace file changes)".to_string()
+                        } else {
+                            changed.join(", ")
+                        };
+                        tools::ToolResult::ok(format!(
+                            "Delegated task {} completed.\nWorktree: {} (branch {})\nChild session: {}\nSteps: {} · tool calls: {} · tokens: {}\nCommitted: {}\nChanged files: {}\nSummary: {}\n\nParent workspace was NOT modified. Review the worktree/changes, then merge with `uh tasks merge {}` (the merge gate refuses on conflicts and keeps the parent intact).",
+                            task.id,
+                            wt_s,
+                            branch,
+                            child_sid,
+                            outcome.steps,
+                            outcome.tool_calls,
+                            outcome.total_tokens,
+                            if committed { "yes" } else { "no changes" },
+                            files,
+                            truncate_chars(&outcome.text, 2000),
+                            task.id
+                        ))
+                        .mutated()
+                    }
+                }
+            }
+        }
     }
 
     /// Send one user message and run the complete tool loop for it.
@@ -1299,7 +1585,16 @@ impl AgentSession {
             }
         }
 
-        // Step budget exhausted: ask once for a plain final answer with no tools.
+        // Step budget exhausted: ask once for a plain final answer with no tools
+        // (unless loop policy disabled forced_final).
+        if !self.forced_final {
+            let msg = format!(
+                "Step budget exhausted after {} step(s) and forced_final is disabled by loop policy; stopping without a final model call.",
+                self.max_steps
+            );
+            self.log_internal(json!({"type": "error", "error": msg}));
+            return Err(msg);
+        }
         self.compact_if_needed();
         let note = "Tool/step budget reached. Do not call more tools. Answer now using the conversation and tool results above. Report exactly what was done and verified, and what remains unresolved. Never claim actions that were not performed.";
         match self.complete_with_recovery(false, Some(note)) {
@@ -1343,6 +1638,14 @@ impl AgentSession {
                 self.log_internal(json!({"type": "error", "error": msg}));
                 Err(msg)
             }
+        }
+    }
+}
+
+impl Drop for AgentSession {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock_path.take() {
+            memory::release_session_lock(&lock);
         }
     }
 }
@@ -1649,6 +1952,29 @@ mod tests {
                 .iter()
                 .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("compaction"))
         );
+    }
+
+    #[test]
+    fn session_lock_blocks_concurrent_resume_until_finished() {
+        let (_tmp, root) = setup_workspace();
+        let mut first = AgentSession::new(
+            &root,
+            Config::default(),
+            base_options("http://127.0.0.1:9/v1"),
+        )
+        .unwrap();
+        let id = first.session_id.clone();
+        let mut opts = base_options("http://127.0.0.1:9/v1");
+        opts.resume = true;
+        opts.session_id = Some(id.clone());
+        let err = AgentSession::new(&root, Config::default(), opts.clone())
+            .err()
+            .expect("second resume must be locked");
+        assert!(err.contains("already locked"), "{err}");
+        first.finish("exit");
+        let mut second = AgentSession::new(&root, Config::default(), opts).unwrap();
+        assert!(second.resumed);
+        second.finish("exit");
     }
 
     #[test]

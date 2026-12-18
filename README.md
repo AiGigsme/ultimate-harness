@@ -136,11 +136,20 @@ key. Keys are never written to config, memory, logs, or output.
 | `uh status [--json]` | Effective provider/model/endpoint provenance, context window, sandbox policy, trust, stack, counts, latest session |
 | `uh doctor [--json]` | Audit config, git/curl, detection, provider/endpoint reachability and model choice, sandbox backend/policy, trust, memory, plays, hooks |
 | `uh trace [session\|latest] [--limit N] [--json]` | List sessions or inspect a session event trace |
+| `uh tasks [list\|show\|add\|set\|merge] [--json]` | Durable campaign board (`.harness/tasks.jsonl`) and worktree merge gate |
+| `uh memory edit <id> <text>` / `forget <id>` | Edit or remove a saved project fact |
+| `uh restore [--list] [--session ID] [--yes] <file>` | List or restore pre-edit file checkpoints |
+| `uh gc [--days N] [--dry-run] [--yes] [--json]` | Apply session/checkpoint retention policy |
+| `uh completions <bash\|zsh\|fish>` | Print a shell completion script |
 | `uh update [--check] [--apply] [--force] [--json]` | Check GitHub releases; `--apply` downloads, verifies SHA-256, atomically replaces the binary |
 | `uh help` / `uh version` | Help / version |
 
 Common options: `--workspace <path>` / `-C <path>`, `--yes/-y`, `--read-only`, `--quiet`,
-`--provider`, `--model`, `--base-url`, `--stream`, `--sandbox`, `--sandbox-network`, `--help/-h`.
+`--provider`, `--model`, `--role`, `--base-url`, `--stream`, `--sandbox`, `--sandbox-network`,
+`--no-init`, `--allow-home`, `--help/-h`. Global flags may precede the subcommand
+(`uh --workspace X understand`). `uh init`/`launch` refuse auto-scaffolding in `/` or `$HOME` unless
+the workspace is explicit or `--allow-home`/`--no-init` is used. Supported platforms: macOS and
+Linux (Unix-like, `sh`-based); Windows is not supported.
 
 ### Interactive REPL
 
@@ -506,9 +515,34 @@ Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
   "max_retries": 2,
   "stream": false,
   "prices": {},
-  "sandbox": { "mode": "auto", "network": false, "writable": ["."], "image": "ubuntu:24.04" }
+  "sandbox": { "mode": "auto", "network": false, "writable": ["."], "image": "ubuntu:24.04" },
+  "forced_final": true,
+  "temperature": 0.2,
+  "timeout_secs": 180,
+  "retention_days": 30,
+  "roles": {}
 }
 ```
+
+**Customization (v0.3.0):** optional `.harness/prompts/system.md` appends custom system instructions;
+`.harness/tools.json` defines project command tools exposed as `custom_<name>` (`name`, `description`,
+`command` with shell-quoted `{{arg}}` placeholders, optional `input_schema`, `timeout_secs`,
+workspace-relative `cwd`; malformed manifests are rejected before any model call; execution is
+sandboxed and approval-gated, with `--read-only` denying and untrusted `auto` consent explicit).
+`roles` maps `plan`/`edit`/`review` to `{provider, model, base_url, max_steps}` (trusted config only;
+`--role` selects one; repair/review plays default to `edit`/`review`). `forced_final`, `temperature`,
+and `timeout_secs` control loop policy; `retention_days` feeds `uh gc`.
+Custom tools, prompts, roles, and loop policy are extensions — zero-config defaults are unchanged.
+
+**Orchestration (v0.3.0):** `delegate` spawns a child agent session in an isolated git
+worktree/branch (`uh/<task-id>`) with its own step budget and role routing, auto-commits workspace
+changes excluding `.harness`/`HARNESS.md`/`AGENTS.md`, records evidence on `.harness/tasks.jsonl`,
+and leaves the parent untouched. Review with `uh tasks show <id>` then merge through the gate
+`uh tasks merge <id>`: refuses on uncommitted parent changes outside `.harness`, aborts on conflict
+leaving the parent intact and keeping the worktree/branch for review, and cleans worktree+branch on
+success. `uh restore` recovers pre-edit backups; `uh gc` removes sessions/checkpoints older than the
+retention window; session locks prevent concurrent resume of the same session; read-before-edit
+base-hash checks refuse stale or unread file edits.
 
 `provider: ""`/`model: ""` mean infer from base URL/selection and auto-detect from the endpoint
 (preferring coding-capable installed models and skipping embeddings). Precedence is documented in
@@ -547,27 +581,16 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Version `0.2.0` — P1 delivery on top of the 0.1.1 safety hotfix (see [`AIB.md`](AIB.md) P0/P1). Adds
-the provider seam + 13 built-in profiles + native Anthropic adapter + `uh providers`/`uh model`,
-per-call usage/cost tracing, bounded 429/5xx/transport retries, token-aware context budgeting and
-overflow recovery, SSE streaming accumulation, an OS-level sandbox layer (`sandbox-exec` / `bwrap` /
-`docker` / explicit `none`) across tools, build/test/lint, play command steps, and hooks, plus the
-offline `uh eval` suite (9 scenarios / 52 checks) and a Terminal-Bench/Harbor adapter recipe.
-Verified locally on macOS (arm64) with Rust 1.100.1: 68 unit tests + 19 end-to-end CLI tests (87
-total) passing, `uh eval --json` 9/9 scenarios (52/52 checks), Clippy clean with `-D warnings`,
-`cargo fmt --check` clean, and live checks against Ollama `gpt-oss:20b`:
-`providers` listed 13 profiles, `doctor` passed provider/endpoint/model/sandbox checks with
-`sandbox-exec (network denied)` active, and `uh launch ... --read-only` made a real `read_file` tool
-call and answered in 9.15s while logging 5,652 total tokens across two `model_call` events
-(`uh status --json` showed provider `ollama`, 32,768-token window, sandbox `sandbox-exec`); source
-hash stayed unchanged and no `target/` directory was created. 0.1.1 live read_file/resume/`test
---fix` evidence also remains applicable. The native Anthropic adapter is covered by scripted
-OpenAI/Anthropic-format tests and request-shape tests (no live Anthropic key was available); Docker
-and Linux bubblewrap sandbox wrappers are unit-tested, with live enforcement verified on macOS
-`sandbox-exec` and CI set up to probe Linux `bwrap`. The GitHub release/self-update apply path is
-unit-tested for version/asset/checksum logic but has not been exercised against a published release
-yet (no release exists for the default repo).
-
+Version `0.3.0` — P2 delivery completes the AIB (see [`AIB.md`](AIB.md) P0/P1/P2). Adds configurable
+prompts/custom tools/loop policy, trusted role routing, durable task board + isolated worktree
+`delegate` with merge gate, memory editing/forgetting, log secret redaction, session locks,
+read-before-edit base hashes, checkpoint restore, `uh gc` retention, global flag reordering,
+completions, HOME/root init guard, `--no-init`, and release engineering (see [`CHANGELOG.md`](CHANGELOG.md)).
+Verified locally on macOS (arm64) with Rust 1.100.1: 79 unit tests + 23 end-to-end CLI tests (102
+total) passing, Clippy clean with `-D warnings`, `cargo fmt --check` clean, and offline eval suite;
+0.2.0 live Ollama `gpt-oss:20b` evidence remains applicable (real read_file tool use, token trace,
+sandbox active, provider/status/doctor). GitHub release assets and live self-update apply are
+recorded in the AIB P2-4 evidence.
 ## License
 
 MIT

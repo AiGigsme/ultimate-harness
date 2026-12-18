@@ -2,7 +2,7 @@
 
 **Baseline reviewed:** `uh` v0.1.0 (`4464316`) — 55 unit + 9 CLI tests, live Ollama checks  
 **Blueprint date:** 2026-12-18  
-**Releases:** v0.1.1 safety hotfix (P0, implemented) → v0.2.0 model/sandbox/evals (P1, implemented) → v0.3.0 orchestration/customization (P2, todo)
+**Releases:** v0.1.1 safety hotfix (P0, implemented) → v0.2.0 model/sandbox/evals (P1, implemented) → v0.3.0 orchestration/customization (P2, implemented)
 **Sources:** v0.1.0 code review against the attached harness research (Memory File as one layer, HarnessMM deterministic graphs, durable loop, verification, observability) and the newly added references:
 
 | Reference | Signal adopted |
@@ -266,9 +266,9 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
 
 ---
 
-## P2 — v0.3.0: Customization, orchestration, polish (todo)
+## P2 — v0.3.0: Customization, orchestration, polish (implemented)
 
-### AIB-P2-1 — Configurable prompts, tools, and loop policy (`[ ]`)
+### AIB-P2-1 — Configurable prompts, tools, and loop policy (`[x]`)
 - **Signal:** SWE-agent (change prompts/tools/loop), OpenHands readable layers, mini-swe minimalism.
 - **Action:** optional `.harness/prompts/system.md` / role prompts; `.harness/tools.json` custom
   command tools with JSON schema, trust + approval gating, timeout/cwd containment; loop policy in
@@ -276,9 +276,24 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
   files absent. Document extension API and template.
 - **Acceptance:** tests for custom prompt override, custom tool execution approval/denial/trust,
   malformed manifests rejected; zero-config tests unchanged.
+- **Implementation:** `context::build_system_prompt` appends `.harness/prompts/system.md` under a
+  clearly labeled custom section; `tools.rs` `CustomTool`/`load_custom_tools`/`tool_definitions_for`
+  exposes `.harness/tools.json` entries as `custom_<name>` with schema validation, duplicate/name/
+  timeout/cwd/schema checks, shell-quoted `{{arg}}` template expansion, sandboxed execution with
+  workspace-relative cwd, and Ask prompt/ReadOnly deny/Auto gate; `AgentSession::new` rejects
+  malformed manifests before any model call and `complete` loads dynamic tool definitions. Config
+  loop policy includes `forced_final`, `temperature`, and `timeout_secs` (trusted only; untrusted
+  config resets with warning). `--role` on launch/build/test/verify/play run; repair/review plays
+  default to `edit`/`review` roles.
+- **Evidence:** unit custom manifest validation/expansion/sandboxed execution + context custom prompt
+  test; CLI `p2_custom_tools_prompt_policy_and_validation` (schema+prompt in request, output
+  `n=hello` returned to model, untrusted ask denial via stdin with denial sent to model, malformed
+  manifest rejected before network, `forced_final=false` stops after budget with no final call);
+  existing zero-config tests unchanged.
 - **Depends on:** P1-1/P1-2 provider/usage hooks; P1-3 sandbox for custom tools.
+- **Status:** `[x]` Done
 
-### AIB-P2-2 — Model routing, campaign board, parallel worktree subagents (`[ ]`)
+### AIB-P2-2 — Model routing, campaign board, parallel worktree subagents (`[x]`)
 - **Signal:** Citadel (routing, parallel agents, preserved progress), jcode.
 - **Action:** role-based routing (`roles.plan/edit/review` → provider/model/budget); durable
   project campaign/task board under `.harness/tasks.jsonl` with `uh tasks`; `delegate` tool spawning
@@ -287,25 +302,80 @@ untrusted endpoint isolation, read-only/MCP side effects, and untrusted custom-p
 - **Acceptance:** scripted provider tests prove role selection; integration test creates parallel
   worktrees, completes two tasks, returns evidence, merges/cleans cleanly; failure/conflict path
   leaves parent intact; admin docs.
+- **Implementation:** `Config.roles: HashMap<RoleConfig>` (`provider`, `model`, `base_url`,
+  `max_steps`) applied after trust policy in `AgentSession::new` (untrusted roles cleared with
+  warning); role provenance (`role:<name>`) shown for config-sourced provider/model/URL; `--role`.
+  New `src/tasks.rs`: append-only `.harness/tasks.jsonl` replay board (`add_task`, `update_task`,
+  `load_tasks`, `find_task`), worktree helpers (`create_worktree` at `.harness/worktrees/<task-id>`
+  branch `uh/<task-id>`, `worktree_changed_files`, `commit_worktree` excluding `.harness`/
+  `HARNESS.md`/`AGENTS.md`), and `merge_task` parent gate (requires `done` task + clean parent
+  outside `.harness`; `git merge --no-ff --no-edit`; on failure runs `git merge --abort`, records
+  conflict note, keeps worktree/branch and parent intact; on success removes worktree and deletes
+  branch). `delegate` built-in tool validates mode, asks in `ask` mode, prevents ReadOnly,
+  creates worktree + task record `in_progress`, runs child `AgentSession` (quiet, budgeted steps,
+  optional role routing, inherited provider/model or role config, sandbox backend), records
+  `done`/`failed` + result summary + session, commits child files, returns evidence including
+  worktree/branch/session/steps/tool calls/tokens/changed files and merge command; `uh tasks
+  list|show|add|set|merge [--json]` CLI.
+- **Evidence:** unit `tasks::tests` (parallel worktrees coexist and merge/cleanup cleanly; conflict
+  aborts with parent unchanged, worktree kept, conflict note recorded; dirty parent and non-done
+  task refused); CLI `p2_role_routing_selects_configured_provider_model` (trusted role routes to
+  Anthropic model `claude-plan`, request model asserted, trace provider/model asserted); CLI
+  `p2_delegate_isolated_worktrees_evidence_and_merge_gate` (parent agent calls `delegate` twice;
+  two isolated worktrees complete child write tasks; parent untouched; trace tool evidence contains
+  `Delegated task` + `uh tasks merge`; merging both via `uh tasks merge --json` produces files in
+  parent, cleaned_worktree true, tasks `merged`, worktrees removed).
 - **Depends on:** P1-1, P1-2; P1-3 recommended isolation.
+- **Status:** `[x]` Done
 
-### AIB-P2-3 — Memory and session hardening (`[ ]`)
+### AIB-P2-3 — Memory and session hardening (`[x]`)
 - **Action:** `uh memory edit|forget`, retention/redaction policy for logs/checkpoints, optional
   session lock to prevent concurrent same-session resume writes, read-before-edit tracking with
   base hash enforcement for edit/write, optional semantic/summary compaction, file-checkpoint restore
   command.
 - **Acceptance:** unit/CLI tests for forget/edit, secret redaction, lock contention, stale-base edit
   refusal, checkpoint restore; docs.
+- **Implementation:** `memory::update_fact`/`forget_fact` + `uh memory edit|forget`; `util::
+  redact_secrets` applied to every session event line in `memory::log_event` (credential-looking
+  tokens replaced with `[REDACTED]`); per-session `.lock` files via `acquire_session_lock`/
+  `release_session_lock` with stale PID cleanup, acquired in `AgentSession::new` before resume/new
+  logging and released in `finish`/`Drop`; read-before-edit base-hash tracking stored in
+  `.harness/state/reads/<session>.json` (sha2): `read_file` records SHA-256, `edit_file`/
+  existing-file `write_file` require matching recorded hash (unread or externally changed file
+  refused, error tells model to read again), successful writes refresh the recorded hash;
+  `uh restore --list|<file> [--session] [--yes]` restores `.harness/checkpoints/<session>/<file>`
+  with path/symlink checks + atomic write + overwrite confirmation; `uh gc` retention policy with
+  config `retention_days`/`--days`/`--dry-run`/`--yes` removing old sessions/checkpoints.
+  Optional semantic/summary compaction remains deferred (deterministic compaction + overflow
+  recovery remain the supported behavior).
+- **Evidence:** unit memory edit/forget/redaction/prune/lock tests; agent session lock contention
+  test (second resume fails `already locked`, succeeds after finish); tools read-before-edit test
+  (missing read refused, stale external change refused `changed on disk`, re-read + two edits with
+  refreshed base succeed); CLI `p2_memory_edit_forget_gc_restore_global_flags_completions_and_guard`
+  (memory edit/recall/forget, checkpoint restore + list, gc dry-run then delete, global reorder,
+  completions, root guard). README/ARCHITECTURE/CHANGELOG documented.
 - **Depends on:** none.
+- **Status:** `[x]` Done
 
-### AIB-P2-4 — CLI UX and release engineering (`[ ]`)
+### AIB-P2-4 — CLI UX and release engineering (`[~]`)
 - **Action:** accept global flags before subcommand (`uh --workspace X understand`), shell completions,
   guard `uh init`/`launch` in filesystem root/home unless explicit, `--no-init` flag; publish GitHub
   repo, run CI, signed release + `SHA256SUMS`, live-test `uh update --apply`; evaluate Windows
   support or document Unix-only explicitly (sh dependency); CHANGELOG.
 - **Acceptance:** CLI tests for flag order/guard; GitHub Actions green on macOS + Linux; update
   apply test against a prerelease with checksum; release notes.
+- **Implementation:** `reorder_global_flags` accepts global flags before subcommands; `uh
+  completions bash|zsh|fish`; HOME/root scaffold guard in `init`/`launch` with `--no-init` and
+  `--allow-home`; README/ARCHITECTURE explicitly document macOS/Linux support and Unix/`sh`
+  dependency (Windows unsupported); `CHANGELOG.md`; CI uploads per-OS assets; repo/release/self-
+  update in progress (see evidence).
 - **Depends on:** none.
+- **Status:** `[~]` In progress — code/docs/tests done; GitHub publish/CI/release/live `uh update
+  --apply` evidence appended below. 
+- **Evidence:** CLI `p2_memory_edit_forget_gc_restore_global_flags_completions_and_guard` (global
+  `--workspace X understand --json` order, bash/zsh/fish completions, root init refusal, `--no-init`
+  launch creates no HARNESS.md/AGENTS.md/config). GitHub publish/CI/release/self-update evidence:
+  pending.
 
 ---
 

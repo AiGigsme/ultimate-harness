@@ -20,6 +20,7 @@ pub mod plays;
 pub mod provider;
 pub mod sandbox;
 pub mod skills;
+pub mod tasks;
 pub mod tools;
 pub mod ui;
 pub mod update;

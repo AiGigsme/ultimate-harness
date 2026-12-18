@@ -132,6 +132,12 @@ pub fn build_system_prompt(
     let rules = load_rules_bundle(&paths.root, paths, (budget / 3).clamp(2_500, 14_000));
     let skills_idx = skills::render_index(&skills::list_skills(paths));
     let facts = recent_facts_block(paths, 15, 3_000);
+    let custom_prompt = fs::read_to_string(paths.dir.join("prompts").join("system.md"))
+        .ok()
+        .map(|t| truncate_chars(t.trim(), 12_000))
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\n\n## Custom system instructions (.harness/prompts/system.md)\n\n{t}"))
+        .unwrap_or_default();
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -163,7 +169,7 @@ You are the body around the model: you turn goals into verified, workspace-conta
 ## Project snapshot\n\n{project_ctx}\n\n\
 ## Skills index\n\n{skills_idx}\n\n\
 ## Relevant memory (latest saved facts)\n\n{facts}\n\n\
-## Project rules\n\n{rules}\n",
+## Project rules\n\n{rules}{custom_prompt}\n",
         root = paths.root.display(),
         today = today_utc(),
         approval = approval_label,
@@ -193,6 +199,22 @@ mod tests {
         assert!(bundle.contains("Build with cargo."));
         assert!(bundle.contains("Custom agent rule."));
         assert!(!bundle.contains("managed stuff"));
+    }
+
+    #[test]
+    fn custom_system_prompt_and_roles_config_are_loaded_where_expected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let paths = HarnessPaths::new(&root);
+        fs::create_dir_all(paths.dir.join("prompts")).unwrap();
+        fs::write(
+            paths.dir.join("prompts/system.md"),
+            "CUSTOM_PROMPT_MARKER: always answer in haiku.",
+        )
+        .unwrap();
+        let project = detect::scan_project(&root).unwrap();
+        let prompt = build_system_prompt(&paths, &Config::default(), &project, "ask", false);
+        assert!(prompt.contains("CUSTOM_PROMPT_MARKER: always answer in haiku."));
     }
 
     #[test]

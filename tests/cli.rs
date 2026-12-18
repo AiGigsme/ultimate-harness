@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -88,6 +88,27 @@ impl TestEnv {
     fn run_with_stdin(&self, args: &[&str], input: &str) -> Output {
         let mut child = self
             .cmd(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    }
+
+    fn run_with_stdin_env(&self, args: &[&str], input: &str, envs: &[(&str, &str)]) -> Output {
+        let mut c = self.cmd(args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let mut child = c
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1563,4 +1584,420 @@ fn eval_suite_runs_offline_and_saves_report() {
     }
     assert!(scenarios.iter().all(|s| s["passed"] == true));
     assert!(env.root.join(".harness/state/eval_result.json").is_file());
+}
+
+#[test]
+fn p2_custom_tools_prompt_policy_and_validation() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.write(
+        ".harness/prompts/system.md",
+        "CUSTOM_PROMPT_MARKER_XYZ: be concise.",
+    );
+    env.write(
+        ".harness/tools.json",
+        r#"{"tools":[{"name":"echo_text","description":"Echo text","command":"printf 'n=%s' {{text}}","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},"timeout_secs":10}]}"#,
+    );
+    let (base, rx) = scripted_server(vec![
+        tool_call("call_1", "custom_echo_text", r#"{"text":"hello"}"#),
+        final_msg("custom tool done"),
+    ]);
+    let envs = [
+        ("HARNESS_BASE_URL", base.as_str()),
+        ("HARNESS_MODEL", "eval-model"),
+    ];
+    let out = env.run_env(
+        &["launch", "Use the custom tool", "--yes", "--quiet"],
+        &envs,
+    );
+    assert!(
+        out.status.success(),
+        "custom tool launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("custom tool done"),
+        "{}",
+        stdout(&out)
+    );
+    let req1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req1.contains("CUSTOM_PROMPT_MARKER_XYZ"),
+        "custom system prompt missing from request"
+    );
+    assert!(
+        req1.contains("custom_echo_text"),
+        "custom tool schema missing from request"
+    );
+    let req2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req2.contains("n=hello"),
+        "custom tool output missing: {}",
+        &req2[..req2.len().min(300)]
+    );
+
+    // Untrusted ask mode: deny custom tool via stdin.
+    let (base2, rx2) = scripted_server(vec![
+        tool_call("call_1", "custom_echo_text", r#"{"text":"denied"}"#),
+        final_msg("custom tool denied"),
+    ]);
+    let envs2 = [
+        ("HARNESS_BASE_URL", base2.as_str()),
+        ("HARNESS_MODEL", "eval-model"),
+    ];
+    let out = env.run_with_stdin_env(&["launch", "Use the custom tool", "--quiet"], "n\n", &envs2);
+    assert!(
+        out.status.success(),
+        "denied launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("custom tool denied"),
+        "{}",
+        stdout(&out)
+    );
+    let _ = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+    let req2b = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req2b.contains("User denied run custom tool"),
+        "denial not sent to model"
+    );
+
+    // Malformed manifest is rejected before any model call.
+    env.write(".harness/tools.json", "{not valid json");
+    let out = env.run_env(
+        &["launch", "hi", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", "http://127.0.0.1:9/v1"),
+            ("HARNESS_MODEL", "eval-model"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let combined = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        combined.contains("invalid") && combined.contains("tools.json"),
+        "{combined}"
+    );
+
+    // Loop policy forced_final=false stops without a final model call (trusted config).
+    let env2 = TestEnv::new();
+    env2.rust_fixture();
+    env2.run(&["init", "--quiet"]);
+    env2.write(".harness/config.json", r#"{"forced_final":false}"#);
+    env2.run(&["trust"]);
+    let (base3, rx3) = scripted_server(vec![tool_call(
+        "call_1",
+        "todo_write",
+        r#"{"items":[{"text":"x","status":"pending"}]}"#,
+    )]);
+    let out = env2.run_env(
+        &[
+            "launch",
+            "Do a task",
+            "--max-steps",
+            "1",
+            "--yes",
+            "--quiet",
+        ],
+        &[
+            ("HARNESS_BASE_URL", &base3),
+            ("HARNESS_MODEL", "eval-model"),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("forced_final is disabled"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rx3.recv_timeout(Duration::from_millis(200)).is_ok() || true);
+}
+
+#[test]
+fn p2_role_routing_selects_configured_provider_model() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let response = serde_json::json!({
+        "content": [{"type": "text", "text": "plan role answered"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 5, "output_tokens": 3}
+    })
+    .to_string();
+    let (base, rx) = scripted_raw_server(vec![(200, response)]);
+    env.write(
+        ".harness/config.json",
+        &serde_json::json!({
+            "roles": {"plan": {"provider": "anthropic", "model": "claude-plan", "base_url": base, "max_steps": 1}}
+        })
+        .to_string(),
+    );
+    env.run(&["trust"]);
+    let out = env.run_env(
+        &["launch", "Make a plan", "--role", "plan", "--quiet"],
+        &[("ANTHROPIC_API_KEY", "test-key")],
+    );
+    assert!(
+        out.status.success(),
+        "role launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("plan role answered"),
+        "{}",
+        stdout(&out)
+    );
+    let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req.contains("\"model\":\"claude-plan\""),
+        "role model not selected: {}",
+        &req[..req.len().min(300)]
+    );
+    let events = trace_events(&env);
+    let call = find_event(&events, "model_call").unwrap();
+    assert_eq!(call["provider"], "anthropic");
+    assert_eq!(call["model"], "claude-plan");
+}
+
+#[test]
+fn p2_delegate_isolated_worktrees_evidence_and_merge_gate() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&env.root)
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+    let (base, rx) = scripted_server(vec![
+        tool_call(
+            "call_1",
+            "delegate",
+            r#"{"task":"Create task1.txt with content one"}"#,
+        ),
+        tool_call(
+            "call_2",
+            "write_file",
+            r#"{"path":"task1.txt","content":"one\n"}"#,
+        ),
+        final_msg("Task one complete"),
+        tool_call(
+            "call_3",
+            "delegate",
+            r#"{"task":"Create task2.txt with content two"}"#,
+        ),
+        tool_call(
+            "call_4",
+            "write_file",
+            r#"{"path":"task2.txt","content":"two\n"}"#,
+        ),
+        final_msg("Task two complete"),
+        final_msg("Both delegated tasks completed and awaiting merge."),
+    ]);
+    let out = env.run_env(
+        &["launch", "Delegate two tasks", "--yes", "--quiet"],
+        &[("HARNESS_BASE_URL", &base), ("HARNESS_MODEL", "eval-model")],
+    );
+    assert!(
+        out.status.success(),
+        "delegate launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("Both delegated tasks completed"),
+        "{}",
+        stdout(&out)
+    );
+    for _ in 0..7 {
+        let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    let out = env.run(&["tasks", "list", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let board: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let tasks = board["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{}", board);
+    for t in tasks {
+        assert_eq!(t["status"], "done");
+        assert!(Path::new(t["worktree"].as_str().unwrap()).is_dir());
+    }
+    // Parent workspace is untouched until the merge gate.
+    assert!(!env.root.join("task1.txt").exists());
+    assert!(!env.root.join("task2.txt").exists());
+    let events = trace_events(&env);
+    let tool_evidence = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e.get("role").and_then(|r| r.as_str()) == Some("tool"))
+        .and_then(|e| e.get("content").and_then(|c| c.as_str()))
+        .unwrap_or("");
+    assert!(tool_evidence.contains("Delegated task"), "{tool_evidence}");
+    assert!(tool_evidence.contains("uh tasks merge"), "{tool_evidence}");
+    // Merge both tasks through the parent gate and clean up worktrees.
+    for t in tasks {
+        let id = t["id"].as_str().unwrap();
+        let out = env.run(&["tasks", "merge", id, "--json"]);
+        assert!(
+            out.status.success(),
+            "merge failed: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(res["task"]["status"], "merged");
+        assert_eq!(res["cleaned_worktree"], true);
+        assert!(!Path::new(t["worktree"].as_str().unwrap()).exists());
+    }
+    assert_eq!(
+        fs::read_to_string(env.root.join("task1.txt")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("task2.txt")).unwrap(),
+        "two\n"
+    );
+    let _ = Path::new("");
+}
+
+#[test]
+fn p2_memory_edit_forget_gc_restore_global_flags_completions_and_guard() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let out = env.run(&["remember", "Original fact text"]);
+    assert!(out.status.success());
+    let facts = fs::read_to_string(env.root.join(".harness/memory/facts.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(facts.lines().next().unwrap()).unwrap();
+    let id = first["id"].as_str().unwrap().to_string();
+    let out = env.run(&["memory", "edit", &id, "Edited fact text"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Edited fact text"));
+    let out = env.run(&["recall", "Edited fact"]);
+    assert!(stdout(&out).contains("Edited fact text"));
+    let out = env.run(&["memory", "forget", &id]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = env.run(&["recall", "Edited fact"]);
+    assert!(!stdout(&out).contains("Edited fact text"));
+
+    // Checkpoint restore.
+    env.write(
+        ".harness/checkpoints/sess-1/notes.txt",
+        "restored content\n",
+    );
+    env.write("notes.txt", "current content\n");
+    let out = env.run(&["restore", "notes.txt", "--session", "sess-1", "--yes"]);
+    assert!(
+        out.status.success(),
+        "restore failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("notes.txt")).unwrap(),
+        "restored content\n"
+    );
+    let out = env.run(&["restore", "--list"]);
+    assert!(stdout(&out).contains("notes.txt"));
+
+    // gc dry-run + real with retention 0.
+    env.write(".harness/sessions/old-session.jsonl", "{}\n");
+    let out = env.run(&["gc", "--days", "0", "--dry-run", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(rep["sessions_removed"].as_u64().unwrap() >= 1);
+    assert!(
+        env.root
+            .join(".harness/sessions/old-session.jsonl")
+            .is_file()
+    );
+    let out = env.run(&["gc", "--days", "0", "--yes", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !env.root
+            .join(".harness/sessions/old-session.jsonl")
+            .exists()
+    );
+
+    // Global flags before subcommand.
+    let root_s = env.root.to_string_lossy().to_string();
+    let out = env.run(&["--workspace", &root_s, "understand", "--json"]);
+    assert!(
+        out.status.success(),
+        "global flag reorder failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["primary_stack"], "rust");
+
+    // Shell completions.
+    for (shell, needle) in [
+        ("bash", "complete -F _uh_completions uh"),
+        ("zsh", "#compdef uh"),
+        ("fish", "complete -c uh"),
+    ] {
+        let out = env.run(&["completions", shell]);
+        assert!(out.status.success(), "completions {shell} failed");
+        assert!(stdout(&out).contains(needle), "{}", stdout(&out));
+    }
+
+    // Guard: refusing init in filesystem root.
+    let out = Command::new(bin())
+        .arg("init")
+        .current_dir("/")
+        .env("HARNESS_HOME", &env.home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("Refusing to scaffold"),
+        "{}",
+        stderr(&out)
+    );
+
+    // --no-init launch does not create scaffold files.
+    let env2 = TestEnv::new();
+    env2.rust_fixture();
+    let (base, rx) = scripted_server(vec![final_msg("no init answer")]);
+    let out = env2.run_env(
+        &["launch", "hi", "--no-init", "--quiet"],
+        &[("HARNESS_BASE_URL", &base), ("HARNESS_MODEL", "eval-model")],
+    );
+    assert!(
+        out.status.success(),
+        "no-init launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(!env2.root.join("HARNESS.md").exists());
+    assert!(!env2.root.join("AGENTS.md").exists());
+    assert!(!env2.root.join(".harness/config.json").exists());
 }

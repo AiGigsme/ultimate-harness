@@ -532,3 +532,44 @@ are sandboxed even when invoked from another harness.
   `benchmarks/terminal-bench/`, and a full external benchmark run is not executed in CI.
 - Update `--apply` requires `curl`, `shasum`/`sha256sum` and a published release; it is unit-tested
   but not yet live-tested against a published GitHub release.
+
+## 14. v0.3.0 P2 addendum
+
+- **Customization:** `context::build_system_prompt` appends optional `.harness/prompts/system.md`.
+  `tools.rs` loads validated `.harness/tools.json` custom tools as `custom_<name>`; execution expands
+  `{{arg}}` placeholders with single-quote shell escaping, validates workspace-relative `cwd`,
+  uses the resolved sandbox, and goes through the Ask/ReadOnly/Auto approval gate. Malformed
+  manifests fail `AgentSession::new` before any model call. Loop policy fields `forced_final`,
+  `temperature`, `timeout_secs` are trust-gated config.
+- **Role routing:** trusted `Config.roles` maps role names to `{provider, model, base_url,
+  max_steps}`. `--role` selects one; config-sourced fields record `role:<name>` provenance; repair
+  and review plays default to `edit`/`review` roles. Untrusted roles are cleared with a warning.
+- **Campaign board + worktrees:** `src/tasks.rs` stores replayable task snapshots in
+  `.harness/tasks.jsonl` (`uh tasks list|show|add|set|merge`). `delegate` spawns a quiet child
+  `AgentSession` in `.harness/worktrees/<task-id>` on branch `uh/<task-id>`, records `in_progress` →
+  `done`/`failed` with evidence summary, commits child files excluding `.harness`/`HARNESS.md`/
+  `AGENTS.md`, and returns worktree/branch/session/steps/tokens/changed-files evidence. Parent
+  workspace stays untouched until `uh tasks merge <id>`, which refuses non-`done` tasks and dirty
+  parent trees (outside `.harness`), merges `--no-ff`, aborts on conflict leaving parent intact and
+  worktree kept, and cleans worktree+branch after clean merge.
+- **Hardening:** `uh memory edit|forget`; `util::redact_secrets` redacts credential-looking tokens
+  before session event lines are persisted; session `.lock` files with stale-PID cleanup prevent
+  concurrent resume writes and are released on finish/drop; read-before-edit requires a recorded
+  SHA-256 base hash in `.harness/state/reads/<session>.json` for existing-file writes/edits and
+  refuses stale bases; `sha2` is the only added runtime dependency. `uh restore` restores
+  pre-edit checkpoints; `uh gc` applies `retention_days`/`--days` to sessions/checkpoints.
+- **CLI/release:** global flags may precede subcommands; `uh completions bash|zsh|fish`; init/launch
+  guard `/` and `$HOME` unless explicit/`--no-init`/`--allow-home`; `CHANGELOG.md`; supported
+  platforms are macOS and Linux (Unix-like, `sh`-based), Windows not supported. CI builds/tests on
+  macOS+Linux, runs release `uh eval --json`, uploads per-OS artifacts; release assets
+  `uh-macos-aarch64`, `uh-linux-x86_64`, `SHA256SUMS` back the live-tested `uh update --apply`.
+
+### P2 verification evidence
+
+- Unit tests: **79**; end-to-end CLI tests: **23**; total **102**; `cargo fmt --check` and
+  `cargo clippy --all-targets -- -D warnings` clean; offline `uh eval` 9 scenarios / 52 checks.
+  Tests added for custom tools/manifests/prompts/loop policy, role routing, task worktrees
+  merge/conflict/dirty-parent, memory edit/forget/redaction/prune, session locks, read-before-edit,
+  checkpoint restore, global flag reorder, completions, and HOME/root guard.
+- Supported platforms are explicitly macOS and Linux; Windows is not supported (shell execution and
+  hooks rely on Unix `sh`/process-group semantics; CI covers macOS + Linux only).

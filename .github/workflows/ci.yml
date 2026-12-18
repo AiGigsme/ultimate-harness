@@ -41,3 +41,18 @@ jobs:
         run: ./target/release/uh --version && ./target/release/uh --help >/dev/null
       - name: Offline eval suite
         run: ./target/release/uh eval --json > eval-report.json && python3 -c "import json; r=json.load(open('eval-report.json')); print(f\"eval: {r['passed']}/{r['total']} scenarios, {r['checks_passed']}/{r['checks_total']} checks\"); assert r['ok']"
+      - name: Package release asset
+        shell: bash
+        run: |
+          OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          case "$OS" in darwin) OS=macos ;; linux) OS=linux ;; esac
+          ARCH="$(uname -m)"
+          case "$ARCH" in arm64) ARCH=aarch64 ;; x86_64) ARCH=x86_64 ;; esac
+          cp target/release/uh "uh-${OS}-${ARCH}"
+          shasum -a 256 "uh-${OS}-${ARCH}" > "uh-${OS}-${ARCH}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uh-${{ matrix.os }}
+          path: |
+            uh-*
+          if-no-files-found: error

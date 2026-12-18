@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -19,7 +20,7 @@ use crate::skills;
 use crate::ui;
 use crate::util::{
     head_tail_chars, rel_display, resolve_existing_dir, resolve_existing_file, resolve_for_write,
-    run_git, tail_chars, truncate_chars, write_atomic,
+    run_git, sha256_hex, tail_chars, truncate_chars, write_atomic,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +128,255 @@ pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomTool {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub command: String,
+    #[serde(default)]
+    pub input_schema: Option<Value>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CustomToolsFile {
+    #[serde(default)]
+    tools: Vec<CustomTool>,
+}
+
+fn validate_custom_tool(t: &CustomTool) -> Result<(), String> {
+    let name = t.name.trim();
+    if name.is_empty()
+        || name.len() > 40
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(format!(
+            "custom tool name `{}` must be 1-40 chars of lowercase ascii letters, digits, or `_`",
+            t.name
+        ));
+    }
+    if t.command.trim().is_empty() {
+        return Err(format!("custom tool `{name}` needs a non-empty `command`"));
+    }
+    if t.command.len() > 4000 {
+        return Err(format!(
+            "custom tool `{name}` command is too long (max 4000 chars)"
+        ));
+    }
+    if let Some(schema) = &t.input_schema {
+        if !schema.is_object() {
+            return Err(format!(
+                "custom tool `{name}` `input_schema` must be a JSON object"
+            ));
+        }
+    }
+    if let Some(timeout) = t.timeout_secs {
+        if timeout == 0 || timeout > 3600 {
+            return Err(format!(
+                "custom tool `{name}` timeout_secs must be 1..=3600"
+            ));
+        }
+    }
+    if let Some(cwd) = &t.cwd {
+        let p = Path::new(cwd);
+        if cwd.trim().is_empty() || p.is_absolute() {
+            return Err(format!(
+                "custom tool `{name}` cwd must be a workspace-relative path"
+            ));
+        }
+        if p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(format!(
+                "custom tool `{name}` cwd must stay inside the workspace"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Load and validate `.harness/tools.json` custom command tools. Missing file
+/// means no custom tools; malformed manifests are rejected with a clear error.
+pub fn load_custom_tools(paths: &HarnessPaths) -> Result<Vec<CustomTool>, String> {
+    let path = paths.dir.join("tools.json");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let file: CustomToolsFile =
+        serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    let mut seen = std::collections::HashSet::new();
+    for t in &file.tools {
+        validate_custom_tool(t)?;
+        let key = t.name.trim().to_string();
+        if !seen.insert(key.clone()) {
+            return Err(format!(
+                "duplicate custom tool `{key}` in .harness/tools.json"
+            ));
+        }
+    }
+    Ok(file.tools)
+}
+
+/// Built-in tool definitions plus custom tools from `.harness/tools.json`
+/// (exposed to the model as `custom_<name>`).
+pub fn tool_definitions_for(paths: &HarnessPaths) -> Result<Vec<ToolDefinition>, String> {
+    let mut defs = tool_definitions();
+    for t in load_custom_tools(paths)? {
+        let desc = if t.description.trim().is_empty() {
+            format!(
+                "Custom project tool `{}` that runs a sandboxed command.",
+                t.name
+            )
+        } else {
+            format!(
+                "{} (custom project tool; runs a sandboxed command with approval gating)",
+                t.description.trim()
+            )
+        };
+        defs.push(ToolDefinition {
+            name: format!("custom_{}", t.name),
+            description: desc,
+            input_schema: t.input_schema.clone().unwrap_or_else(
+                || json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            ),
+        });
+    }
+    Ok(defs)
+}
+
+fn shell_quote_arg(v: &str) -> String {
+    format!("'{}'", v.replace('\'', "'\\''"))
+}
+
+fn expand_custom_template(template: &str, args: &Value) -> Result<String, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "custom tool arguments must be a JSON object".to_string())?;
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    loop {
+        let Some(start) = rest.find("{{") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err(
+                "unclosed `{{...}}` placeholder in custom tool command template".to_string(),
+            );
+        };
+        let key = after[..end].trim();
+        if key.is_empty() {
+            return Err("empty `{{}}` placeholder in custom tool command template".to_string());
+        }
+        let Some(value) = obj.get(key) else {
+            return Err(format!(
+                "missing required argument `{key}` for custom tool command template"
+            ));
+        };
+        let raw = match value {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => {
+                return Err(format!(
+                    "argument `{key}` must be a string, number, or boolean to substitute into a command"
+                ));
+            }
+        };
+        out.push_str(&shell_quote_arg(&raw));
+        rest = &after[end + 2..];
+    }
+    Ok(out)
+}
+
+fn handle_custom_tool(ctx: &ToolContext, exposed_name: &str, args: &Value) -> ToolResult {
+    let raw_name = exposed_name.trim_start_matches("custom_");
+    let root_canon = match root_canon(ctx) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::err(e),
+    };
+    let tools = match load_custom_tools(&ctx.paths) {
+        Ok(t) => t,
+        Err(e) => return ToolResult::err(e),
+    };
+    let Some(tool) = tools.into_iter().find(|t| t.name == raw_name) else {
+        return ToolResult::err(format!(
+            "Unknown custom tool `{exposed_name}` (not in .harness/tools.json)"
+        ));
+    };
+    let expanded = match expand_custom_template(&tool.command, args) {
+        Ok(c) => c,
+        Err(e) => return ToolResult::err(e),
+    };
+    let mut full_command = expanded;
+    let mut cwd_desc = ".".to_string();
+    if let Some(cwd) = &tool.cwd {
+        match resolve_existing_dir(ctx.root(), &root_canon, cwd) {
+            Ok((_path, rel)) => {
+                cwd_desc = rel.clone();
+                full_command = format!("cd -- {} && {}", shell_quote_arg(&rel), full_command);
+            }
+            Err(e) => return ToolResult::err(format!("custom tool cwd: {e}")),
+        }
+    }
+    let timeout = tool.timeout_secs.unwrap_or(60).clamp(1, 3600);
+    let detail = format!(
+        "custom tool: {raw_name}
+cwd: {cwd_desc}
+timeout: {timeout}s
+command: {full_command}
+source: .harness/tools.json (project-defined, sandboxed)"
+    );
+    if let Err(e) = approve(
+        ctx,
+        &format!("run custom tool `{raw_name}`"),
+        &detail,
+        "custom tool execution",
+    ) {
+        return ToolResult::err(e);
+    }
+    let out = run_shell_sandboxed(
+        ctx.root(),
+        &full_command,
+        timeout,
+        false,
+        None,
+        &[],
+        &ctx.sandbox,
+    );
+    let combined = out.combined();
+    let shown = if combined.trim().is_empty() {
+        "(no output)".to_string()
+    } else {
+        head_tail_chars(combined.trim_end(), 2500, 4500)
+    };
+    let text = format!(
+        "[custom tool {raw_name}] $ {full_command}\n{shown}\n[{} in {:.1}s]",
+        out.summary_line(),
+        out.duration_ms as f64 / 1000.0
+    );
+    if out.success() {
+        ToolResult::ok(text).mutated()
+    } else {
+        ToolResult::err(text)
+    }
 }
 
 fn def(name: &str, description: &str, input_schema: Value) -> ToolDefinition {
@@ -310,6 +560,18 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 &["name"],
             ),
         ),
+        def(
+            "delegate",
+            "Delegate a self-contained coding task to a child agent session in an isolated git worktree/branch. Returns evidence and changed files without modifying the parent workspace; merge later with `uh tasks merge <id>`.",
+            obj(
+                json!({
+                    "task": {"type": "string", "description": "Clear, self-contained task for the child agent"},
+                    "role": {"type": "string", "description": "Optional role for model routing (plan/edit/review from trusted config roles.*)"},
+                    "max_steps": {"type": "integer", "description": "Child model-call steps budget (default 4, max 16)"}
+                }),
+                &["task"],
+            ),
+        ),
     ]
 }
 
@@ -372,6 +634,59 @@ fn approve(ctx: &ToolContext, action: &str, detail: &str, deny_reason: &str) -> 
                 Err(format!("User denied {action}"))
             }
         }
+    }
+}
+
+fn read_state_path(ctx: &ToolContext) -> Option<PathBuf> {
+    if ctx.approval == ApprovalMode::ReadOnly
+        || ctx.session_id.is_empty()
+        || !ctx
+            .session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(
+        ctx.paths
+            .state
+            .join("reads")
+            .join(format!("{}.json", ctx.session_id)),
+    )
+}
+
+fn load_read_hashes(ctx: &ToolContext) -> HashMap<String, String> {
+    let Some(p) = read_state_path(ctx) else {
+        return HashMap::new();
+    };
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<HashMap<String, String>>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn record_read_hash(ctx: &ToolContext, rel: &str, bytes: &[u8]) {
+    let Some(p) = read_state_path(ctx) else {
+        return;
+    };
+    let mut map = load_read_hashes(ctx);
+    map.insert(rel.to_string(), sha256_hex(bytes));
+    if let Ok(text) = serde_json::to_string_pretty(&map) {
+        let _ = write_atomic(&p, format!("{text}\n").as_bytes());
+    }
+}
+
+fn check_base_hash(ctx: &ToolContext, rel: &str, current: &[u8]) -> Result<(), String> {
+    let map = load_read_hashes(ctx);
+    let current_hash = sha256_hex(current);
+    match map.get(rel) {
+        Some(h) if h == &current_hash => Ok(()),
+        Some(_) => Err(format!(
+            "file `{rel}` changed on disk since it was last read; call read_file again before editing or overwriting it"
+        )),
+        None => Err(format!(
+            "read_file must be called on `{rel}` before editing or overwriting it (read-before-edit base hash required)"
+        )),
     }
 }
 
@@ -654,6 +969,7 @@ fn handle_read_file(ctx: &ToolContext, args: &Value) -> ToolResult {
             "{rel} looks like a binary file (contains NUL bytes); not reading as text"
         ));
     }
+    record_read_hash(ctx, &rel, &bytes);
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
@@ -849,6 +1165,16 @@ fn handle_write_file(ctx: &ToolContext, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::err(e),
     };
     let exists = abs.is_file();
+    if exists {
+        match fs::read(&abs) {
+            Ok(current) => {
+                if let Err(e) = check_base_hash(ctx, &rel, &current) {
+                    return ToolResult::err(e);
+                }
+            }
+            Err(e) => return ToolResult::err(format!("read {rel}: {e}")),
+        }
+    }
     let preview: String = content.lines().take(14).collect::<Vec<_>>().join("\n");
     let detail = format!(
         "{} {}\nreason: {}\nnew size: {} bytes, {} lines, {}",
@@ -873,6 +1199,7 @@ fn handle_write_file(ctx: &ToolContext, args: &Value) -> ToolResult {
     if let Err(e) = write_atomic(&abs, content.as_bytes()) {
         return ToolResult::err(e);
     }
+    record_read_hash(ctx, &rel, content.as_bytes());
     let mut out = format!("Wrote {} bytes to {rel}.", content.len());
     out.push_str(&run_post_edit_hook(ctx, &rel, "write"));
     ToolResult::ok(out).mutated()
@@ -919,6 +1246,9 @@ fn handle_edit_file(ctx: &ToolContext, args: &Value) -> ToolResult {
     if bytes.iter().take(8192).any(|b| *b == 0) {
         return ToolResult::err(format!("{rel} looks binary; refusing to edit"));
     }
+    if let Err(e) = check_base_hash(ctx, &rel, &bytes) {
+        return ToolResult::err(e);
+    }
     let text = String::from_utf8_lossy(&bytes).to_string();
     let count = text.match_indices(old).count();
     if count == 0 {
@@ -954,6 +1284,7 @@ fn handle_edit_file(ctx: &ToolContext, args: &Value) -> ToolResult {
     if let Err(e) = write_atomic(&abs, replaced.as_bytes()) {
         return ToolResult::err(e);
     }
+    record_read_hash(ctx, &rel, replaced.as_bytes());
     let mut out = format!(
         "Edited {rel}: replaced {} occurrence(s) ({} -> {} bytes).",
         if replace_all { count } else { 1 },
@@ -1186,6 +1517,7 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
         "recall" => handle_recall(ctx, args),
         "todo_write" => handle_todo_write(ctx, args),
         "load_skill" => handle_load_skill(ctx, args),
+        other if other.starts_with("custom_") => handle_custom_tool(ctx, other, args),
         other => ToolResult::err(format!("Unknown tool `{other}`")),
     }
 }
@@ -1292,6 +1624,8 @@ mod tests {
             "hello world\n"
         );
 
+        let r = execute_tool(&auto, "read_file", &json!({"path":"notes.txt"}));
+        assert!(!r.is_error, "{}", r.content);
         let r = execute_tool(
             &auto,
             "edit_file",
@@ -1312,6 +1646,8 @@ mod tests {
 
         // Ambiguous edit is refused instead of guessing.
         fs::write(auto.root().join("dup.txt"), "x x").unwrap();
+        let r = execute_tool(&auto, "read_file", &json!({"path":"dup.txt"}));
+        assert!(!r.is_error);
         let r = execute_tool(
             &auto,
             "edit_file",
@@ -1411,6 +1747,64 @@ mod tests {
     }
 
     #[test]
+    fn read_before_edit_and_stale_base_hash_are_enforced() {
+        let (tmp, ctx) = setup(ApprovalMode::Auto);
+        fs::write(ctx.root().join("base.txt"), "alpha\n").unwrap();
+        // Editing without read_file is refused.
+        let r = execute_tool(
+            &ctx,
+            "edit_file",
+            &json!({"path":"base.txt","old":"alpha","new":"beta"}),
+        );
+        assert!(r.is_error);
+        assert!(
+            r.content.contains("read_file must be called"),
+            "{}",
+            r.content
+        );
+        let r = execute_tool(
+            &ctx,
+            "write_file",
+            &json!({"path":"base.txt","content":"overwrite"}),
+        );
+        assert!(r.is_error);
+        assert!(
+            r.content.contains("read_file must be called"),
+            "{}",
+            r.content
+        );
+        // Read, then external modification makes the base stale.
+        assert!(!execute_tool(&ctx, "read_file", &json!({"path":"base.txt"})).is_error);
+        fs::write(ctx.root().join("base.txt"), "alpha\nexternal\n").unwrap();
+        let r = execute_tool(
+            &ctx,
+            "edit_file",
+            &json!({"path":"base.txt","old":"alpha","new":"beta"}),
+        );
+        assert!(r.is_error);
+        assert!(r.content.contains("changed on disk"), "{}", r.content);
+        // Re-read, edit succeeds, and the hash is refreshed for a second edit without re-read.
+        assert!(!execute_tool(&ctx, "read_file", &json!({"path":"base.txt"})).is_error);
+        let r = execute_tool(
+            &ctx,
+            "edit_file",
+            &json!({"path":"base.txt","old":"alpha","new":"beta"}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        let r = execute_tool(
+            &ctx,
+            "edit_file",
+            &json!({"path":"base.txt","old":"external","new":"edited"}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(
+            fs::read_to_string(ctx.root().join("base.txt")).unwrap(),
+            "beta\nedited\n"
+        );
+        let _ = tmp;
+    }
+
+    #[test]
     fn untrusted_config_cannot_loosen_approval() {
         assert_eq!(
             effective_approval("auto", false, false, false),
@@ -1432,5 +1826,63 @@ mod tests {
             effective_approval("auto", true, true, true),
             ApprovalMode::ReadOnly
         );
+    }
+}
+
+#[cfg(test)]
+mod custom_tool_tests {
+    use super::*;
+    use crate::init;
+
+    #[test]
+    fn custom_manifest_validates_expands_and_quotes_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        fs::write(
+            paths.dir.join("tools.json"),
+            r#"{"tools":[{"name":"count_chars","description":"Count chars","command":"printf 'n=%s' {{text}}","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},"timeout_secs":10}]}"#,
+        )
+        .unwrap();
+        let tools = load_custom_tools(&paths).unwrap();
+        assert_eq!(tools.len(), 1);
+        let defs = tool_definitions_for(&paths).unwrap();
+        assert!(defs.iter().any(|d| d.name == "custom_count_chars"));
+        let expanded =
+            expand_custom_template(&tools[0].command, &json!({"text":"a'b; rm -rf /"})).unwrap();
+        assert!(expanded.contains("'a'\\''b; rm -rf /'"), "{expanded}");
+        assert!(expand_custom_template(&tools[0].command, &json!({})).is_err());
+        let ctx = ToolContext {
+            paths: paths.clone(),
+            approval: ApprovalMode::Auto,
+            trusted: false,
+            session_id: "custom-test".into(),
+            sandbox: ResolvedSandbox::unsandboxed(),
+        };
+        let r = execute_tool(&ctx, "custom_count_chars", &json!({"text":"hello"}));
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("n=hello"), "{}", r.content);
+    }
+
+    #[test]
+    fn malformed_custom_manifests_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        let manifest = paths.dir.join("tools.json");
+        for bad in [
+            "{not json",
+            r#"{"tools":[{"name":"Bad Name","command":"echo"}]}"#,
+            r#"{"tools":[{"name":"ok","command":""}]}"#,
+            r#"{"tools":[{"name":"ok","command":"echo","timeout_secs":0}]}"#,
+            r#"{"tools":[{"name":"ok","command":"echo","cwd":"../outside"}]}"#,
+            r#"{"tools":[{"name":"ok","command":"echo","input_schema":"notobject"}]}"#,
+            r#"{"tools":[{"name":"dup","command":"echo"},{"name":"dup","command":"echo"}]}"#,
+        ] {
+            fs::write(&manifest, bad).unwrap();
+            assert!(load_custom_tools(&paths).is_err(), "should reject: {bad}");
+        }
     }
 }

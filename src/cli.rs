@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::VERSION;
@@ -18,10 +18,11 @@ use crate::plays::{self, PlayRunOptions};
 use crate::provider::{self, ApiKind, TargetRequest, UserSelection};
 use crate::sandbox::{self, ResolvedSandbox, SandboxMode};
 use crate::skills;
+use crate::tasks;
 use crate::tools::{self, ApprovalMode};
 use crate::ui;
 use crate::update;
-use crate::util::{rel_display, workspace_root};
+use crate::util::{rel_display, resolve_for_write, workspace_root, write_atomic};
 
 struct Parsed {
     flags: HashSet<String>,
@@ -138,7 +139,11 @@ CORE
 MEMORY & SKILLS
   remember <text> [--tags a,b]    Save a durable project fact
   recall [query]                  Search saved facts
-  memory list|add|search|compact|sessions
+  memory list|add|edit|forget|search|compact|sessions
+  tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
+  gc [--days N] [--dry-run] [--yes]  Apply retention policy to sessions/checkpoints
+  restore [--session S] [--list] [--yes] <file>
+                                  List or restore pre-edit file checkpoints
   skill list | show <name>        List or print skills (built-ins + .harness/skills/*.md)
 
 INTEGRATIONS & OPS
@@ -151,6 +156,7 @@ INTEGRATIONS & OPS
   trace [session] [--limit N]     List sessions or inspect a session event trace
   update [--check] [--apply] [--force] [--json]
                                   Check GitHub releases; --apply installs a verified binary
+  completions <bash|zsh|fish>      Print a shell completion script
   help | version
 
 COMMON OPTIONS
@@ -240,6 +246,7 @@ fn play_opts_from_flags(
         approval,
         model: p.value("--model").map(|s| s.to_string()),
         provider: p.value("--provider").map(|s| s.to_string()),
+        role: p.value("--role").map(|s| s.to_string()),
         base_url: p.value("--base-url").map(|s| s.to_string()),
         quiet,
         stream: if p.flag("--stream") { Some(true) } else { None },
@@ -260,7 +267,12 @@ fn play_opts_from_flags(
 fn cmd_init(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
-        &[("--help", "-h"), ("--build", ""), ("--quiet", "")],
+        &[
+            ("--help", "-h"),
+            ("--build", ""),
+            ("--quiet", ""),
+            ("--allow-home", ""),
+        ],
         &[("--workspace", "-C")],
     ) {
         Ok(p) => p,
@@ -283,6 +295,16 @@ fn cmd_init(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if is_protected_location(&root)
+        && p.positionals.is_empty()
+        && p.workspace().is_none()
+        && !p.flag("--allow-home")
+    {
+        ui::err(
+            "Refusing to scaffold a harness in the filesystem root or HOME directory. cd into a project or pass an explicit path (or --allow-home).",
+        );
+        return 1;
+    }
     let quiet = p.flag("--quiet");
     let outcome = match init::init_workspace(&root) {
         Ok(o) => o,
@@ -330,6 +352,7 @@ fn cmd_init(args: &[String]) -> i32 {
             approval: ApprovalMode::ReadOnly,
             model: None,
             provider: None,
+            role: None,
             base_url: None,
             quiet,
             stream: None,
@@ -426,11 +449,14 @@ fn cmd_build_like(kind: &str, args: &[String]) -> i32 {
             ("--quiet", ""),
             ("--stream", ""),
             ("--sandbox-network", ""),
+            ("--no-init", ""),
+            ("--allow-home", ""),
         ],
         &[
             ("--workspace", "-C"),
             ("--model", ""),
             ("--provider", ""),
+            ("--role", ""),
             ("--base-url", ""),
             ("--sandbox", ""),
         ],
@@ -530,6 +556,7 @@ fn cmd_verify(args: &[String]) -> i32 {
             ("--workspace", "-C"),
             ("--model", ""),
             ("--provider", ""),
+            ("--role", ""),
             ("--base-url", ""),
             ("--sandbox", ""),
         ],
@@ -659,6 +686,7 @@ fn cmd_play(args: &[String]) -> i32 {
             ("--workspace", "-C"),
             ("--model", ""),
             ("--provider", ""),
+            ("--role", ""),
             ("--base-url", ""),
             ("--sandbox", ""),
         ],
@@ -801,6 +829,7 @@ fn build_launch_options(
     Ok(AgentOptions {
         model: p.value("--model").map(|s| s.to_string()),
         provider: p.value("--provider").map(|s| s.to_string()),
+        role: p.value("--role").map(|s| s.to_string()),
         base_url: p.value("--base-url").map(|s| s.to_string()),
         api_key: None,
         max_steps,
@@ -1003,6 +1032,7 @@ fn repl_play(session: &mut AgentSession, play_name: &str) -> Result<bool, String
         approval: session.approval,
         model: Some(session.model.clone()),
         provider: Some(session.provider_id.clone()),
+        role: session.role.clone(),
         base_url: Some(session.base_url.clone()),
         quiet: false,
         stream: Some(session.stream),
@@ -1206,11 +1236,14 @@ fn cmd_launch(args: &[String]) -> i32 {
             ("--quiet", ""),
             ("--stream", ""),
             ("--sandbox-network", ""),
+            ("--no-init", ""),
+            ("--allow-home", ""),
         ],
         &[
             ("--workspace", "-C"),
             ("--model", ""),
             ("--provider", ""),
+            ("--role", ""),
             ("--base-url", ""),
             ("--max-steps", ""),
             ("--max-retries", ""),
@@ -1228,7 +1261,7 @@ fn cmd_launch(args: &[String]) -> i32 {
         println!(
             "USAGE: uh launch [prompt...] [options]\n\n\
 Launch the durable agent harness. With no prompt it starts an interactive REPL; with a prompt it runs one turn and exits. If the workspace has no harness yet, it is auto-initialized.\n\n\
-OPTIONS:\n  --workspace PATH, -C PATH   Project directory\n  --provider ID               Provider profile id (see `uh providers`; else HARNESS_PROVIDER / config / user selection)\n  --model NAME                Model id (else HARNESS_MODEL / config / user selection / auto-detect)\n  --base-url URL              OpenAI-compatible or Anthropic API root (overrides profile URL)\n  --yes, -y                   Auto-approve writes/commands for this run\n  --read-only                 Deny writes/commands (inspect/plan mode)\n  --resume [SESSION]          Resume latest or named session\n  --session ID                Resume a specific session id\n  --new                       Force a new session even if resuming\n  --max-steps N               Tool model-call budget per user turn (default 16)\n  --max-retries N             Retries for transient HTTP 429/5xx/transport errors (0-10)\n  --stream                    Enable SSE streaming responses (also HARNESS_STREAM=1 / config stream)\n  --sandbox MODE              auto | none | sandbox-exec | bwrap | docker\n  --sandbox-network           Allow network inside sandboxed commands (default denied)\n  --quiet                     Suppress banner/progress; single-shot prints only the answer\n\n\
+OPTIONS:\n  --workspace PATH, -C PATH   Project directory\n  --provider ID               Provider profile id (see `uh providers`; else HARNESS_PROVIDER / config / user selection)\n  --role NAME                 Role routing (plan/edit/review from trusted config roles.*)\n  --model NAME                Model id (else HARNESS_MODEL / config / user selection / auto-detect)\n  --base-url URL              OpenAI-compatible or Anthropic API root (overrides profile URL)\n  --yes, -y                   Auto-approve writes/commands for this run\n  --read-only                 Deny writes/commands (inspect/plan mode)\n  --resume [SESSION]          Resume latest or named session\n  --session ID                Resume a specific session id\n  --new                       Force a new session even if resuming\n  --max-steps N               Tool model-call budget per user turn (default 16)\n  --max-retries N             Retries for transient HTTP 429/5xx/transport errors (0-10)\n  --stream                    Enable SSE streaming responses (also HARNESS_STREAM=1 / config stream)\n  --sandbox MODE              auto | none | sandbox-exec | bwrap | docker\n  --sandbox-network           Allow network inside sandboxed commands (default denied)\n  --no-init                   Do not auto-create harness scaffold files on launch\n  --allow-home                Allow init/launch in HOME or filesystem root (explicit opt-in)\n  --quiet                     Suppress banner/progress; single-shot prints only the answer\n\n\
 Interactive slash commands: /help /status /usage /model /approval /stream /understand /build /test /verify /memory /remember /skills /skill /todo /compact /new /resume /exit"
         );
         return 0;
@@ -1245,14 +1278,31 @@ Interactive slash commands: /help /status /usage /model /approval /stream /under
         }
     };
     let quiet = p.flag("--quiet");
-    let (paths, auto) = match ensure_harness(&root) {
-        Ok(v) => v,
-        Err(e) => {
-            ui::err(&e);
-            return 1;
+    let no_init = p.flag("--no-init");
+    let explicit_workspace = p.workspace().is_some();
+    if !no_init
+        && !HarnessPaths::new(&root).is_initialized()
+        && is_protected_location(&root)
+        && !explicit_workspace
+        && !p.flag("--allow-home")
+    {
+        ui::err(
+            "Refusing to auto-initialize a harness in the filesystem root or HOME directory. cd into a project, pass --workspace PATH, or use --no-init.",
+        );
+        return 1;
+    }
+    let (paths, auto) = if no_init {
+        (HarnessPaths::new(&root), false)
+    } else {
+        match ensure_harness(&root) {
+            Ok(v) => v,
+            Err(e) => {
+                ui::err(&e);
+                return 1;
+            }
         }
     };
-    if auto && !quiet {
+    if !no_init && auto && !quiet {
         ui::info(
             "No harness found here — auto-initialized .harness/, HARNESS.md, and AGENTS.md block.",
         );
@@ -1511,6 +1561,53 @@ fn cmd_memory(args: &[String]) -> i32 {
             println!("{}", memory::format_facts(&facts));
             0
         }
+        "edit" => {
+            let Some(id) = p.positionals.get(1) else {
+                ui::err("usage: uh memory edit <fact-id> <new text> [--tags a,b]");
+                return 2;
+            };
+            let new_text = if p.positionals.len() > 2 {
+                p.positionals[2..].join(" ")
+            } else {
+                String::new()
+            };
+            if new_text.trim().is_empty() {
+                ui::err("usage: uh memory edit <fact-id> <new text> [--tags a,b]");
+                return 2;
+            }
+            let tags: Option<Vec<String>> = p.value("--tags").map(|s| {
+                s.split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            });
+            match memory::update_fact(&paths, id, &new_text, tags.as_deref()) {
+                Ok(f) => {
+                    println!("Updated ({}): {}", f.id, f.text);
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "forget" | "delete" | "remove" => {
+            let Some(id) = p.positionals.get(1) else {
+                ui::err("usage: uh memory forget <fact-id>");
+                return 2;
+            };
+            match memory::forget_fact(&paths, id) {
+                Ok(f) => {
+                    println!("Forgot ({}): {}", f.id, f.text);
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
         "compact" => match memory::compact_facts(&paths) {
             Ok((removed, kept)) => {
                 println!("Memory compacted: removed {removed} duplicate(s), kept {kept} fact(s).");
@@ -1528,6 +1625,506 @@ fn cmd_memory(args: &[String]) -> i32 {
         }
         other => {
             ui::err(&format!("unknown memory subcommand `{other}`"));
+            2
+        }
+    }
+}
+
+fn cmd_gc(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--dry-run", ""),
+            ("--yes", "-y"),
+            ("--json", ""),
+        ],
+        &[("--workspace", "-C"), ("--days", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh gc [--days N] [--dry-run] [--yes] [--json] [--workspace PATH]\n\nApply the retention policy to .harness/sessions/*.jsonl and .harness/checkpoints/**. Default days comes from trusted config retention_days (default 30; 0 removes all existing files). Always preview with --dry-run first; deleting requires confirmation or --yes."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let trusted = config::is_trusted(&paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    let days = match p.value("--days") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                ui::err(&format!(
+                    "--days must be a non-negative integer (got `{v}`)"
+                ));
+                return 2;
+            }
+        },
+        None => cfg.retention_days as u64,
+    };
+    let dry_run = p.flag("--dry-run");
+    if !dry_run && !p.flag("--yes") {
+        let sessions = memory::prune_old_files(&paths, days, true)
+            .map(|r| r.sessions_removed)
+            .unwrap_or(0);
+        if !ui::confirm(&format!(
+            "Delete session/checkpoint files older than {days} day(s)? (preview: {sessions} session file(s))"
+        )) {
+            ui::err("Aborted (use --dry-run to preview without deleting).");
+            return 1;
+        }
+    }
+    match memory::prune_old_files(&paths, days, dry_run) {
+        Ok(report) => {
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else if dry_run {
+                ui::info(&format!(
+                    "dry run: would remove {} session file(s) and {} checkpoint file(s), freeing {} bytes (retention {} day(s))",
+                    report.sessions_removed,
+                    report.checkpoints_removed,
+                    report.bytes_freed,
+                    report.retention_days
+                ));
+            } else {
+                ui::ok(&format!(
+                    "removed {} session file(s) and {} checkpoint file(s), freed {} bytes (retention {} day(s))",
+                    report.sessions_removed,
+                    report.checkpoints_removed,
+                    report.bytes_freed,
+                    report.retention_days
+                ));
+            }
+            0
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
+}
+
+#[allow(clippy::collapsible_if)]
+fn cmd_restore(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--list", ""), ("--yes", "-y")],
+        &[("--workspace", "-C"), ("--session", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh restore [--list] [--session SESSION] [--yes] [--workspace PATH] <file>\n\nList or restore pre-edit file checkpoints from .harness/checkpoints/<session>/<file>. Without --session, the most recently modified backup for <file> is restored. Existing targets require confirmation or --yes; path containment and symlink checks apply."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    if p.flag("--list") {
+        let mut rows: Vec<(String, String, u64, std::time::SystemTime)> = Vec::new();
+        if let Ok(sessions) = std::fs::read_dir(&paths.checkpoints) {
+            for s in sessions.flatten() {
+                let sp = s.path();
+                if !sp.is_dir() {
+                    continue;
+                }
+                let sid = s.file_name().to_string_lossy().to_string();
+                fn walk(
+                    base: &std::path::Path,
+                    dir: &std::path::Path,
+                    out: &mut Vec<(String, String, u64, std::time::SystemTime)>,
+                ) {
+                    let Ok(rd) = std::fs::read_dir(dir) else {
+                        return;
+                    };
+                    for e in rd.flatten() {
+                        let path = e.path();
+                        if path.is_dir() {
+                            walk(base, &path, out);
+                        } else if let (Ok(meta), Ok(rel)) = (e.metadata(), path.strip_prefix(base))
+                        {
+                            let mtime =
+                                meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                            out.push((
+                                String::new(),
+                                rel.to_string_lossy().replace('\\', "/"),
+                                meta.len(),
+                                mtime,
+                            ));
+                        }
+                    }
+                }
+                let mut found = Vec::new();
+                walk(&sp, &sp, &mut found);
+                for (_, rel, size, mtime) in found {
+                    rows.push((sid.clone(), rel, size, mtime));
+                }
+            }
+        }
+        rows.sort_by(|a, b| b.3.cmp(&a.3).then(a.1.cmp(&b.1)));
+        if rows.is_empty() {
+            println!("No checkpoints found.");
+        } else {
+            for (sid, rel, size, _) in rows {
+                println!("{rel}  [{sid}]  ({size} bytes)");
+            }
+        }
+        return 0;
+    }
+    let Some(file) = p.positionals.first() else {
+        ui::err("usage: uh restore [--session SESSION] <file>");
+        return 2;
+    };
+    let rel = file.trim_start_matches("./").to_string();
+    let backup = if let Some(sid) = p.value("--session") {
+        let Some(p_path) = memory::session_path(&paths, sid) else {
+            ui::err(&format!("invalid session id `{sid}`"));
+            return 2;
+        };
+        let _ = p_path;
+        paths.checkpoints.join(sid).join(&rel)
+    } else {
+        let mut best: Option<(std::time::SystemTime, std::path::PathBuf, String)> = None;
+        if let Ok(rd) = std::fs::read_dir(&paths.checkpoints) {
+            for s in rd.flatten() {
+                let sp = s.path();
+                if !sp.is_dir() {
+                    continue;
+                }
+                let candidate = sp.join(&rel);
+                if candidate.is_file() {
+                    if let Ok(meta) = std::fs::metadata(&candidate) {
+                        let mt = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        if best.as_ref().map(|(t, _, _)| mt > *t).unwrap_or(true) {
+                            best =
+                                Some((mt, candidate, s.file_name().to_string_lossy().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        match best {
+            Some((_, pth, _sid)) => pth,
+            None => {
+                ui::err(&format!(
+                    "no checkpoint found for `{rel}` (run `uh restore --list`)"
+                ));
+                return 1;
+            }
+        }
+    };
+    if !backup.is_file() {
+        ui::err(&format!("checkpoint not found: {}", backup.display()));
+        return 1;
+    }
+    let root_canon = std::fs::canonicalize(&root).unwrap_or(root.clone());
+    let (target, rel_out) = match resolve_for_write(&root, &root_canon, &rel) {
+        Ok(v) => v,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let bytes = match std::fs::read(&backup) {
+        Ok(b) => b,
+        Err(e) => {
+            ui::err(&format!("read checkpoint: {e}"));
+            return 1;
+        }
+    };
+    if target.exists() && !p.flag("--yes") {
+        if !ui::confirm(&format!(
+            "Overwrite existing `{rel_out}` with checkpoint ({} bytes)?",
+            bytes.len()
+        )) {
+            ui::err("Aborted.");
+            return 1;
+        }
+    }
+    if let Err(e) = write_atomic(&target, &bytes) {
+        ui::err(&e);
+        return 1;
+    }
+    ui::ok(&format!(
+        "Restored `{rel_out}` from checkpoint ({} bytes).",
+        bytes.len()
+    ));
+    0
+}
+
+fn cmd_completions(args: &[String]) -> i32 {
+    let p = match parse_args(args, &[("--help", "-h")], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") || p.positionals.is_empty() {
+        println!(
+            "USAGE: uh completions <bash|zsh|fish>\n\nPrint a shell completion script. Example: `uh completions zsh > ~/.zfunc/_uh` (ensure ~/.zfunc is in fpath and run compinit)."
+        );
+        return if p.flag("--help") { 0 } else { 2 };
+    }
+    let subs = "init launch run understand build test verify play providers model eval memory remember recall skill hooks trust mcp status doctor update trace gc restore tasks completions help version";
+    match p.positionals[0].as_str() {
+        "bash" => println!(
+            "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
+        ),
+        "zsh" => println!(
+            "#compdef uh\n_uh() {{\n  local -a subcommands\n  subcommands=({})\n  _describe 'command' subcommands\n}}\ncompdef _uh uh",
+            subs.split_whitespace()
+                .map(|s| format!("'{s}:{s} command'"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        "fish" => {
+            println!("complete -c uh -f");
+            for s in subs.split_whitespace() {
+                println!("complete -c uh -n '__fish_use_subcommand' -a {s}");
+            }
+        }
+        other => {
+            ui::err(&format!("unknown shell `{other}` (use bash, zsh, or fish)"));
+            return 2;
+        }
+    }
+    0
+}
+
+fn cmd_tasks(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C"), ("--role", ""), ("--note", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh tasks [list|show <id>|add <title...>|set <id> <status>|merge <id>] [--json] [--workspace PATH]\n\nDurable project campaign/task board in .harness/tasks.jsonl. `add` supports --role; `set` supports --note. `merge <id>` is the parent review/merge gate for completed delegated worktree tasks: requires a clean parent outside .harness, merges the task branch, cleans worktree/branch on success, and aborts on conflict leaving the parent intact.\n\nStatuses: pending, in_progress, done, blocked, failed, merged."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("list");
+    match sub {
+        "list" | "ls" => {
+            let tasks = tasks::load_tasks(&paths);
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"tasks": tasks}))
+                        .unwrap_or_else(|_| "{}".into())
+                );
+            } else if tasks.is_empty() {
+                println!("No tasks yet. Add one with `uh tasks add \"...\" [--role edit]`.");
+            } else {
+                ui::header("Task board");
+                for t in tasks {
+                    println!(
+                        "- {} [{}] {}{}{}",
+                        t.id,
+                        t.status,
+                        t.title,
+                        if t.role.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · role={}", t.role)
+                        },
+                        if t.note.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n    note: {}", t.note)
+                        }
+                    );
+                    if !t.worktree.is_empty() {
+                        println!(
+                            "    worktree: {} (branch {}) session {}",
+                            t.worktree, t.branch, t.session
+                        );
+                    }
+                }
+            }
+            0
+        }
+        "add" => {
+            let title = if p.positionals.len() > 1 {
+                p.positionals[1..].join(" ")
+            } else {
+                String::new()
+            };
+            if title.trim().is_empty() {
+                ui::err("usage: uh tasks add <title...> [--role ROLE]");
+                return 2;
+            }
+            match tasks::add_task(&paths, &title, p.value("--role").unwrap_or(""), "") {
+                Ok(t) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&t).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!("Added task {}: {}", t.id, t.title);
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "show" => {
+            let Some(id) = p.positionals.get(1) else {
+                ui::err("usage: uh tasks show <id>");
+                return 2;
+            };
+            match tasks::find_task(&paths, id) {
+                Some(t) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&t).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&t).unwrap_or_else(|_| "{}".into())
+                        );
+                    }
+                    0
+                }
+                None => {
+                    ui::err(&format!("task not found: {id}"));
+                    1
+                }
+            }
+        }
+        "set" => {
+            let Some(id) = p.positionals.get(1) else {
+                ui::err(
+                    "usage: uh tasks set <id> <pending|in_progress|done|blocked|failed> [--note TEXT]",
+                );
+                return 2;
+            };
+            let Some(status) = p.positionals.get(2) else {
+                ui::err(
+                    "usage: uh tasks set <id> <pending|in_progress|done|blocked|failed> [--note TEXT]",
+                );
+                return 2;
+            };
+            match tasks::update_task(
+                &paths,
+                id,
+                Some(status),
+                p.value("--role"),
+                p.value("--note"),
+                None,
+                None,
+                None,
+                None,
+            ) {
+                Ok(t) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&t).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!("Task {} [{}]: {}", t.id, t.status, t.title);
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "merge" => {
+            let Some(id) = p.positionals.get(1) else {
+                ui::err("usage: uh tasks merge <id>");
+                return 2;
+            };
+            match tasks::merge_task(&paths.root, &paths, id) {
+                Ok(out) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!(
+                            "Merged task {} (branch {}) into the parent workspace; worktree cleanup {}.",
+                            out.task.id,
+                            out.merged_branch,
+                            if out.cleaned_worktree {
+                                "ok"
+                            } else {
+                                "needs manual cleanup"
+                            }
+                        ));
+                    }
+                    0
+                }
+                Err(e) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({"ok": false, "error": e}))
+                                .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::err(&e);
+                    }
+                    1
+                }
+            }
+        }
+        other => {
+            ui::err(&format!(
+                "unknown tasks subcommand `{other}` (use list, show, add, set, merge)"
+            ));
             2
         }
     }
@@ -3147,11 +3744,153 @@ fn cmd_trace(args: &[String]) -> i32 {
 // entry point
 // ---------------------------------------------------------------------------
 
+const KNOWN_SUBCOMMANDS: &[&str] = &[
+    "init",
+    "launch",
+    "run",
+    "chat",
+    "understand",
+    "scan",
+    "build",
+    "test",
+    "verify",
+    "play",
+    "plays",
+    "providers",
+    "provider",
+    "model",
+    "eval",
+    "memory",
+    "remember",
+    "recall",
+    "skill",
+    "skills",
+    "hooks",
+    "hook",
+    "trust",
+    "mcp",
+    "status",
+    "doctor",
+    "update",
+    "trace",
+    "sessions",
+    "gc",
+    "restore",
+    "tasks",
+    "task",
+    "completions",
+];
+const GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "--workspace",
+    "-C",
+    "--provider",
+    "--model",
+    "--base-url",
+    "--role",
+    "--sandbox",
+    "--max-steps",
+    "--max-retries",
+    "--session",
+    "--days",
+    "--tags",
+    "--limit",
+    "--note",
+    "--suite",
+    "--session",
+];
+const GLOBAL_BOOL_FLAGS: &[&str] = &[
+    "--yes",
+    "-y",
+    "--read-only",
+    "--quiet",
+    "--stream",
+    "--sandbox-network",
+    "--resume",
+    "--new",
+    "--json",
+    "--dry-run",
+    "--save",
+    "--list",
+    "--reset",
+    "--fix",
+    "--build",
+    "--allow-write",
+    "--allow-exec",
+    "--print-config",
+    "--revoke",
+    "--force",
+    "--check",
+    "--apply",
+    "--no-init",
+    "--allow-home",
+];
+
+/// Split `uh --workspace X understand --json` into `uh understand --workspace X --json`.
+fn reorder_global_flags(args: &[String]) -> Option<Vec<String>> {
+    let first = args.first()?.as_str();
+    if !first.starts_with('-') || first == "--" {
+        return None;
+    }
+    let mut leading: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some((k, _)) = a.split_once('=') {
+            if GLOBAL_VALUE_FLAGS.contains(&k) || GLOBAL_BOOL_FLAGS.contains(&k) {
+                leading.push(args[i].clone());
+                i += 1;
+                continue;
+            }
+        }
+        if GLOBAL_VALUE_FLAGS.contains(&a) {
+            if i + 1 >= args.len() {
+                return None;
+            }
+            leading.push(a.to_string());
+            leading.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            if GLOBAL_BOOL_FLAGS.contains(&a) {
+                leading.push(a.to_string());
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        if KNOWN_SUBCOMMANDS.contains(&a) {
+            let mut out = vec![a.to_string()];
+            out.extend(leading);
+            out.extend(args[i + 1..].iter().cloned());
+            return Some(out);
+        }
+        return None;
+    }
+    let _ = &mut leading;
+    None
+}
+
+fn is_protected_location(root: &Path) -> bool {
+    if root == Path::new("/") {
+        return true;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    home.and_then(|h| std::fs::canonicalize(h).ok())
+        .map(|h| h == root)
+        .unwrap_or(false)
+}
+
 pub fn run(args: Vec<String>) -> i32 {
     if args.is_empty() {
         return cmd_launch(&[]);
     }
     let first = args[0].as_str();
+    if first != "--help" && first != "-h" && first != "--version" && first != "-V" {
+        if let Some(reordered) = reorder_global_flags(&args) {
+            return run(reordered);
+        }
+    }
     let rest = &args[1..];
     match first {
         "--help" | "-h" | "help" => {
@@ -3179,6 +3918,10 @@ pub fn run(args: Vec<String>) -> i32 {
         "model" => cmd_model(rest),
         "eval" => crate::eval::run_cli(rest),
         "memory" => cmd_memory(rest),
+        "gc" => cmd_gc(rest),
+        "restore" => cmd_restore(rest),
+        "tasks" | "task" => cmd_tasks(rest),
+        "completions" => cmd_completions(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];
             a.extend_from_slice(rest);

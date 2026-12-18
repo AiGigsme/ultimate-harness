@@ -112,6 +112,7 @@ pub struct PlayRunOptions {
     pub approval: ApprovalMode,
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub role: Option<String>,
     pub base_url: Option<String>,
     pub quiet: bool,
     pub stream: Option<bool>,
@@ -695,6 +696,11 @@ pub fn run_play(
                 let agent_opts = AgentOptions {
                     model: opts.model.clone(),
                     provider: opts.provider.clone(),
+                    role: opts.role.clone().or_else(|| match play.name.as_str() {
+                        "fix" | "fix-tests" => Some("edit".to_string()),
+                        "review" => Some("review".to_string()),
+                        _ => None,
+                    }),
                     base_url: opts.base_url.clone(),
                     api_key: None,
                     max_steps: None,
@@ -911,6 +917,7 @@ mod tests {
             approval: ApprovalMode::Auto,
             model: Some("fake".into()),
             provider: None,
+            role: None,
             base_url: Some("http://127.0.0.1:9/v1".into()),
             quiet: true,
             stream: None,

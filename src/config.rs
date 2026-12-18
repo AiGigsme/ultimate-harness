@@ -26,6 +26,18 @@ fn default_max_context_chars() -> usize {
     60_000
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RoleConfig {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelPrice {
     #[serde(default)]
@@ -62,6 +74,16 @@ pub struct Config {
     /// OS-level command sandbox policy.
     #[serde(default)]
     pub sandbox: SandboxPolicy,
+    /// Loop policy: ask once for a tool-free final answer at step budget.
+    pub forced_final: bool,
+    pub temperature: f32,
+    /// Model request timeout in seconds (env HARNESS_TIMEOUT_SECS / --timeout? options win).
+    pub timeout_secs: u64,
+    /// Retention policy for `uh gc` (0 = keep forever unless explicit --days 0).
+    pub retention_days: u32,
+    /// Role-based routing: plan / edit / review -> provider/model/base_url/max_steps.
+    #[serde(default)]
+    pub roles: HashMap<String, RoleConfig>,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -87,6 +109,11 @@ impl Default for Config {
             stream: false,
             prices: HashMap::new(),
             sandbox: SandboxPolicy::default(),
+            forced_final: true,
+            temperature: 0.2,
+            timeout_secs: 180,
+            retention_days: 30,
+            roles: HashMap::new(),
         }
     }
 }
@@ -107,6 +134,12 @@ impl Config {
         if self.context_tokens > 0 {
             self.context_tokens = self.context_tokens.clamp(1_024, 2_000_000);
         }
+        if !self.temperature.is_finite() {
+            self.temperature = 0.2;
+        }
+        self.temperature = self.temperature.clamp(0.0, 2.0);
+        self.timeout_secs = self.timeout_secs.clamp(10, 1_800);
+        self.retention_days = self.retention_days.clamp(0, 3_650);
         self
     }
 
@@ -152,6 +185,23 @@ impl Config {
                     .to_string(),
             );
         }
+        if !cfg.roles.is_empty() {
+            warnings.push(
+                "Ignoring untrusted project role routing config; define roles only in trusted workspaces."
+                    .to_string(),
+            );
+        }
+        if !cfg.forced_final || (cfg.temperature - 0.2).abs() > 1e-6 || cfg.timeout_secs > 180 {
+            warnings.push(
+                "Ignoring untrusted project loop policy (forced_final/temperature/timeout); using defaults."
+                    .to_string(),
+            );
+        }
+        if cfg.retention_days != 30 {
+            warnings.push(
+                "Ignoring untrusted project retention_days; using default 30 days.".to_string(),
+            );
+        }
         let defaults = Config::default();
         cfg.provider.clear();
         cfg.model.clear();
@@ -163,6 +213,11 @@ impl Config {
         cfg.max_retries = cfg.max_retries.min(defaults.max_retries);
         cfg.stream = false;
         cfg.sandbox = sandbox_default;
+        cfg.forced_final = true;
+        cfg.temperature = 0.2;
+        cfg.timeout_secs = cfg.timeout_secs.min(defaults.timeout_secs);
+        cfg.retention_days = defaults.retention_days;
+        cfg.roles.clear();
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),
             "auto" | "yes" | "allow" | "yolo"

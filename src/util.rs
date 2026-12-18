@@ -507,6 +507,65 @@ pub fn looks_like_secret(text: &str) -> bool {
     false
 }
 
+/// SHA-256 hex digest used for read-before-edit base hashes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+fn token_looks_secret(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+    if t.len() < 12 {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    for prefix in [
+        "sk-",
+        "sk-proj-",
+        "sk-ant-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "akia",
+    ] {
+        if lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    looks_like_secret(t)
+}
+
+/// Redact credential-looking tokens from text before it is persisted to logs.
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut String| {
+        if cur.is_empty() {
+            return;
+        }
+        if token_looks_secret(cur) {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(cur);
+        }
+        cur.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_whitespace() || "\"'`,;:()[]{}<>".contains(ch) {
+            flush(&mut cur, &mut out);
+            out.push(ch);
+        } else {
+            cur.push(ch);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +606,14 @@ mod tests {
         symlink(outside.path(), root.join("link")).unwrap();
         assert!(resolve_for_write(&root, &root, "link/evil.txt").is_err());
         assert!(resolve_existing_file(&root, &root, "link/anything").is_err());
+    }
+
+    #[test]
+    fn secret_redaction_keeps_normal_text() {
+        let out = redact_secrets("token sk-abcdefghijklmnopqrstuvwxyz123456 and cargo build");
+        assert!(!out.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(out.contains("[REDACTED]"));
+        assert!(out.contains("cargo build"));
     }
 
     #[test]

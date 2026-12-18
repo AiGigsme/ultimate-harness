@@ -282,6 +282,7 @@ pub struct ModelRequest<'a> {
     pub tools: Option<&'a [ToolDefinition]>,
     pub budget_note: Option<&'a str>,
     pub max_tokens: u32,
+    pub temperature: f32,
     pub stream: bool,
 }
 
@@ -365,7 +366,7 @@ fn openai_body(req: &ModelRequest) -> Value {
     let mut body = json!({
         "model": req.model,
         "messages": messages,
-        "temperature": 0.2,
+        "temperature": req.temperature,
         "stream": req.stream,
     });
     if let Some(tools) = req.tools {
@@ -461,7 +462,7 @@ fn anthropic_body(req: &ModelRequest) -> Value {
         "max_tokens": req.max_tokens.max(1),
         "system": req.system,
         "messages": messages,
-        "temperature": 0.2,
+        "temperature": req.temperature,
         "stream": req.stream,
     });
     if let Some(tools) = req.tools {
@@ -1472,6 +1473,7 @@ mod tests {
             tools: Some(&defs),
             budget_note: None,
             max_tokens: 1024,
+            temperature: 0.2,
             stream: false,
         };
         let body = provider.build_body(&req).unwrap();
@@ -1544,6 +1546,7 @@ mod tests {
             tools: None,
             budget_note: Some("answer now"),
             max_tokens: 100,
+            temperature: 0.2,
             stream: true,
         };
         let body = provider.build_body(&req).unwrap();

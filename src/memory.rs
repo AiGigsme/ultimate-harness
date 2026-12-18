@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::HarnessPaths;
-use crate::util::{looks_like_secret, truncate_chars, unix_millis, utc_now_iso, write_atomic};
+use crate::util::{
+    looks_like_secret, redact_secrets, truncate_chars, unix_millis, utc_now_iso, write_atomic,
+};
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -209,6 +211,198 @@ pub fn compact_facts(paths: &HarnessPaths) -> Result<(usize, usize), String> {
     Ok((before - kept.len(), kept.len()))
 }
 
+fn rewrite_facts(paths: &HarnessPaths, facts: &[Fact]) -> Result<(), String> {
+    fs::create_dir_all(&paths.memory)
+        .map_err(|e| format!("create {}: {e}", paths.memory.display()))?;
+    let mut text = String::new();
+    for f in facts {
+        text.push_str(&serde_json::to_string(f).map_err(|e| e.to_string())?);
+        text.push('\n');
+    }
+    write_atomic(&paths.facts, text.as_bytes())
+}
+
+/// Edit an existing fact's text and optionally its tags; `created_at` is preserved.
+pub fn update_fact(
+    paths: &HarnessPaths,
+    id: &str,
+    text: &str,
+    tags: Option<&[String]>,
+) -> Result<Fact, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("memory text must not be empty".to_string());
+    }
+    if text.chars().count() > 4000 {
+        return Err("memory text is too long (max 4000 chars); store a concise fact".to_string());
+    }
+    if looks_like_secret(text) {
+        return Err(
+            "refusing to store what looks like a secret or credential in memory".to_string(),
+        );
+    }
+    let mut facts = load_facts(paths);
+    let Some(fact) = facts.iter_mut().find(|f| f.id == id) else {
+        return Err(format!("fact not found: {id}"));
+    };
+    fact.text = text.to_string();
+    if let Some(t) = tags {
+        fact.tags = normalize_tags(t);
+    }
+    let updated = fact.clone();
+    rewrite_facts(paths, &facts)?;
+    Ok(updated)
+}
+
+/// Remove a fact by id. Returns the removed fact.
+pub fn forget_fact(paths: &HarnessPaths, id: &str) -> Result<Fact, String> {
+    let mut facts = load_facts(paths);
+    let Some(idx) = facts.iter().position(|f| f.id == id) else {
+        return Err(format!("fact not found: {id}"));
+    };
+    let removed = facts.remove(idx);
+    rewrite_facts(paths, &facts)?;
+    Ok(removed)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub retention_days: u64,
+    pub dry_run: bool,
+    pub sessions_removed: usize,
+    pub checkpoints_removed: usize,
+    pub bytes_freed: u64,
+}
+
+fn prune_tree(
+    dir: &std::path::Path,
+    cutoff_secs: u64,
+    now_secs: u64,
+    dry_run: bool,
+    removed: &mut usize,
+    bytes: &mut u64,
+) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            prune_tree(&path, cutoff_secs, now_secs, dry_run, removed, bytes);
+            if !dry_run {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if ft.is_file() {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(now_secs);
+            if now_secs.saturating_sub(mtime) >= cutoff_secs {
+                *bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                *removed += 1;
+                if !dry_run {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// Apply the retention policy to session logs and checkpoints older than
+/// `retention_days` (0 removes all existing files; use `dry_run` to preview).
+pub fn prune_old_files(
+    paths: &HarnessPaths,
+    retention_days: u64,
+    dry_run: bool,
+) -> Result<PruneReport, String> {
+    let now_secs = crate::util::unix_secs();
+    let cutoff_secs = retention_days.saturating_mul(86_400);
+    let mut report = PruneReport {
+        retention_days,
+        dry_run,
+        ..Default::default()
+    };
+    prune_tree(
+        &paths.sessions,
+        cutoff_secs,
+        now_secs,
+        dry_run,
+        &mut report.sessions_removed,
+        &mut report.bytes_freed,
+    );
+    prune_tree(
+        &paths.checkpoints,
+        cutoff_secs,
+        now_secs,
+        dry_run,
+        &mut report.checkpoints_removed,
+        &mut report.bytes_freed,
+    );
+    Ok(report)
+}
+
+/// Acquire an exclusive lock file for a session id. Stale locks whose PID is no
+/// longer alive are removed once. Returns the lock path for later release.
+pub fn acquire_session_lock(paths: &HarnessPaths, id: &str) -> Result<PathBuf, String> {
+    let path = session_path(paths, id).ok_or_else(|| format!("invalid session id: {id}"))?;
+    let lock = path.with_extension("lock");
+    fs::create_dir_all(&paths.sessions)
+        .map_err(|e| format!("create {}: {e}", paths.sessions.display()))?;
+    for attempt in 0..2 {
+        match OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(lock);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let pid = fs::read_to_string(&lock)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok());
+                let alive = pid.map(pid_alive).unwrap_or(false);
+                if !alive && attempt == 0 {
+                    let _ = fs::remove_file(&lock);
+                    continue;
+                }
+                return Err(format!(
+                    "session {id} is already locked by another active process{} (lock: {})",
+                    pid.map(|p| format!(" pid {p}")).unwrap_or_default(),
+                    lock.display()
+                ));
+            }
+            Err(e) => return Err(format!("create session lock {}: {e}", lock.display())),
+        }
+    }
+    Err(format!("could not acquire session lock for {id}"))
+}
+
+pub fn release_session_lock(lock: &std::path::Path) {
+    let _ = fs::remove_file(lock);
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sessions
 // ---------------------------------------------------------------------------
@@ -263,7 +457,8 @@ pub fn log_event(paths: &HarnessPaths, session_id: &str, event: Value) -> Result
     };
     obj.entry("ts")
         .or_insert_with(|| Value::String(utc_now_iso()));
-    let line = serde_json::to_string(&Value::Object(obj)).map_err(|e| e.to_string())?;
+    let line =
+        redact_secrets(&serde_json::to_string(&Value::Object(obj)).map_err(|e| e.to_string())?);
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -559,6 +754,58 @@ mod tests {
         let events = read_session_events(&paths, &id);
         assert_eq!(events.len(), 4);
         assert_eq!(latest_session_id(&paths).as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn facts_can_be_edited_forgotten_and_logs_are_redacted() {
+        let (_tmp, paths) = setup();
+        let f = add_fact(&paths, "Old fact text", &["a".into()], "cli").unwrap();
+        let updated = update_fact(&paths, &f.id, "New fact text", Some(&["b".into()])).unwrap();
+        assert_eq!(updated.text, "New fact text");
+        assert_eq!(updated.tags, vec!["b".to_string()]);
+        assert_eq!(updated.created_at, f.created_at);
+        assert!(
+            update_fact(
+                &paths,
+                &f.id,
+                "token sk-abcdefghijklmnopqrstuvwxyz123",
+                None
+            )
+            .is_err()
+        );
+        let removed = forget_fact(&paths, &f.id).unwrap();
+        assert_eq!(removed.id, f.id);
+        assert!(load_facts(&paths).is_empty());
+        assert!(forget_fact(&paths, &f.id).is_err());
+
+        let id = new_session_id(&paths);
+        log_event(&paths, &id, json!({"type":"message","role":"user","content":"my key sk-abcdefghijklmnopqrstuvwxyz123456 ok"})).unwrap();
+        let raw = fs::read_to_string(session_path(&paths, &id).unwrap()).unwrap();
+        assert!(
+            !raw.contains("sk-abcdefghijklmnopqrstuvwxyz123456"),
+            "{raw}"
+        );
+        assert!(raw.contains("[REDACTED]"), "{raw}");
+        assert!(raw.contains(" ok"), "{raw}");
+    }
+
+    #[test]
+    fn prune_and_session_lock_behaviour() {
+        let (_tmp, paths) = setup();
+        let id = new_session_id(&paths);
+        log_session_start(&paths, &id, "m", false).unwrap();
+        let lock = acquire_session_lock(&paths, &id).unwrap();
+        let err = acquire_session_lock(&paths, &id).unwrap_err();
+        assert!(err.contains("already locked"), "{err}");
+        release_session_lock(&lock);
+        let lock2 = acquire_session_lock(&paths, &id).unwrap();
+        release_session_lock(&lock2);
+        let dry = prune_old_files(&paths, 0, true).unwrap();
+        assert_eq!(dry.sessions_removed, 1);
+        assert!(session_exists(&paths, &id));
+        let real = prune_old_files(&paths, 0, false).unwrap();
+        assert_eq!(real.sessions_removed, 1);
+        assert!(!session_exists(&paths, &id));
     }
 
     #[test]
