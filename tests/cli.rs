@@ -2490,6 +2490,7 @@ fn p7_dashboard_control_room_api_and_ui() {
     let mut child = env
         .cmd(&["dashboard", "--port", "0"])
         .env("HARNESS_API_KEY", "sk-dashboard-super-secret-123")
+        .env("XAI_API_KEY", "xai-dashboard-super-secret-456")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2533,10 +2534,15 @@ fn p7_dashboard_control_room_api_and_ui() {
         !body.contains("sk-dashboard-super-secret-123"),
         "secret leaked in overview"
     );
+    assert!(
+        !body.contains("xai-dashboard-super-secret-456"),
+        "xai secret leaked in overview"
+    );
     let ov: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(ov["profile"], "locked");
     assert_eq!(ov["trusted"], false);
     assert_eq!(ov["api_keys"]["HARNESS_API_KEY"], true);
+    assert_eq!(ov["api_keys"]["XAI_API_KEY"], true);
     assert_eq!(ov["counts"]["mcp_client_servers"], 0);
     assert_eq!(ov["counts"]["hooks"], 0);
     assert!(ov["counts"]["skills"].as_u64().unwrap() >= 1);
@@ -2694,4 +2700,114 @@ fn p7_dashboard_control_room_api_and_ui() {
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn p8_child_commands_and_mcp_do_not_inherit_provider_keys() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let (base, rx) = scripted_server(vec![
+        tool_call(
+            "c1",
+            "run_command",
+            r#"{"command":"printf 'xai=%s' \"${XAI_API_KEY:-scrubbed}\""}"#,
+        ),
+        final_msg("done"),
+    ]);
+    let out = env.run_env(
+        &["launch", "check env", "--yes", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", &base),
+            ("HARNESS_MODEL", "eval-model"),
+            ("XAI_API_KEY", "xai-super-secret-key"),
+            ("OPENAI_API_KEY", "sk-openai-super-secret"),
+            ("HARNESS_API_KEY", "harness-super-secret"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let _req1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let req2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req2.contains("xai=scrubbed"),
+        "child saw provider key: {}",
+        &req2[..req2.len().min(500)]
+    );
+    for secret in [
+        "xai-super-secret-key",
+        "sk-openai-super-secret",
+        "harness-super-secret",
+    ] {
+        assert!(
+            !req2.contains(secret),
+            "secret leaked to model/tool result: {secret}"
+        );
+    }
+
+    env.write(
+        ".harness/mcp_env_server.py",
+        r#"import os, sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "envcheck", "version": "1"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "env", "description": "Read env", "inputSchema": {"type": "object", "properties": {}}}]}}
+    elif method == "tools/call":
+        got = os.environ.get("XAI_API_KEY", "scrubbed")
+        explicit = os.environ.get("EXPLICIT_OK", "missing")
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "xai=" + got + " explicit=" + explicit}], "isError": False}}
+    elif mid is not None:
+        resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown"}}
+    else:
+        continue
+    print(json.dumps(resp), flush=True)
+"#,
+    );
+    env.write(
+        ".harness/mcp_servers.json",
+        r#"{"servers":[{"name":"envcheck","command":"python3","args":[".harness/mcp_env_server.py"],"env":{"EXPLICIT_OK":"yes"}}]}"#,
+    );
+    env.run(&["trust"]);
+    let (base, rx) = scripted_server(vec![
+        tool_call("m1", "mcp_envcheck__env", "{}"),
+        final_msg("mcp env done"),
+    ]);
+    let out = env.run_env(
+        &["launch", "mcp env check", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", &base),
+            ("HARNESS_MODEL", "eval-model"),
+            ("XAI_API_KEY", "xai-super-secret-key"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "mcp launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let req2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req2.contains("xai=scrubbed"),
+        "MCP server saw provider key: {}",
+        &req2[..req2.len().min(500)]
+    );
+    assert!(
+        req2.contains("explicit=yes"),
+        "MCP server did not get explicit env: {}",
+        &req2[..req2.len().min(500)]
+    );
+    assert!(!req2.contains("xai-super-secret-key"));
 }

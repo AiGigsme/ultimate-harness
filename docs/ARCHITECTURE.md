@@ -636,3 +636,11 @@ are sandboxed even when invoked from another harness.
 - **Tests:** `tests/cli.rs::p7_dashboard_control_room_api_and_ui` starts the real server on port 0,
   parses the printed tokenized URL, asserts unauthenticated 403, HTML shell, profile/config/model/
   memory/tasks/MCP/hook endpoints, redaction, capabilities/skills/trace/eval/404 behaviors.
+
+## 18. v0.7.2 provider key hygiene
+
+- Child process environments are scrubbed of known provider credentials (`HARNESS_API_KEY`,
+  provider-specific `*_API_KEY` list) in `exec::run_shell_sandboxed` (covers run_command,
+  run_build/run_test/run_lint, play steps, hooks, custom tools) and in `mcp_client::McpClient::start`
+  before applying explicit manifest `env`. Model calls still read keys from `uh`'s own process env.
+- Dashboard `/api/overview` `api_keys` map includes booleans for every known provider key var.

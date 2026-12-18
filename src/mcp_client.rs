@@ -114,10 +114,15 @@ impl McpClient {
         env: &HashMap<String, String>,
         root: &Path,
     ) -> Result<(Self, Vec<McpTool>), String> {
-        let mut child = Command::new(command)
-            .args(args)
-            .current_dir(root)
-            .envs(env)
+        let mut cmd = Command::new(command);
+        cmd.args(args).current_dir(root);
+        // Do not leak harness/provider API keys to project-configured MCP servers;
+        // only the manifest's explicit `env` entries are passed.
+        for key in crate::exec::SECRET_ENV_VARS {
+            cmd.env_remove(key);
+        }
+        cmd.envs(env);
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

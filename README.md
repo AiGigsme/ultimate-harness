@@ -369,6 +369,43 @@ set provider/model/base URL (see trust policy below). The native Anthropic adapt
 tool definitions to `input_schema`, assistant tool calls to `tool_use` blocks, tool results to
 `user` `tool_result` blocks, and maps `stop_reason` to harness finish reasons.
 
+## Securely configuring provider API keys (including xAI / Grok)
+
+`uh` never writes API keys into `.harness/config.json`, `model.json`, memory, logs, or the dashboard —
+keys are read only from environment variables. For xAI/Grok use the `xai` provider and
+`XAI_API_KEY`:
+
+```bash
+# 1. Store the key once in the macOS Keychain (prompts without echoing; no key in history/files)
+security add-generic-password -a "$USER" -s uh-xai -U -w
+
+# 2. Persist provider/model selection (non-secret user-level ~/.ultimate-harness/model.json)
+uh model grok-4 --provider xai      # or omit model to let `uh` query xAI /models
+
+# 3. Run `uh` with the key injected only into this process
+XAI_API_KEY="$(security find-generic-password -a "$USER" -s uh-xai -w)" uh doctor
+XAI_API_KEY="$(security find-generic-password -a "$USER" -s uh-xai -w)" uh launch "explain this repo" --read-only
+```
+
+Optional zsh helper (puts the retrieval in a function, not your history):
+
+```zsh
+uhxai() { XAI_API_KEY="$(security find-generic-password -a "$USER" -s uh-xai -w)" uh "$@"; }
+# then: uhxai launch "fix the failing test"
+```
+
+Security notes:
+- Prefer a per-command injection or Keychain helper over `export XAI_API_KEY=...` in `.zshrc`.
+- Never put keys in tracked files, `HARNESS.md`, `AGENTS.md`, memory, or skills. `uh` refuses
+  secret-looking memory writes and redacts secret-looking patterns in logs, but that is a safety
+  net, not a reason to store credentials there.
+- `HARNESS_API_KEY` overrides provider-specific keys; don't leave it exported globally.
+- Since v0.7.2, child commands (`run_command`, builds/tests/lint, plays, hooks, custom tools) and
+  MCP client servers have provider key env vars scrubbed before spawn, so a project script cannot
+  read `XAI_API_KEY` from `uh`'s environment; MCP servers receive only their explicit manifest `env`.
+- The dashboard shows keys only as set/unset booleans and redacts MCP `env` values.
+- `uh model` / dashboard model selection store only provider/model/base URL; keys stay outside the repo.
+
 ## Sandboxed command execution
 
 ```json

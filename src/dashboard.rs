@@ -111,6 +111,13 @@ impl Ctx {
             crate::util::run_git(&self.paths.root, &["rev-parse", "--abbrev-ref", "HEAD"]);
         let git_dirty = crate::util::run_git(&self.paths.root, &["status", "--porcelain"])
             .map(|s| s.lines().count());
+        let mut api_keys = serde_json::Map::new();
+        for k in crate::exec::SECRET_ENV_VARS {
+            let set = std::env::var(k)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            api_keys.insert((*k).to_string(), json!(set));
+        }
         json!({
             "version": VERSION,
             "workspace": self.paths.root,
@@ -132,11 +139,7 @@ impl Ctx {
             "git": {"branch": git_branch, "dirty_files": git_dirty},
             "config": raw,
             "effective_config": eff,
-            "api_keys": {
-                "HARNESS_API_KEY": std::env::var("HARNESS_API_KEY").map(|v| !v.trim().is_empty()).unwrap_or(false),
-                "ANTHROPIC_API_KEY": std::env::var("ANTHROPIC_API_KEY").map(|v| !v.trim().is_empty()).unwrap_or(false),
-                "OPENAI_API_KEY": std::env::var("OPENAI_API_KEY").map(|v| !v.trim().is_empty()).unwrap_or(false),
-            },
+            "api_keys": api_keys,
             "project_map_exists": target_json.is_file(),
         })
     }

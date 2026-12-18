@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.2 — 2026-12-18 (provider key hygiene)
+
+- **Child processes no longer inherit provider API keys:** all shell commands run by the harness
+  (`run_command`, builds, tests, lint, plays, hooks, custom tools) strip known credential env vars
+  (`HARNESS_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
+  `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `TOGETHER_API_KEY`,
+  `FIREWORKS_API_KEY`, `GEMINI_API_KEY`) before spawn. MCP client servers also strip them; only
+  explicit `.harness/mcp_servers.json` `env` entries are passed.
+- **Dashboard Overview** reports set/unset for all known provider key env vars (including
+  `XAI_API_KEY` for Grok), still booleans only — never values.
+- **Docs:** README now shows how to configure xAI/Grok and store provider keys in macOS Keychain
+  instead of repo/shell-history files.
+- **Tests:** new `p8_child_commands_and_mcp_do_not_inherit_provider_keys` drives a scripted agent
+  `run_command` + a Python MCP server with provider keys in `uh`'s environment and verifies children
+  see them scrubbed while explicit MCP env still passes; 84 unit + 28 CLI = 112 tests.
+
 ## v0.7.1 — 2026-12-18 (Control Room fixes)
 
 - Fix Overview counts showing `[object Object]` for MCP client servers and hooks (`Result` was

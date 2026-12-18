@@ -9,6 +9,29 @@ use std::time::{Duration, Instant};
 
 const CAPTURE_CAP: usize = 512 * 1024;
 
+/// Provider credentials known to the harness. Child commands (tools, builds,
+/// tests, plays, hooks) must never inherit these from `uh`'s own environment.
+pub const SECRET_ENV_VARS: &[&str] = &[
+    "HARNESS_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "GEMINI_API_KEY",
+];
+
+/// Strip harness/provider credentials from a child command's environment.
+pub fn strip_secret_env(cmd: &mut Command) {
+    for key in SECRET_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CmdOutput {
     pub exit_code: Option<i32>,
@@ -151,6 +174,7 @@ pub fn run_shell_sandboxed(
             }
         };
     let mut cmd = Command::new(&program);
+    strip_secret_env(&mut cmd);
     cmd.args(&args)
         .current_dir(root)
         .env("HARNESS_WORKSPACE", root.to_string_lossy().to_string())

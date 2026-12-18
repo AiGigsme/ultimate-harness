@@ -559,3 +559,13 @@ runs, UI/TUI editor surface.
 - Live `uh update --apply --json` upgraded installed 0.7.0 → 0.7.1 (SHA-256 verified); installed
   eval 9/9 52/52; live dashboard smoke: overview 0.7.1, numeric counts (`mcp_client_servers`: 0,
   `hooks`: 0, `skills`: 8, `tasks`: 0, `mcp_client_error`: null), live badge present.
+
+### Post-AIB v0.7.2 provider key hygiene
+
+- `exec::SECRET_ENV_VARS` + `strip_secret_env` strip harness/provider credential env vars from all
+  child shell commands (tools, builds/tests/lint, plays, hooks, custom tools). `mcp_client` strips
+  them before applying the manifest's explicit `env` (so explicit env still works, parent keys never
+  leak). Dashboard overview API-key booleans now cover all known provider keys including
+  `XAI_API_KEY`; still set/unset only. README documents xAI/Grok setup + macOS Keychain workflow.
+- Test `p8_child_commands_and_mcp_do_not_inherit_provider_keys`: scripted `run_command` and Python
+  MCP server verify provider keys are scrubbed and explicit MCP env passes. 84 unit + 28 CLI = 112.
