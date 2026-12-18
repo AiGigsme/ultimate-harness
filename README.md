@@ -634,8 +634,12 @@ automatic deterministic skill synthesis + memory distillation (`uh learn`, REPL 
 `auto_learn: true`, learned skill files + deduplicated facts). Verified locally on macOS (arm64)
 with Rust 1.100.1: 84 unit + 25 end-to-end CLI tests (109 total) passing, Clippy `-D warnings` clean,
 `cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks; live Ollama and release evidence
-for v0.2-v0.4 remains applicable. Still next: concurrent/background campaigns, external benchmark
-runs, and a TUI/editor surface.
+for v0.2-v0.4 remains applicable. Published at `https://github.com/AiGigsme/ultimate-harness` with release
+`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.5.0` (`uh-macos-aarch64` Developer ID
+signed, `uh-linux-x86_64`, `SHA256SUMS`); live `uh update --apply --json` upgraded installed 0.4.0 to
+0.5.0 with SHA-256 verification (sha256 `f488dcdc…`), and installed `uh eval --json` passed 9/9
+scenarios / 52/52 checks. Still next: concurrent/background campaigns, external benchmark runs, and a
+TUI/editor surface.
 ## License
 
 MIT

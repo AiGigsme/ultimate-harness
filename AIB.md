@@ -475,3 +475,15 @@ runs, UI/TUI editor surface.
 - **Still open:** concurrent/background campaigns (worktree delegate exists; orchestration is
   sequential per parent), external benchmark dataset runs, TUI/editor surface, automatic hosted
   MCP OAuth flows.
+
+### Post-AIB v0.5.0 release evidence
+
+- Release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.5.0`:
+  `uh-macos-aarch64` (Developer ID signed, sha256
+  `f488dcdc89502624394ecee29cbae3df32450523dccec72b7419552e9e0754f9`), `uh-linux-x86_64`
+  (CI-built, sha256 `9818d36ec97dfb528bbbb77b8f3a252a3375838bf22fb6ccdf1910cf7db54a23`),
+  `SHA256SUMS`.
+- Live self-update: installed 0.4.0 `uh update --apply --json` →
+  `{"current":"0.4.0","message":"Updated /Users/mackbook/.local/bin/uh from v0.4.0 to v0.5.0 (SHA-256 verified)","ok":true}`;
+  installed 0.5.0 sha matches signed asset, `uh eval --json` 9/9 scenarios / 52/52 checks.
+- CI run 50393013116: Ubuntu green; macOS runner was still queued at release time (capacity delay).
