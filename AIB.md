@@ -692,3 +692,20 @@ runs, UI/TUI editor surface.
   sandbox policy switches + MCP/hook toggles.
 - **Tests:** p12 end-to-end dashboard test covers map scan/select, sandbox presets, director chat +
   plan with scripted route, worker constructor auto-merge and constructed file. 85 unit + 32 CLI = 117.
+
+### Post-AIB v0.10.0 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50447326646` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.0` (`uh-macos-aarch64` signed
+  sha256 `473889eef41fe3a49b7398dbbcd96916cd57db4c0a7161751de300561f89d673`, `uh-linux-x86_64` sha256
+  `0ca297d37bec9232e773e94d21f83cf7dc972c0a65000051fc9d3b75c0268c12`, `SHA256SUMS`).
+- Note: first CI run 50447027736 failed `p12` on Ubuntu because fresh constructor project had no
+  repo-local git identity for worker commits (macOS used global identity); fixed in 52a6908 by
+  configuring repo-local fallback user.name/user.email before initial commit; re-run green.
+- Live `uh update --apply --json` upgraded installed 0.9.3 → 0.10.0 (SHA-256 verified); installed
+  eval 9/9 52/52. Browser smoke (real hierarchy director xai:grok-4.20-0309-non-reasoning /
+  worker ollama:gpt-oss:20b in trusted uh-playground): Orchestrator/Constructor route dots green
+  `connected · 12 models` / `connected · 2 models`, PC Mind Map rendered 89 projects / 6 domains
+  with `Connected to Orchestrator` badge and canvas 1132x1276, Sandbox showed developer/trusted +
+  backend availability + resource rows + switches, zero console errors.

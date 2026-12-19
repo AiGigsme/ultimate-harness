@@ -742,6 +742,13 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
+Published at `https://github.com/AiGigsme/ultimate-harness` with CI run 50447326646 green on
+Ubuntu + macOS and release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.0`
+(`uh-macos-aarch64` signed sha256 `473889ee…`, `uh-linux-x86_64`, `SHA256SUMS`); live
+`uh update --apply --json` upgraded installed 0.9.3 → 0.10.0 with SHA-256 verification and live
+browser smoke verified Orchestrator/Constructor routes, 89-project PC Mind Map with green connected
+badge, and Sandbox resources/switches with zero console errors.
+
 Version `0.10.0` — Visual Orchestration in the Control Room: interactive **PC Mind Map**,
 **Orchestrator** (chat + director-model plan generation), **Constructor** (worker-model background
 build of the plan into a fresh git project with worktree auto-merge), and **Sandbox** (resource cards
