@@ -14,7 +14,7 @@ use crate::detect::{self, ProjectInfo};
 use crate::exec::run_shell_sandboxed;
 use crate::hooks;
 use crate::sandbox::{ResolvedSandbox, SandboxMode};
-use crate::tools::ApprovalMode;
+use crate::tools::{self, ApprovalMode};
 use crate::ui;
 use crate::util::{head_tail_chars, truncate_chars, utc_now_iso, write_atomic};
 
@@ -110,6 +110,7 @@ pub struct PlayRunOptions {
     pub config: Config,
     pub project: ProjectInfo,
     pub approval: ApprovalMode,
+    pub yes: bool,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub role: Option<String>,
@@ -516,6 +517,16 @@ pub fn run_play(
         opts.sandbox_network,
         &paths.root,
     )?;
+    let requested_sandbox = opts.sandbox_mode.unwrap_or(opts.config.sandbox.mode);
+    let (approval, guard_warning) =
+        tools::guard_unsandboxed_auto(opts.approval, requested_sandbox, sandbox.backend, opts.yes);
+    if let Some(warning) = &guard_warning {
+        if opts.quiet {
+            eprintln!("uh: warning: {warning}");
+        } else {
+            ui::warn(warning);
+        }
+    }
     let build_sandbox = sandbox.for_build(trusted);
 
     if !opts.quiet {
@@ -592,7 +603,7 @@ pub fn run_play(
                         info.source_files,
                         info.stacks.len()
                     );
-                    if opts.approval == ApprovalMode::ReadOnly {
+                    if approval == ApprovalMode::ReadOnly {
                         msg.push_str("; read-only: no files written");
                         passed = true;
                     } else {
@@ -631,7 +642,7 @@ pub fn run_play(
             }
             StepKind::Command => {
                 let command = step.command.clone().unwrap_or_default();
-                if opts.approval == ApprovalMode::ReadOnly {
+                if approval == ApprovalMode::ReadOnly {
                     passed = false;
                     let msg =
                         format!("read-only mode: command execution denied (would run `{command}`)");
@@ -643,7 +654,7 @@ pub fn run_play(
                     // need explicit consent in ask mode; --yes is opt-in auto
                     // approval and `uh trust` pre-approves project-defined plays.
                     let allowed = if opts.custom_play && !trusted {
-                        if opts.approval == ApprovalMode::Auto {
+                        if approval == ApprovalMode::Auto {
                             true
                         } else {
                             ui::warn(
@@ -720,7 +731,8 @@ pub fn run_play(
                     base_url: opts.base_url.clone(),
                     api_key: None,
                     max_steps: None,
-                    approval: opts.approval,
+                    approval,
+                    yes: opts.yes,
                     session_id: None,
                     resume: false,
                     quiet: opts.quiet,
@@ -872,7 +884,7 @@ pub fn run_play(
         finished_at: utc_now_iso(),
         steps: results,
     };
-    if opts.approval != ApprovalMode::ReadOnly {
+    if approval != ApprovalMode::ReadOnly {
         fs::create_dir_all(&paths.state)
             .map_err(|e| format!("create {}: {e}", paths.state.display()))?;
         let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -940,6 +952,7 @@ mod tests {
             config: Config::default(),
             project: info,
             approval: ApprovalMode::Auto,
+            yes: false,
             model: Some("fake".into()),
             provider: None,
             role: None,

@@ -660,6 +660,8 @@ Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
 | `locked` | `uh profile locked` / `uh trust --revoke` | ignored/skipped | ask prompts (untrusted); `--yes` explicit override | denied |
 
 Profiles are per-user/per-workspace in `~/.ultimate-harness/trust.json`, never repo-controlled.
+If no sandbox backend is available and `sandbox.mode` is `auto`, developer falls back to
+ask-before-mutating; Campaign and Constructor refuse to run. Pass `--sandbox none` to opt out explicitly.
 `--read-only` always forces plan; `--yes` opts into auto for one run. `uh profile --json` reports
 exact capabilities (`project_config`, `hooks`, `custom_plays`, `custom_tools`, `role_routing`,
 `workspace_edits`, `build_test_lint`, `trusted_build_network`, `run_command_network`), and the launch

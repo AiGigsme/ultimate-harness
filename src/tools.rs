@@ -15,7 +15,7 @@ use crate::detect::{self, ProjectInfo};
 use crate::exec::run_shell_sandboxed;
 use crate::hooks;
 use crate::memory;
-use crate::sandbox::ResolvedSandbox;
+use crate::sandbox::{ResolvedSandbox, SandboxMode};
 use crate::skills;
 use crate::ui;
 use crate::util::{
@@ -97,6 +97,50 @@ pub fn effective_approval(
         return ApprovalMode::Ask;
     }
     configured
+}
+
+/// Returns the approval to actually use plus an optional warning.
+/// `requested` = CLI override if any, else config policy mode.
+pub fn guard_unsandboxed_auto(
+    approval: ApprovalMode,
+    requested: SandboxMode,
+    resolved: SandboxMode,
+    yes: bool,
+) -> (ApprovalMode, Option<String>) {
+    if approval == ApprovalMode::Auto
+        && requested == SandboxMode::Auto
+        && resolved == SandboxMode::None
+    {
+        let warning = if yes {
+            "No sandbox backend available (sandbox=auto resolved to none); commands would run directly on this machine. --yes keeps auto approval for this run without a sandbox. Install bubblewrap (Linux) or pass --sandbox none to accept unsandboxed auto mode."
+                .to_string()
+        } else {
+            "No sandbox backend available (sandbox=auto resolved to none); commands would run directly on this machine. Approval downgraded to ask. Install bubblewrap (Linux) or pass --sandbox none to accept unsandboxed auto mode."
+                .to_string()
+        };
+        if yes {
+            (ApprovalMode::Auto, Some(warning))
+        } else {
+            (ApprovalMode::Ask, Some(warning))
+        }
+    } else {
+        (approval, None)
+    }
+}
+
+/// Unattended workers (campaign / Constructor) cannot downgrade to Ask because
+/// nobody is there to answer prompts; refuse to start when auto resolved to none.
+pub fn unattended_unsandboxed_error(
+    requested: SandboxMode,
+    resolved: SandboxMode,
+) -> Result<(), String> {
+    if requested == SandboxMode::Auto && resolved == SandboxMode::None {
+        return Err(
+            "No sandbox backend available (sandbox=auto resolved to none); refusing to start unattended workers because commands would run directly on this machine without approval. Install bubblewrap (Linux) or pass --sandbox none to accept unsandboxed auto mode."
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1946,5 +1990,80 @@ mod custom_tool_tests {
             fs::write(&manifest, bad).unwrap();
             assert!(load_custom_tools(&paths).is_err(), "should reject: {bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod approval_guard_tests {
+    use super::*;
+
+    #[test]
+    fn guard_unsandboxed_auto_downgrades_and_warns() {
+        let (mode, warn) = guard_unsandboxed_auto(
+            ApprovalMode::Auto,
+            SandboxMode::Auto,
+            SandboxMode::None,
+            false,
+        );
+        assert_eq!(mode, ApprovalMode::Ask);
+        let warn = warn.expect("warning expected");
+        assert!(warn.contains("downgraded to ask"), "{warn}");
+        assert!(warn.contains("sandbox=auto resolved to none"), "{warn}");
+
+        let (mode, warn) = guard_unsandboxed_auto(
+            ApprovalMode::Auto,
+            SandboxMode::Auto,
+            SandboxMode::None,
+            true,
+        );
+        assert_eq!(mode, ApprovalMode::Auto);
+        let warn = warn.expect("warning expected");
+        assert!(warn.contains("--yes keeps auto approval"), "{warn}");
+
+        let (mode, warn) = guard_unsandboxed_auto(
+            ApprovalMode::Auto,
+            SandboxMode::None,
+            SandboxMode::None,
+            false,
+        );
+        assert_eq!(mode, ApprovalMode::Auto);
+        assert!(warn.is_none());
+
+        let (mode, warn) = guard_unsandboxed_auto(
+            ApprovalMode::Auto,
+            SandboxMode::Auto,
+            SandboxMode::Bwrap,
+            false,
+        );
+        assert_eq!(mode, ApprovalMode::Auto);
+        assert!(warn.is_none());
+
+        let (mode, warn) = guard_unsandboxed_auto(
+            ApprovalMode::Auto,
+            SandboxMode::Auto,
+            SandboxMode::SandboxExec,
+            false,
+        );
+        assert_eq!(mode, ApprovalMode::Auto);
+        assert!(warn.is_none());
+
+        for approval in [ApprovalMode::Ask, ApprovalMode::ReadOnly] {
+            let (mode, warn) =
+                guard_unsandboxed_auto(approval, SandboxMode::Auto, SandboxMode::None, false);
+            assert_eq!(mode, approval);
+            assert!(warn.is_none());
+        }
+    }
+
+    #[test]
+    fn unattended_campaign_and_constructor_sandbox_rejects_auto_none() {
+        assert!(
+            unattended_unsandboxed_error(SandboxMode::Auto, SandboxMode::None)
+                .unwrap_err()
+                .contains("refusing to start unattended workers")
+        );
+        assert!(unattended_unsandboxed_error(SandboxMode::Auto, SandboxMode::Bwrap).is_ok());
+        assert!(unattended_unsandboxed_error(SandboxMode::Auto, SandboxMode::SandboxExec).is_ok());
+        assert!(unattended_unsandboxed_error(SandboxMode::None, SandboxMode::None).is_ok());
     }
 }

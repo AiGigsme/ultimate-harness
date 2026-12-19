@@ -99,6 +99,8 @@ pub struct AgentOptions {
     pub api_key: Option<String>,
     pub max_steps: Option<usize>,
     pub approval: ApprovalMode,
+    /// True when the user explicitly passed `--yes` for this run.
+    pub yes: bool,
     pub session_id: Option<String>,
     pub resume: bool,
     pub quiet: bool,
@@ -121,6 +123,7 @@ impl Default for AgentOptions {
             api_key: None,
             max_steps: None,
             approval: ApprovalMode::Ask,
+            yes: false,
             session_id: None,
             resume: false,
             quiet: false,
@@ -373,6 +376,7 @@ pub struct AgentSession {
     pub role: Option<String>,
     pub api: ApiKind,
     pub approval: ApprovalMode,
+    pub yes: bool,
     pub profile: AutonomyProfile,
     pub trusted: bool,
     pub mcp: McpRegistry,
@@ -545,17 +549,26 @@ impl AgentSession {
             options.sandbox_network,
             &paths.root,
         )?;
+        let requested_sandbox = options.sandbox_mode.unwrap_or(config.sandbox.mode);
+        let (approval, guard_warning) = crate::tools::guard_unsandboxed_auto(
+            options.approval,
+            requested_sandbox,
+            sandbox.backend,
+            options.yes,
+        );
+        if let Some(warning) = &guard_warning {
+            if options.quiet {
+                eprintln!("uh: warning: {warning}");
+            } else {
+                ui::warn(warning);
+            }
+        }
         let project = options
             .project
             .clone()
             .unwrap_or_else(|| context::load_context_project(&paths));
-        let system_prompt = context::build_system_prompt(
-            &paths,
-            &config,
-            &project,
-            options.approval.label(),
-            trusted,
-        );
+        let system_prompt =
+            context::build_system_prompt(&paths, &config, &project, approval.label(), trusted);
 
         let existing: Option<String> = if options.resume {
             match &options.session_id {
@@ -609,6 +622,17 @@ impl AgentSession {
             (id, false, Vec::new(), Vec::new(), 0, 0, 0.0, false, lock)
         };
 
+        if let Some(warning) = &guard_warning {
+            let _ = memory::log_event(
+                &paths,
+                &session_id,
+                json!({
+                    "type": "sandbox_guard",
+                    "warning": warning,
+                    "approval": approval.label(),
+                }),
+            );
+        }
         let forced_final = config.forced_final;
         let temperature = config.temperature;
         let mut session = Self {
@@ -625,7 +649,8 @@ impl AgentSession {
             model_source,
             role: role_name,
             api: target.api,
-            approval: options.approval,
+            approval,
+            yes: options.yes,
             profile,
             trusted,
             mcp,
@@ -1497,6 +1522,7 @@ impl AgentSession {
             },
             max_steps: Some(max_steps),
             approval: self.approval,
+            yes: self.yes,
             session_id: None,
             resume: false,
             quiet: true,

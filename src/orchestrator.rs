@@ -1189,6 +1189,9 @@ pub fn start_constructor(
     };
     let route = resolve_route(root, Some("worker"), &["director"])?;
     let director = resolve_route(root, Some("director"), &[]).ok();
+    let default_sandbox = Config::default().sandbox;
+    let resolved_sandbox = ResolvedSandbox::resolve(&default_sandbox, None, None, root)?;
+    crate::tools::unattended_unsandboxed_error(default_sandbox.mode, resolved_sandbox.backend)?;
     let dest = expand_destination(destination)?;
     if dest.exists() {
         let non_empty = fs::read_dir(&dest)

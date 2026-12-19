@@ -68,8 +68,23 @@ impl Ctx {
 
     fn overview(&self) -> Value {
         let (raw, trusted, profile, eff) = self.settings();
-        let approval =
+        let base_approval =
             tools::effective_approval_with_profile(&raw.approval, trusted, profile, false, false);
+        let sandbox_resolved =
+            crate::sandbox::ResolvedSandbox::resolve(&eff.sandbox, None, None, &self.paths.root);
+        let sandbox_backend = sandbox_resolved
+            .as_ref()
+            .map(|s| s.backend)
+            .unwrap_or(crate::sandbox::SandboxMode::None);
+        let (approval, _) =
+            tools::guard_unsandboxed_auto(base_approval, eff.sandbox.mode, sandbox_backend, false);
+        let auto_edits_reason = if base_approval == tools::ApprovalMode::Auto
+            && approval != tools::ApprovalMode::Auto
+        {
+            Some("no sandbox")
+        } else {
+            None
+        };
         let selection = provider::load_selection();
         let target = resolve_target(&raw, trusted, &selection);
         let model_info = match &target {
@@ -82,7 +97,7 @@ impl Ctx {
             }),
             Err(e) => json!({"error": e}),
         };
-        let sandbox = crate::sandbox::ResolvedSandbox::resolve(&eff.sandbox, None, None, &self.paths.root)
+        let sandbox = sandbox_resolved
             .map(|s| json!({"active": s.label(), "backend": s.backend.label(), "network": s.network, "build_network": s.build_network, "availability": crate::sandbox::backend_status_line()}))
             .unwrap_or_else(|e| json!({"error": e}));
         let facts = memory::load_facts(&self.paths).len();
@@ -125,6 +140,7 @@ impl Ctx {
             "trusted": trusted,
             "approval_mode": approval.label(),
             "auto_edits": approval == tools::ApprovalMode::Auto,
+            "auto_edits_reason": auto_edits_reason,
             "model": model_info,
             "sandbox": sandbox,
             "counts": {

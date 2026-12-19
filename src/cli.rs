@@ -267,6 +267,7 @@ fn play_opts_from_flags(
         config: cfg,
         project: info,
         approval,
+        yes: p.flag("--yes"),
         model: p.value("--model").map(|s| s.to_string()),
         provider: p.value("--provider").map(|s| s.to_string()),
         role: p.value("--role").map(|s| s.to_string()),
@@ -373,6 +374,7 @@ fn cmd_init(args: &[String]) -> i32 {
             config: cfg,
             project: info,
             approval: ApprovalMode::ReadOnly,
+            yes: false,
             model: None,
             provider: None,
             role: None,
@@ -860,6 +862,7 @@ fn build_launch_options(
         api_key: None,
         max_steps,
         approval,
+        yes: p.flag("--yes"),
         session_id,
         resume,
         quiet,
@@ -1074,6 +1077,7 @@ fn repl_play(session: &mut AgentSession, play_name: &str) -> Result<bool, String
         config: session.config.clone(),
         project: info,
         approval: session.approval,
+        yes: session.yes,
         model: Some(session.model.clone()),
         provider: Some(session.provider_id.clone()),
         role: session.role.clone(),
@@ -2895,7 +2899,17 @@ fn cmd_profile(args: &[String]) -> i32 {
     let cfg = HarnessPaths::new(&root).load_config();
     let (effective_cfg, _) = cfg.effective_for_trust(trusted);
     let approval = effective_mode(&effective_cfg, trusted, profile, false, false);
-    let auto_edits = approval == ApprovalMode::Auto;
+    let sandbox_backend = ResolvedSandbox::resolve(&effective_cfg.sandbox, None, None, &root)
+        .map(|s| s.backend)
+        .unwrap_or(SandboxMode::None);
+    let (effective_approval, _) =
+        tools::guard_unsandboxed_auto(approval, effective_cfg.sandbox.mode, sandbox_backend, false);
+    let auto_edits = effective_approval == ApprovalMode::Auto;
+    let auto_edits_reason = if approval == ApprovalMode::Auto && !auto_edits {
+        Some("no sandbox")
+    } else {
+        None
+    };
     if p.flag("--json") {
         println!(
             "{}",
@@ -2903,16 +2917,17 @@ fn cmd_profile(args: &[String]) -> i32 {
                 "workspace": root,
                 "profile": profile.label(),
                 "trusted": trusted,
-                "effective_approval": approval.label(),
+                "effective_approval": effective_approval.label(),
                 "auto_edits": auto_edits,
+                "auto_edits_reason": auto_edits_reason,
                 "capabilities": {
                     "project_config": trusted,
                     "hooks": trusted,
                     "custom_plays": trusted,
                     "custom_tools": trusted,
                     "role_routing": trusted,
-                    "workspace_edits": approval != ApprovalMode::ReadOnly,
-                    "build_test_lint": approval != ApprovalMode::ReadOnly,
+                    "workspace_edits": effective_approval != ApprovalMode::ReadOnly,
+                    "build_test_lint": effective_approval != ApprovalMode::ReadOnly,
                     "trusted_build_network": trusted && effective_cfg.sandbox.build_network,
                     "run_command_network": effective_cfg.sandbox.network
                 }
@@ -2927,8 +2942,14 @@ fn cmd_profile(args: &[String]) -> i32 {
             "effective",
             &format!(
                 "approval={} · auto-edits={}",
-                approval.label(),
-                if auto_edits { "on" } else { "off" }
+                effective_approval.label(),
+                if auto_edits {
+                    "on".to_string()
+                } else if approval == ApprovalMode::Auto {
+                    "off (no sandbox)".to_string()
+                } else {
+                    "off".to_string()
+                }
             ),
         );
         ui::key_value(
@@ -3143,9 +3164,22 @@ fn cmd_status(args: &[String]) -> i32 {
             }
         })
         .unwrap_or(0);
-    let sandbox_label = ResolvedSandbox::resolve(&cfg.sandbox, None, None, &root)
+    let sandbox_resolved = ResolvedSandbox::resolve(&cfg.sandbox, None, None, &root);
+    let sandbox_backend = sandbox_resolved
+        .as_ref()
+        .map(|s| s.backend)
+        .unwrap_or(SandboxMode::None);
+    let sandbox_label = sandbox_resolved
         .map(|s| s.label())
         .unwrap_or_else(|e| format!("error: {e}"));
+    let (effective_approval, _) =
+        tools::guard_unsandboxed_auto(approval, cfg.sandbox.mode, sandbox_backend, false);
+    let auto_edits = effective_approval == ApprovalMode::Auto;
+    let auto_edits_reason = if approval == ApprovalMode::Auto && !auto_edits {
+        Some("no sandbox")
+    } else {
+        None
+    };
     let sessions = memory::list_sessions(&paths);
     let latest = sessions.first().map(|s| s.id.clone());
     let facts = memory::load_facts(&paths).len();
@@ -3171,8 +3205,9 @@ fn cmd_status(args: &[String]) -> i32 {
             "rules": paths.rules,
             "trusted": trusted,
             "profile": profile.label(),
-            "approval_mode": approval.label(),
-            "auto_edits": approval == ApprovalMode::Auto,
+            "approval_mode": effective_approval.label(),
+            "auto_edits": auto_edits,
+            "auto_edits_reason": auto_edits_reason,
             "provider": provider_id,
             "provider_name": provider_name,
             "provider_source": provider_source,
@@ -3231,11 +3266,13 @@ fn cmd_status(args: &[String]) -> i32 {
         "approval",
         &format!(
             "{} (effective default; auto-edits={})",
-            approval.label(),
-            if approval == ApprovalMode::Auto {
-                "on"
+            effective_approval.label(),
+            if auto_edits {
+                "on".to_string()
+            } else if approval == ApprovalMode::Auto {
+                "off (no sandbox)".to_string()
             } else {
-                "off"
+                "off".to_string()
             }
         ),
     );

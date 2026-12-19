@@ -12,6 +12,7 @@ use crate::agent::{AgentOptions, AgentSession};
 use crate::config::{Config, HarnessPaths};
 use crate::sandbox::{ResolvedSandbox, SandboxMode};
 use crate::tasks::{self, Task};
+use crate::tools;
 use crate::util::truncate_chars;
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,14 @@ pub fn run_campaign(
     }
     let trusted = crate::config::is_trusted(&paths.root);
     let (config, _) = raw_config.clone().effective_for_trust(trusted);
+    let requested_sandbox = opts.sandbox_mode.unwrap_or(config.sandbox.mode);
+    let resolved_sandbox = ResolvedSandbox::resolve(
+        &config.sandbox,
+        opts.sandbox_mode,
+        opts.sandbox_network,
+        &paths.root,
+    )?;
+    tools::unattended_unsandboxed_error(requested_sandbox, resolved_sandbox.backend)?;
     // Campaign children run headless; ask prompts would be unusable. Caller must
     // provide developer profile or --yes (approval Auto) and reject read-only.
     let mut role = opts
@@ -122,6 +131,7 @@ pub fn run_campaign(
         api_key: None,
         max_steps: Some(opts.max_steps.clamp(1, 32)),
         approval: crate::tools::ApprovalMode::Auto,
+        yes: false,
         session_id: None,
         resume: false,
         quiet: true,
