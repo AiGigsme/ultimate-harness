@@ -1,10 +1,13 @@
 //! Tiny HTTP client with no TLS dependency: plain HTTP uses std TcpStream
 //! (the local-model case), HTTPS shells out to the system `curl` binary.
 
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct Response {
@@ -152,6 +155,132 @@ fn http_via_tcp(
     })
 }
 
+static HDR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that removes the private curl header file on every exit path.
+struct HeaderFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for HeaderFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn header_tmp_name() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            return format!("uh-hdr-{hex}");
+        }
+    }
+    let seed = format!(
+        "{}:{}:{}:{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        std::thread::current().name().unwrap_or("main"),
+        HDR_TMP_COUNTER.fetch_add(1, Ordering::SeqCst)
+    );
+    let hash = crate::util::sha256_hex(seed.as_bytes());
+    format!("uh-hdr-{}", &hash[..32])
+}
+
+fn write_curl_headers_in(
+    dir: &Path,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Result<(PathBuf, HeaderFileGuard), String> {
+    let has_ct = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let mut content = String::new();
+    for (k, v) in headers {
+        content.push_str(&format!("{k}: {v}\n"));
+    }
+    if body.is_some() && !has_ct {
+        content.push_str("Content-Type: application/json\n");
+    }
+    let mut last_err = String::new();
+    for _ in 0..8 {
+        let path = dir.join(header_tmp_name());
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("write curl headers file: {e}"));
+                }
+                let _ = f.flush();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+                let guard = HeaderFileGuard { path: path.clone() };
+                return Ok((path, guard));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+            }
+            Err(e) => return Err(format!("create curl headers file: {e}")),
+        }
+    }
+    Err(format!(
+        "create curl headers file: exhausted unique names ({last_err})"
+    ))
+}
+
+fn write_curl_headers(
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Result<(PathBuf, HeaderFileGuard), String> {
+    write_curl_headers_in(&std::env::temp_dir(), headers, body)
+}
+
+fn curl_args(
+    url: &str,
+    method: &str,
+    secs: &str,
+    header_file: Option<&Path>,
+    has_body: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "-L".into(),
+        "-m".into(),
+        secs.into(),
+        "-X".into(),
+        method.into(),
+        "-w".into(),
+        "\n%{http_code}".into(),
+    ];
+    if let Some(path) = header_file {
+        args.push("-H".into());
+        args.push(format!("@{}", path.display()));
+    }
+    if has_body {
+        // curl does not read stdin as the request body unless told to; without
+        // `--data-binary @-` a `-X POST` sends an empty body (providers reject it
+        // with JSON EOF 400). `@-` streams from the stdin pipe so large payloads
+        // never hit argv limits.
+        args.push("--data-binary".into());
+        args.push("@-".into());
+    }
+    args.push(url.into());
+    args
+}
+
 fn https_via_curl(
     url: &str,
     method: &str,
@@ -160,37 +289,22 @@ fn https_via_curl(
     timeout: Duration,
 ) -> Result<Response, String> {
     let secs = timeout.as_secs().max(1).to_string();
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "-L",
-        "-m",
-        &secs,
-        "-X",
-        method,
-        "-w",
-        "\n%{http_code}",
-    ])
-    .arg(url)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    for (k, v) in headers {
-        cmd.args(["-H", &format!("{k}: {v}")]);
-    }
     let has_ct = headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
-    if body.is_some() {
-        // curl does not read stdin as the request body unless told to; without
-        // `--data-binary @-` a `-X POST` sends an empty body (providers reject it
-        // with JSON EOF 400). `@-` streams from the stdin pipe below so large
-        // payloads never hit argv limits.
-        cmd.args(["--data-binary", "@-"]);
-        if !has_ct {
-            cmd.args(["-H", "Content-Type: application/json"]);
-        }
-    }
+    let need_headers = !headers.is_empty() || (body.is_some() && !has_ct);
+    let (header_path, _header_guard) = if need_headers {
+        let (path, guard) = write_curl_headers(headers, body)?;
+        (Some(path), Some(guard))
+    } else {
+        (None, None)
+    };
+    let args = curl_args(url, method, &secs, header_path.as_deref(), body.is_some());
+    let mut cmd = Command::new("curl");
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| {
         format!("spawn curl for https (install curl or use a local http endpoint): {e}")
     })?;
@@ -275,5 +389,64 @@ mod tests {
         assert_eq!(decode_chunked(data), b"hello world");
         let with_ext = b"3;foo=bar\r\nabc\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(with_ext), b"abc");
+    }
+
+    #[test]
+    fn curl_args_never_contain_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let headers = vec![
+            (
+                "Authorization".to_string(),
+                "Bearer sk-test-SECRET".to_string(),
+            ),
+            ("x-api-key".to_string(), "sk-ant-SECRET".to_string()),
+        ];
+        let (path, guard) =
+            write_curl_headers_in(tmp.path(), &headers, Some("{\"ok\":true}")).unwrap();
+        let args = curl_args(
+            "https://api.example.test/v1/chat/completions",
+            "POST",
+            "30",
+            Some(&path),
+            true,
+        );
+        for arg in &args {
+            assert!(
+                !arg.contains("SECRET"),
+                "secret leaked into curl argv: {arg}"
+            );
+            assert!(
+                !arg.contains("Authorization") && !arg.contains("x-api-key"),
+                "header leaked into curl argv: {arg}"
+            );
+        }
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-H" && w[1] == format!("@{}", path.display()))
+        );
+        assert!(args.contains(&"--data-binary".to_string()));
+        assert!(args.contains(&"@-".to_string()));
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("Authorization: Bearer sk-test-SECRET"));
+        assert!(content.contains("x-api-key: sk-ant-SECRET"));
+        assert!(content.contains("Content-Type: application/json"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn curl_header_file_guard_removes_file_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let headers = vec![("X-Test".to_string(), "value".to_string())];
+        let (path, guard) = write_curl_headers_in(tmp.path(), &headers, None).unwrap();
+        assert!(path.is_file());
+        drop(guard);
+        assert!(!path.exists(), "header temp file leaked after guard drop");
     }
 }
