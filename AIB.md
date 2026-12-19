@@ -625,3 +625,15 @@ runs, UI/TUI editor surface.
   calling `security -i` and sending `add-generic-password ... -U -X <hex>` over stdin (no tty
   prompt, no secret in argv, exits on EOF). Verified via real pty-forked dashboard with temp
   HARNESS_HOME: POST /api/keys returned in 0.049s, source stored, key not echoed, remove=true.
+
+### Post-AIB v0.9.1 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50419105480` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.1` (`uh-macos-aarch64` signed
+  sha256 `bd14342eb3f299a7317a2edc6612ffa3da4f5480449516971479c82c29d08c14`, `uh-linux-x86_64` sha256
+  `fa9465cd6385b78c0b73c354bab0367fa4f2cd992b89b24504faef91ae4ebbd1`, `SHA256SUMS`).
+- Live `uh update --apply --json` upgraded installed 0.9.0 → 0.9.1 (SHA-256 verified); installed
+  eval 9/9 52/52. Pseudo-terminal dashboard + macOS Keychain temp-home smoke: POST /api/keys 0.049s,
+  source stored, no secret echo, remove true. Killed two orphaned `security add-generic-password -w`
+  processes from the user's stuck 0.9.0 dashboard; user restarts dashboard to pick up 0.9.1.
