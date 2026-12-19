@@ -718,3 +718,15 @@ runs, UI/TUI editor surface.
   `empty`, skip merge, clean worktree/branch, and force job `partial`. Added ConstructorJob.empty
   (serde default); UI displays `empty N` and warns on no_changes; constructor task prompt explicitly
   requires real file edits via write_file/edit_file instead of describing a plan.
+
+### Post-AIB v0.10.1 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50449241389` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.1` (`uh-macos-aarch64` signed
+  sha256 `9f4e716a56b9a95b3f06c01da8381d3d7808777844067e340942159a7ecd3954`, `uh-linux-x86_64` sha256
+  `f5552b909401a318b63f1f29a9af03d05c5134e1ca07daf11b61e5de15f2e43a`, `SHA256SUMS`).
+- Live 6-task construction inspection: `/Users/mackbook/uh-constructs/uh-skill-harness` git log showed
+  only 2 real task branches (`demo_runner_cli.py`, `SKILL_MAPPING.md`); 4 tasks had `committed: no
+  changes` yet old constructor reported merged 6. v0.10.1 fixes accounting + worker prompt.
+- Live update installed 0.10.0 → 0.10.1 SHA-256 verified; installed eval 9/9 52/52.

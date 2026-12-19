@@ -749,7 +749,9 @@ Ubuntu + macOS and release `https://github.com/AiGigsme/ultimate-harness/release
 browser smoke verified Orchestrator/Constructor routes, 89-project PC Mind Map with green connected
 badge, and Sandbox resources/switches with zero console errors.
 
-v0.10.1 fixes Constructor reporting: tasks where a worker made no commits are now marked
+Published `v0.10.1` (CI run 50449241389 green Ubuntu + macOS; release
+`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.1`, signed macOS asset
+`9f4e716a…`, live `uh update --apply --json` 0.10.0 → 0.10.1 verified). v0.10.1 fixes Constructor reporting: tasks where a worker made no commits are now marked
 `no_changes` / `empty` (job `partial`) instead of counted as merged, worktrees are cleaned, and
 worker prompts explicitly require real file edits. v0.10.0 — Visual Orchestration in the Control Room: interactive **PC Mind Map**,
 **Orchestrator** (chat + director-model plan generation), **Constructor** (worker-model background
