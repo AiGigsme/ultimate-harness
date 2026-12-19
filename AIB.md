@@ -709,3 +709,12 @@ runs, UI/TUI editor surface.
   `connected · 12 models` / `connected · 2 models`, PC Mind Map rendered 89 projects / 6 domains
   with `Connected to Orchestrator` badge and canvas 1132x1276, Sandbox showed developer/trusted +
   backend availability + resource rows + switches, zero console errors.
+
+### Post-AIB v0.10.1 Constructor no-change honesty
+
+- After a live 6-task gpt-oss:20b construction reported `merged 6` but only 2 tasks had commits (4
+  tasks `committed: no changes`, worktrees pruned), fixed `run_constructor_job` to check
+  `rev-list --count HEAD..branch`; zero-commit done tasks become plan status `no_changes`, increment
+  `empty`, skip merge, clean worktree/branch, and force job `partial`. Added ConstructorJob.empty
+  (serde default); UI displays `empty N` and warns on no_changes; constructor task prompt explicitly
+  requires real file edits via write_file/edit_file instead of describing a plan.

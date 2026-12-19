@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.10.1 — 2026-12-19 (Constructor honesty: no-change tasks are not merged)
+
+- **Fix:** Constructor previously counted every `done` campaign task as `merged` even when the worker
+  produced no commits (`committed: no changes` / empty branch). It now checks
+  `git rev-list --count HEAD..<branch>` before merging: tasks with zero new commits are marked
+  `no_changes`, counted separately as `empty`, their worktree/branch is cleaned up, and the job
+  becomes `partial` unless all tasks produced merged work (`done`). Job log/summary/UI include
+  `empty N`; plan task badges show `no_changes` as a warning. New `ConstructorJob.empty` field
+  (serde default for old state files).
+- **Worker prompt:** Constructor task instructions now explicitly require actually creating/editing
+  files with `write_file`/`edit_file` and finishing with a list of changed files — not just
+  describing a plan (local 20B workers were stopping at planning/tool-free summaries).
+- **Tests:** p12 asserts `empty == 0` for a real merged task; 85 unit + 32 CLI = 117 tests; eval 9/9
+  52/52; fmt/clippy clean.
+
 ## v0.10.0 — 2026-12-19 (Visual Orchestration: Orchestrator, Constructor, PC Mind Map, Sandbox panels)
 
 - **PC Mind Map panel:** new `mindmap.rs` scanner builds a live project constellation of the user's PC

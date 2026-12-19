@@ -3640,6 +3640,7 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
     );
     assert_eq!(final_state["state"]["constructor"]["status"], "done");
     assert_eq!(final_state["state"]["constructor"]["merged"], 1);
+    assert_eq!(final_state["state"]["constructor"]["empty"], 0);
     assert_eq!(final_state["state"]["plan"]["tasks"][0]["status"], "done");
     assert!(
         final_state["state"]["constructor"]["log"]

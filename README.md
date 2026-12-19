@@ -749,7 +749,9 @@ Ubuntu + macOS and release `https://github.com/AiGigsme/ultimate-harness/release
 browser smoke verified Orchestrator/Constructor routes, 89-project PC Mind Map with green connected
 badge, and Sandbox resources/switches with zero console errors.
 
-Version `0.10.0` — Visual Orchestration in the Control Room: interactive **PC Mind Map**,
+v0.10.1 fixes Constructor reporting: tasks where a worker made no commits are now marked
+`no_changes` / `empty` (job `partial`) instead of counted as merged, worktrees are cleaned, and
+worker prompts explicitly require real file edits. v0.10.0 — Visual Orchestration in the Control Room: interactive **PC Mind Map**,
 **Orchestrator** (chat + director-model plan generation), **Constructor** (worker-model background
 build of the plan into a fresh git project with worktree auto-merge), and **Sandbox** (resource cards
 + safe-testing/real-work presets + policy switches). Verified locally on macOS (arm64) with Rust

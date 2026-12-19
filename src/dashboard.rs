@@ -1646,7 +1646,7 @@ function renderOrchPlan(plan){
   const cr=el('constructPath');
   if(cr&&!cr.value.trim()&&orchData&&orchData.suggested_destination)cr.value=orchData.suggested_destination;
 }
-function taskStatusClass(st){st=(st||'pending').toLowerCase();if(st==='done'||st==='merged')return 'ok';if(st==='failed')return 'bad';if(st==='running'||st==='partial')return 'warn';return ''}
+function taskStatusClass(st){st=(st||'pending').toLowerCase();if(st==='done'||st==='merged')return 'ok';if(st==='failed')return 'bad';if(st==='running'||st==='partial'||st==='no_changes')return 'warn';return ''}
 function renderOrchChat(conv){
   const box=el('orchChat');if(!box)return;
   if(!conv||!conv.length){box.innerHTML='<span class="muted">No messages yet — describe your idea or click Analyze &amp; Design Plan.</span>';return}
@@ -1666,7 +1666,7 @@ function renderOrchState(d){
   const status=el('constructStatus'),log=el('constructLog'),btn=el('constructStartBtn');
   if(status){
     if(!job){status.innerHTML=st.plan?'<span class="muted">Ready to start.</span>':'<span class="muted">No constructor job yet.</span>'}
-    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · merged ${job.merged||0} · failed ${job.failed||0} · project <code class="path">${esc(job.project_dir||'')}</code>`}
+    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · merged ${job.merged||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>`}
   }
   if(log&&job)log.textContent=(job.log||[]).join('\n')||'(no log yet)';
   if(btn)btn.disabled=!st.plan||(job&&job.status==='running');

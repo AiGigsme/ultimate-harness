@@ -86,6 +86,8 @@ pub struct ConstructorJob {
     pub merged: usize,
     #[serde(default)]
     pub failed: usize,
+    #[serde(default)]
+    pub empty: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -603,7 +605,12 @@ fn run_constructor_job(state: Arc<Mutex<ControlState>>, dest: PathBuf, plan: Pla
     let task_texts: Vec<String> = plan
         .tasks
         .iter()
-        .map(|t| format!("{}: {}", t.title, t.description))
+        .map(|t| {
+            format!(
+                "Task: {}\n{}\nYou must actually create or edit the required files in this workspace using the write_file/edit_file tools, run relevant checks when possible, and finish with a concise summary of the files changed. Do not only describe a plan.",
+                t.title, t.description
+            )
+        })
         .collect();
     log_job(
         &state,
@@ -651,8 +658,9 @@ fn run_constructor_job(state: Arc<Mutex<ControlState>>, dest: PathBuf, plan: Pla
             let paths = HarnessPaths::new(&dest);
             let mut merged = 0usize;
             let mut failed = 0usize;
+            let mut empty = 0usize;
             for (i, task) in out.tasks.iter().enumerate() {
-                let final_status = task.status.clone();
+                let mut final_status = task.status.clone();
                 let mut final_note = if task.result.trim().is_empty() {
                     task.note.clone()
                 } else {
@@ -660,18 +668,53 @@ fn run_constructor_job(state: Arc<Mutex<ControlState>>, dest: PathBuf, plan: Pla
                 };
                 let campaign_task_id = task.id.clone();
                 if task.status == "done" {
-                    match tasks::merge_task(&dest, &paths, &task.id) {
-                        Ok(_) => {
-                            merged += 1;
-                            final_note =
-                                format!("merged into {} project; {}", dest.display(), final_note);
-                            log_job(&state, format!("Merged task {}: {}", task.id, task.title));
+                    let ahead = tasks::git(
+                        &dest,
+                        &["rev-list", "--count", &format!("HEAD..{}", task.branch)],
+                    )
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                    if ahead == 0 {
+                        // Worker finished but committed nothing: do not pretend this merged.
+                        empty += 1;
+                        final_status = "no_changes".to_string();
+                        final_note = format!(
+                            "worker produced no committed file changes — needs retry/follow-up. {}",
+                            final_note
+                        );
+                        let msg = format!(
+                            "No changes from {} ({}); worktree/branch cleaned up",
+                            task.id, task.title
+                        );
+                        if !task.worktree.is_empty() {
+                            let _ = tasks::git(
+                                &dest,
+                                &["worktree", "remove", "--force", &task.worktree],
+                            );
+                            let _ = tasks::git(&dest, &["worktree", "prune"]);
                         }
-                        Err(e) => {
-                            let msg = format!("merge failed for {}: {e}", task.id);
-                            failed += 1;
-                            log_job(&state, msg.clone());
-                            final_note = format!("{final_note} | {msg}");
+                        if !task.branch.is_empty() {
+                            let _ = tasks::git(&dest, &["branch", "-D", &task.branch]);
+                        }
+                        log_job(&state, msg);
+                    } else {
+                        match tasks::merge_task(&dest, &paths, &task.id) {
+                            Ok(_) => {
+                                merged += 1;
+                                final_note = format!(
+                                    "merged into {} project; {}",
+                                    dest.display(),
+                                    final_note
+                                );
+                                log_job(&state, format!("Merged task {}: {}", task.id, task.title));
+                            }
+                            Err(e) => {
+                                let msg = format!("merge failed for {}: {e}", task.id);
+                                failed += 1;
+                                log_job(&state, msg.clone());
+                                final_note = format!("{final_note} | {msg}");
+                            }
                         }
                     }
                 } else {
@@ -685,11 +728,12 @@ fn run_constructor_job(state: Arc<Mutex<ControlState>>, dest: PathBuf, plan: Pla
                     if let Some(job) = st.constructor.as_mut() {
                         job.merged = merged;
                         job.failed = failed;
+                        job.empty = empty;
                         job.updated_at = utc_now_iso();
                     }
                     if let Some(p) = st.plan.as_mut() {
                         if let Some(pt) = p.tasks.get_mut(i) {
-                            pt.status = final_status.clone();
+                            pt.status = final_status;
                             pt.note = final_note;
                             pt.campaign_task_id = campaign_task_id;
                         }
@@ -697,9 +741,9 @@ fn run_constructor_job(state: Arc<Mutex<ControlState>>, dest: PathBuf, plan: Pla
                     persist_locked(&st);
                 }
             }
-            let status = if failed == 0 {
+            let status = if failed == 0 && empty == 0 {
                 "done"
-            } else if merged > 0 {
+            } else if merged > 0 || empty > 0 {
                 "partial"
             } else {
                 "failed"
@@ -707,10 +751,11 @@ fn run_constructor_job(state: Arc<Mutex<ControlState>>, dest: PathBuf, plan: Pla
             log_job(
                 &state,
                 format!(
-                    "Construction {} — {} merged, {} failed. Project: {}",
+                    "Construction {} — {} merged, {} failed, {} no-change. Project: {}",
                     status,
                     merged,
                     failed,
+                    empty,
                     dest.display()
                 ),
             );
@@ -719,6 +764,7 @@ fn run_constructor_job(state: Arc<Mutex<ControlState>>, dest: PathBuf, plan: Pla
                     job.status = status.to_string();
                     job.merged = merged;
                     job.failed = failed;
+                    job.empty = empty;
                     job.updated_at = utc_now_iso();
                 }
                 persist_locked(&st);
@@ -815,6 +861,7 @@ pub fn start_constructor(
         log: vec![format!("Created project at {}", dest.display())],
         merged: 0,
         failed: 0,
+        empty: 0,
     };
     {
         let mut st = state
