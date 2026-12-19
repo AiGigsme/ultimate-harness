@@ -593,3 +593,12 @@ runs, UI/TUI editor surface.
   /api/keys` lists 11 keyed providers + local providers, `POST /api/keys` `grok` → provider `xai`
   (`XAI_API_KEY`, source stored) with no secret in response, remove works. macOS Keychain backend
   smoke verified with a temp HARNESS_HOME (set/list/remove, no file created, item deleted).
+
+### Post-AIB v0.9.0 provider connection status + models
+
+- `GET /api/models` + `uh models` probe hosted providers with stored/env keys and local Ollama
+  without a key; return connected + models or structured `missing_key`/`missing_base_url`/
+  `connection_failed` (redacted). Dashboard Controls adds Connection status card with green-dot
+  chips for keyed providers and Ollama, auto-probe on open/save, model datalist + clickable chips,
+  and immediate save-key connection test. Tests covered in p7 (/api/models success + failure) and
+  p9 (`uh models` stored-key + Ollama + remove guidance); 84 unit + 30 CLI = 114.

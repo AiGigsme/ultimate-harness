@@ -662,3 +662,19 @@ are sandboxed even when invoked from another harness.
   `api_key: None` (resolve their own) and worktree trust inherits from the trusted parent root via
   `is_trusted_harness_worktree`. CLI `uh hierarchy [show|set|clear]`, dashboard hierarchy card/config
   API + capabilities/overview fields.
+
+## 20. v0.9.0 connection status + model discovery
+
+- **`GET /api/models?provider=ID[&base_url=URL]`** resolves canonical provider profile, base URL
+  (query > matching user selection > profile default), and key via `credentials::env_or_stored` with
+  `HARNESS_API_KEY` fallback; returns structured status (`missing_key`, `missing_base_url`,
+  `connection_failed` with `redact_secrets`) or `connected` + sorted models from
+  `provider::list_models` (OpenAI-compatible `/models` with Ollama `/api/tags` fallback; Anthropic
+  native `/models`). Keys never returned. Query parser decodes percent-encoded URLs.
+- **CLI `uh models [--provider] [--base-url] [--json]`** mirrors probe using explicit provider or
+  resolved target (env/user selection/trusted config) and secret store.
+- **Dashboard UI:** `probeCache` in page state; Controls probes set keyed providers + `ollama` on
+  load, after key save/remove, and via Test connections; status chips show colored `.dot`
+  (green/yellow/red/gray) with model counts; Model card defaults to saved provider/first keyed
+  provider/ollama, shows connection status, model datalist + clickable chips, and a test/refresh
+  button. Key rows show dot + `connected · N models` / `needs API key` / `not connected`.

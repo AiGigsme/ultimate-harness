@@ -135,6 +135,7 @@ key. Keys are never written to config, memory, logs, or output.
 | `uh model [name] [--provider ID] [--base-url URL] [--reset] [--json]` | Show active resolution or persist a user-level provider/model selection in `~/.ultimate-harness/model.json` |
 | `uh keys\|secrets [list\|set <provider>\|remove <provider>]` | Store provider API keys outside project/Git: macOS Keychain by default, or 0600 `~/.ultimate-harness/secrets.json`; hidden prompt; aliases `grok`/`claude`/`chatgpt`/`gemini` |
 | `uh hierarchy [set --director P[:M] --worker P[:M]\|clear\|--json]` | Two-level model hierarchy: hosted top-level **director** + local **worker** used by `delegate` and `uh campaign` by default |
+| `uh models [--provider ID] [--base-url URL] [--json]` | Test provider connection and list available models (Grok/Claude/ChatGPT/Gemini/Ollama/...); green-dot connection status + model chips in dashboard Controls |
 | `uh eval [--suite core] [--json] [--save] [--list]` | Run deterministic offline policy/behavior scenarios with scripted local model servers (see [`docs/EVALS.md`](docs/EVALS.md)) |
 | `uh mcp [--allow-write] [--allow-exec] [--print-config]` | Serve tools over MCP stdio (read-only by default) |
 | `.harness/mcp_servers.json` | **MCP client:** external stdio MCP servers loaded in trusted workspaces; tools exposed to the agent as `mcp_<server>__<tool>` (MCP `initialize`/`tools/list`/`tools/call`) |
@@ -380,13 +381,17 @@ at runtime, never printed by status/list/dashboard/logs, and scrubbed from proje
 # Add a key for any hosted provider (hidden prompt, or pipe key on stdin; aliases accepted)
 uh keys set grok            # xAI → XAI_API_KEY   (claude → anthropic, chatgpt → openai, gemini)
 uh keys list
-uh keys remove grok
+uh models --provider grok   # test connection + list available models
 uh model grok-4 --provider grok     # non-secret provider/model selection (~/.ultimate-harness/model.json)
 uh doctor
 ```
 
-The dashboard **Controls** tab has an **API keys / secrets** card (pick provider, paste key, Save
-key; shows only set/unset + source) and a **Model hierarchy** card.
+The dashboard **Controls** tab has a **Connection status** card with green/yellow/red dots for every
+keyed provider plus local Ollama (green = connected + model count, yellow = needs key, red = not
+connected), an **API keys / secrets** card (pick provider, paste key, Save key → immediately tests the
+connection), a **Model / provider** card that lists available models as clickable chips/datalist
+(for hosted providers with a valid key and for local Ollama when it is running), and a **Model
+hierarchy** card. `uh models --provider <id>` does the same from the CLI.
 
 Where secrets live:
 - **macOS (default):** login **Keychain**, OS-encrypted at rest, under a service scoped to the
@@ -703,8 +708,10 @@ per-user secret store (`uh keys set grok`; macOS Keychain, else 0600 file, env p
 project/Git storage), dashboard keys + hierarchy cards, and a two-level model hierarchy
 (hosted director → local worker via `delegate`/`uh campaign`). Verified locally on macOS (arm64)
 with Rust 1.100.1: 84 unit + 30 end-to-end CLI tests (114 total) passing, Clippy `-D warnings` clean,
-`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. Published with CI run
-50410641545 green on Ubuntu + macOS and release
+`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. v0.9.0 adds live provider
+connection status with green dots + available model discovery (`GET /api/models`, `uh models`,
+dashboard Connection status card and model chips) for hosted keys and running local Ollama. Previous
+v0.8.0 release: CI run 50410641545 green on Ubuntu + macOS and release
 `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.8.0` (`uh-macos-aarch64` signed
 sha256 `7710afe1…`, `uh-linux-x86_64`, `SHA256SUMS`); live `uh update --apply --json` upgraded
 0.7.2 → 0.8.0 with SHA-256 verification, installed eval 9/9 52/52, and installed keys/dashboard

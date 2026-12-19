@@ -239,12 +239,40 @@ impl Ctx {
     }
 }
 
+fn query_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    out.push(val);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 fn parse_query(q: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            let decode = |s: &str| s.replace('+', " ").replace("%20", " ").replace("%2F", "/");
-            map.insert(decode(k), decode(v));
+            map.insert(query_decode(k), query_decode(v));
         }
     }
     map
@@ -342,6 +370,83 @@ fn api(
         ("GET", "/api/capabilities") => json_ok(ctx.capabilities()),
         ("GET", "/api/trace") => json_ok(ctx.trace(query)),
         ("GET", "/api/providers") => json_ok(ctx.providers()),
+        ("GET", "/api/models") => {
+            let raw = query.get("provider").map(|s| s.as_str()).unwrap_or("");
+            if raw.trim().is_empty() {
+                return json_err("provider query parameter is required");
+            }
+            let canon = provider::canonical_provider_id(raw);
+            let profile = if canon == "custom" {
+                provider::custom_profile()
+            } else {
+                match provider::provider_by_id(&canon) {
+                    Some(p) => p,
+                    None => return json_err(format!("unknown provider `{raw}`")),
+                }
+            };
+            let selection = provider::load_selection();
+            let sel_url = selection.base_url.trim().trim_end_matches('/').to_string();
+            let base_url = query
+                .get("base_url")
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if provider::canonical_provider_id(&selection.provider) == canon
+                        && !sel_url.is_empty()
+                    {
+                        Some(sel_url)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| profile.base_url.trim_end_matches('/').to_string());
+            if base_url.is_empty() {
+                return json_ok(json!({
+                    "ok": false, "connected": false, "provider": canon, "name": profile.name,
+                    "base_url": base_url, "reason": "missing_base_url",
+                    "message": "Custom provider requires a base URL.",
+                }));
+            }
+            let key = if profile.env_key.is_empty() {
+                crate::credentials::env_or_stored("HARNESS_API_KEY")
+            } else {
+                crate::credentials::env_or_stored(profile.env_key)
+                    .or_else(|| crate::credentials::env_or_stored("HARNESS_API_KEY"))
+            };
+            let key_source = if profile.env_key.is_empty() {
+                if key.is_some() {
+                    crate::credentials::source("HARNESS_API_KEY")
+                } else {
+                    "none"
+                }
+            } else {
+                crate::credentials::source(profile.env_key)
+            };
+            if !profile.local && !profile.env_key.is_empty() && key.is_none() {
+                return json_ok(json!({
+                    "ok": false, "connected": false, "provider": canon, "name": profile.name,
+                    "api": profile.api.label(), "base_url": base_url, "key_source": "none",
+                    "reason": "missing_key", "env_key": profile.env_key,
+                    "message": format!("No API key set for {}. Add one in API keys / secrets or run `uh keys set {}`.", profile.name, canon),
+                }));
+            }
+            match provider::list_models(profile.api, &base_url, key.as_deref(), 6) {
+                Ok(models) => json_ok(json!({
+                    "ok": true, "connected": true, "provider": canon, "name": profile.name,
+                    "api": profile.api.label(), "base_url": base_url, "key_source": key_source,
+                    "models": models, "count": models.len(),
+                })),
+                Err(e) => {
+                    let safe = crate::util::redact_secrets(&e);
+                    json_ok(json!({
+                        "ok": false, "connected": false, "provider": canon, "name": profile.name,
+                        "api": profile.api.label(), "base_url": base_url, "key_source": key_source,
+                        "reason": "connection_failed", "error": safe,
+                        "message": format!("Could not connect to {} at {}: {}", profile.name, base_url, safe),
+                    }))
+                }
+            }
+        }
         ("GET", "/api/config") => {
             let (raw, trusted, profile, eff) = ctx.settings();
             json_ok(
@@ -950,6 +1055,8 @@ nav button.on,nav button:hover{background:var(--panel);color:var(--text)}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}.card h3{margin:0 0 8px;font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
 .kv{display:flex;justify-content:space-between;gap:10px;padding:3px 0;border-bottom:1px dashed #21262d}.kv:last-child{border:0}.kv span:first-child{color:var(--dim)}
 .badge{padding:2px 8px;border-radius:999px;font-size:12px;border:1px solid var(--line)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#6e7681;vertical-align:middle;flex:none}.dot.ok{background:var(--ok);box-shadow:0 0 6px var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
+.stat{display:inline-flex;align-items:center;gap:2px;border:1px solid var(--line);border-radius:999px;padding:4px 10px;background:#0d1117}
 button.btn{background:#21262d;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;cursor:pointer;font:inherit}button.btn:hover{border-color:var(--acc)}button.pri{background:#1f6feb;border-color:#1f6feb}
 input,select,textarea{background:#0d1117;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}label{display:flex;flex-direction:column;gap:4px;color:var(--dim);font-size:12px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}table{width:100%;border-collapse:collapse}td,th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--dim);font-size:12px}
@@ -962,9 +1069,10 @@ section{display:none}section.on{display:block}h2{font-size:15px;margin:0 0 12px}
 <section id="overview" class="on"><h2>Overview <span class="muted" style="font-weight:400;font-size:12px">auto-refreshes every 5s · click the tabs on the left</span></h2><div class="cards" id="ovCards"></div><div class="sp"></div><div class="card"><h3>Effective policy</h3><pre id="ovPolicy"></pre></div></section>
 <section id="trace"><h2>Live Activity / Trace</h2><div class="row"><select id="trSession"></select><button class="btn" onclick="loadTrace()">Refresh</button></div><div class="sp"></div><pre id="trEvents"></pre></section>
 <section id="controls"><h2>Switches &amp; Knobs</h2><div class="card"><h3>Autonomy profile — one consent boundary</h3><div class="row"><button class="btn" onclick="setProfile('plan')">plan (read-only)</button><button class="btn" onclick="setProfile('developer')">developer (trust + auto inside sandbox)</button><button class="btn" onclick="setProfile('locked')">locked / untrusted</button></div><p class="muted" id="profNote"></p></div><div class="sp"></div>
-<div class="cards"><div class="card"><h3>API keys / secrets — stored outside the project</h3><div id="keyRows"></div><div class="sp"></div><div class="row"><select id="keyProvider"></select><input id="keyValue" type="password" placeholder="paste API key" autocomplete="off"><button class="btn pri" onclick="saveKey()">Save key</button><button class="btn" onclick="removeKey()">Remove stored</button></div><p class="muted" id="keyNote"></p></div>
+<div class="card"><h3>Connection status</h3><div class="row" id="statusChips"><span class="muted">Checking providers and Ollama…</span></div><div class="sp"></div><div class="row"><button class="btn" onclick="refreshStatuses()">Test connections / refresh models</button><span class="muted">Green dot = live connection succeeded (key accepted / Ollama running). Click a status chip to choose that provider.</span></div></div><div class="sp"></div>
+<div class="cards"><div class="card"><h3>API keys / secrets — stored outside the project</h3><div id="keyRows"></div><div class="sp"></div><div class="row"><select id="keyProvider"></select><input id="keyValue" type="password" placeholder="paste API key" autocomplete="off"><button class="btn pri" onclick="saveKey()">Save key</button><button class="btn" onclick="probeKeyProvider()">Test connection</button><button class="btn" onclick="removeKey()">Remove stored</button></div><p class="muted" id="keyNote"></p></div>
 <div class="card"><h3>Model hierarchy — top model directs local worker agents</h3><div class="grid2"><label>Director provider (grok/claude/gemini/chatgpt)<input id="hDirProvider" placeholder="grok"></label><label>Director model<input id="hDirModel" placeholder="grok-4"></label><label>Worker provider (local)<input id="hWorkerProvider" placeholder="ollama"></label><label>Worker model<input id="hWorkerModel" placeholder="qwen3-coder:30b"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveHierarchy()">Save hierarchy</button><span class="muted">Trusted project config; director plans/reviews; delegate &amp; campaign default to worker.</span></div><p class="muted" id="hierarchyNote"></p></div></div>
-<div class="cards"><div class="card"><h3>Model / provider (user selection)</h3><div class="grid2"><label>Provider<select id="mProvider"></select></label><label>Model<input id="mModel" placeholder="model id / leave blank auto"></label><label>Base URL override<input id="mUrl" placeholder="profile default"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveModel()">Save user model</button><button class="btn" onclick="resetModel()">Reset selection</button></div></div>
+<div class="cards"><div class="card"><h3>Model / provider (user selection)</h3><div class="grid2"><label>Provider<select id="mProvider" onchange="onProviderChange()"></select></label><label>Model<input id="mModel" list="mModelList" placeholder="pick an available model below or leave blank auto"><datalist id="mModelList"></datalist></label><label>Base URL override<input id="mUrl" placeholder="profile default"></label></div><div class="sp"></div><div id="mStatus" class="muted">Select a provider to test connection and load available models.</div><div class="sp"></div><div class="row" id="mModels"></div><div class="sp"></div><div class="row"><button class="btn" onclick="probeSelectedProvider(true)">Test connection / refresh models</button><button class="btn pri" onclick="saveModel()">Save user model</button><button class="btn" onclick="resetModel()">Reset selection</button></div></div>
 <div class="card"><h3>Project config (.harness/config.json)</h3><div class="grid2"><label>provider<input id="cProvider"></label><label>model<input id="cModel"></label><label>base_url<input id="cBaseUrl"></label><label>approval<select id="cApproval"><option>ask</option><option>auto</option><option>read-only</option></select></label><label>max_steps<input id="cMaxSteps" type="number"></label><label>max_context_chars<input id="cMaxCtx" type="number"></label><label>context_tokens<input id="cCtxTok" type="number"></label><label>max_output_tokens<input id="cMaxOut" type="number"></label><label>max_retries<input id="cRetries" type="number"></label><label>temperature<input id="cTemp" type="number" step="0.05"></label><label>timeout_secs<input id="cTimeout" type="number"></label><label>retention_days<input id="cRetention" type="number"></label><label>forced_final<select id="cForced"><option value="true">true</option><option value="false">false</option></select></label><label>auto_learn<select id="cLearn"><option value="true">true</option><option value="false">false</option></select></label><label>stream<select id="cStream"><option value="false">false</option><option value="true">true</option></select></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveConfig()">Save config</button><span class="muted">Untrusted/locked workspace ignores provider/model/roles/loop/sandbox config — use profile developer.</span></div></div>
 <div class="card"><h3>Sandbox policy</h3><div class="grid2"><label>mode<select id="sMode"><option>auto</option><option>none</option><option>sandbox-exec</option><option>bwrap</option><option>docker</option></select></label><label>network (run_command / custom)<select id="sNet"><option value="false">denied</option><option value="true">allowed</option></select></label><label>build_network (trusted build/test/lint)<select id="sBuildNet"><option value="true">allowed</option><option value="false">denied</option></select></label><label>writable (comma separated)<input id="sWritable"></label><label>docker image<input id="sImage"></label></div><p class="muted" id="sbAvail"></p></div></div>
 <div class="sp"></div><div class="card"><h3>Raw capabilities</h3><button class="btn" onclick="loadCaps()">Refresh</button><pre id="capsJson"></pre></div></section>
@@ -993,14 +1101,83 @@ el('ovCards').innerHTML=`
 <div class="card"><h3>Latest session</h3>${o.latest_session?kv('id',esc(o.latest_session.id))+kv('messages',o.latest_session.messages)+kv('model',esc(o.latest_session.model))+kv('tokens',o.latest_session.tokens||0)+(o.latest_session.cost!=null?kv('cost','$'+Number(o.latest_session.cost).toFixed(6)):''):'<span class="muted">No sessions yet</span>'}</div>`;
 el('ovPolicy').textContent=JSON.stringify({effective_config:o.effective_config,counts:c,git:o.git},null,2);el('rawOverview').textContent=JSON.stringify(o,null,2)}catch(e){el('live').textContent='offline';el('live').className='badge bad';toast('Overview: '+e.message)}}
 async function loadTrace(){try{const q=el('trSession').value;const t=await api('/api/trace'+(q?'?session='+encodeURIComponent(q):''));el('trSession').innerHTML='<option value="latest">latest</option>'+t.sessions.map(s=>`<option value="${esc(s.id)}" ${s.id===t.session?'selected':''}>${esc(s.id)} (${s.messages} msg, ${s.total_tokens||0} tok)</option>`).join('');el('trEvents').textContent=(t.events||[]).map(e=>JSON.stringify(e)).join('\n')||'No events yet.'}catch(e){toast('Trace: '+e.message)}}
-async function loadControlForms(){try{const c=await api('/api/config');const cfg=c.config;el('cProvider').value=cfg.provider||'';el('cModel').value=cfg.model||'';el('cBaseUrl').value=cfg.base_url||'';el('cApproval').value=cfg.approval||'ask';el('cMaxSteps').value=cfg.max_steps;el('cMaxCtx').value=cfg.max_context_chars;el('cCtxTok').value=cfg.context_tokens;el('cMaxOut').value=cfg.max_output_tokens;el('cRetries').value=cfg.max_retries;el('cTemp').value=cfg.temperature;el('cTimeout').value=cfg.timeout_secs;el('cRetention').value=cfg.retention_days;el('cForced').value=String(cfg.forced_final);el('cLearn').value=String(cfg.auto_learn);el('cStream').value=String(cfg.stream);const sb=cfg.sandbox||{};el('sMode').value=sb.mode||'auto';el('sNet').value=String(!!sb.network);el('sBuildNet').value=String(sb.build_network!==false);el('sWritable').value=(sb.writable||['.']).join(',');el('sImage').value=sb.image||'ubuntu:24.04';el('profNote').textContent=`profile=${c.profile}, trusted=${c.trusted}. locked ignores project config; developer enables project config/hooks/plays/tools/roles + auto edits inside sandbox.`;const p=await api('/api/providers');el('mProvider').innerHTML='<option value="">(none / infer)</option>'+p.profiles.map(x=>`<option value="${esc(x.id)}" ${p.selection.provider===x.id?'selected':''}>${esc(x.id)} — ${esc(x.name)}${x.env_key_set?' ✓key':''}</option>`).join('');el('mModel').value=p.selection.model||'';el('mUrl').value=p.selection.base_url||'';const h=cfg.hierarchy||{};const hd=h.director||{};const hw=h.worker||{};el('hDirProvider').value=hd.provider||'';el('hDirModel').value=hd.model||'';el('hWorkerProvider').value=hw.provider||'';el('hWorkerModel').value=hw.model||'';el('hierarchyNote').textContent='Effective: director='+(hd.provider?hd.provider+':'+(hd.model||'auto'):'(inherit)')+' · worker='+(hw.provider?hw.provider+':'+(hw.model||'auto'):'(inherit)')+(c.trusted?'':' (locked/untrusted: ignored until uh trust)');loadKeys();el('sbAvail').textContent='Backends: '+(lastOverview&&lastOverview.sandbox&&lastOverview.sandbox.availability||'')}catch(e){toast('Controls: '+e.message)}}
+async function loadControlForms(){try{const c=await api('/api/config');const cfg=c.config;el('cProvider').value=cfg.provider||'';el('cModel').value=cfg.model||'';el('cBaseUrl').value=cfg.base_url||'';el('cApproval').value=cfg.approval||'ask';el('cMaxSteps').value=cfg.max_steps;el('cMaxCtx').value=cfg.max_context_chars;el('cCtxTok').value=cfg.context_tokens;el('cMaxOut').value=cfg.max_output_tokens;el('cRetries').value=cfg.max_retries;el('cTemp').value=cfg.temperature;el('cTimeout').value=cfg.timeout_secs;el('cRetention').value=cfg.retention_days;el('cForced').value=String(cfg.forced_final);el('cLearn').value=String(cfg.auto_learn);el('cStream').value=String(cfg.stream);const sb=cfg.sandbox||{};el('sMode').value=sb.mode||'auto';el('sNet').value=String(!!sb.network);el('sBuildNet').value=String(sb.build_network!==false);el('sWritable').value=(sb.writable||['.']).join(',');el('sImage').value=sb.image||'ubuntu:24.04';el('profNote').textContent=`profile=${c.profile}, trusted=${c.trusted}. locked ignores project config; developer enables project config/hooks/plays/tools/roles + auto edits inside sandbox.`;const p=await api('/api/providers');el('mProvider').innerHTML='<option value="">(none / infer)</option>'+p.profiles.map(x=>`<option value="${esc(x.id)}" ${p.selection.provider===x.id?'selected':''}>${esc(x.id)} — ${esc(x.name)}${x.env_key_set?' ✓key':''}</option>`).join('');const selProv=p.selection.provider||'';const firstKey=p.profiles.find(x=>x.env_key_set);el('mProvider').value=selProv||(firstKey&&firstKey.id)||'ollama';el('mModel').value=p.selection.model||'';el('mUrl').value=p.selection.base_url||'';const h=cfg.hierarchy||{};const hd=h.director||{};const hw=h.worker||{};el('hDirProvider').value=hd.provider||'';el('hDirModel').value=hd.model||'';el('hWorkerProvider').value=hw.provider||'';el('hWorkerModel').value=hw.model||'';el('hierarchyNote').textContent='Effective: director='+(hd.provider?hd.provider+':'+(hd.model||'auto'):'(inherit)')+' · worker='+(hw.provider?hw.provider+':'+(hw.model||'auto'):'(inherit)')+(c.trusted?'':' (locked/untrusted: ignored until uh trust)');loadKeys().then(()=>refreshStatuses());probeSelectedProvider(false);el('sbAvail').textContent='Backends: '+(lastOverview&&lastOverview.sandbox&&lastOverview.sandbox.availability||'')}catch(e){toast('Controls: '+e.message)}}
 async function setProfile(p){try{await api('/api/profile',{method:'POST',body:{profile:p}});toast('Profile → '+p);loadOverview();loadControlForms()}catch(e){toast(e.message)}}
 async function saveModel(){try{await api('/api/model',{method:'POST',body:{provider:el('mProvider').value,model:el('mModel').value,base_url:el('mUrl').value}});toast('Saved user model selection');loadOverview();loadControlForms()}catch(e){toast(e.message)}}
 async function resetModel(){try{await api('/api/model',{method:'POST',body:{reset:true}});toast('Model selection reset');loadOverview();loadControlForms()}catch(e){toast(e.message)}}
 async function saveConfig(){try{const num=(id)=>Number(el(id).value);const body={provider:el('cProvider').value,model:el('cModel').value,base_url:el('cBaseUrl').value,approval:el('cApproval').value,max_steps:num('cMaxSteps'),max_context_chars:num('cMaxCtx'),context_tokens:num('cCtxTok'),max_output_tokens:num('cMaxOut'),max_retries:num('cRetries'),temperature:num('cTemp'),timeout_secs:num('cTimeout'),retention_days:num('cRetention'),forced_final:el('cForced').value==='true',auto_learn:el('cLearn').value==='true',stream:el('cStream').value==='true',sandbox:{mode:el('sMode').value,network:el('sNet').value==='true',build_network:el('sBuildNet').value==='true',writable:el('sWritable').value.split(',').map(s=>s.trim()).filter(Boolean),image:el('sImage').value}};await api('/api/config',{method:'POST',body});toast('Config saved');loadOverview();loadControlForms()}catch(e){toast(e.message)}}
-async function loadKeys(){try{const k=await api('/api/keys');window.lastKeys=k;el('keyRows').innerHTML=k.keys.filter(x=>x.set).map(x=>`<div class="kv"><span>${esc(x.name)} <span class="muted">${esc(x.env_key)}</span></span><span class="badge ok">set (${esc(x.source)})</span></div>`).join('')||'<span class="muted">No provider API keys stored yet. Paste one below for any hosted provider.</span>';const prev=el('keyProvider').value;el('keyProvider').innerHTML=k.keys.map(x=>`<option value="${esc(x.provider)}">${esc(x.provider)} — ${esc(x.name)} (${esc(x.env_key)})${x.set?' ✓':''}</option>`).join('');if(prev&&k.keys.some(x=>x.provider===prev))el('keyProvider').value=prev;el('keyNote').textContent='Stored per-user: '+k.backend+'. Local models ('+((k.local_providers||[]).map(p=>p.provider).join(', ')||'ollama')+') need no key. Environment variables override stored secrets; values are never returned to the page.'}catch(e){toast('Keys: '+e.message)}}
-async function saveKey(){const provider=el('keyProvider').value;const key=el('keyValue').value;if(!key.trim()){toast('Paste an API key first');return}try{const r=await api('/api/keys',{method:'POST',body:{provider,key}});el('keyValue').value='';toast('Saved '+r.env_key+' ('+r.source+')');await loadKeys();loadControlForms();loadOverview()}catch(e){toast(e.message)}}
-async function removeKey(){const provider=el('keyProvider').value;try{const r=await api('/api/keys/remove',{method:'POST',body:{provider}});toast(r.removed?('Removed stored '+r.env_key):'No stored key for '+r.provider);await loadKeys();loadControlForms();loadOverview()}catch(e){toast(e.message)}}
+window.probeCache=window.probeCache||{};
+function escAttr(s){return esc(s).replace(/`/g,'&#96;')}
+function dotClass(provider,res){if(!res)return '';if(res.connected)return 'ok';if(res.reason==='missing_key')return 'warn';return 'bad'}
+function dotHtml(provider,res){return `<span class="dot ${dotClass(provider,res)}"></span>`}
+function probeSummary(res){if(!res)return 'not tested';if(res.connected)return 'connected · '+res.count+' model'+(res.count===1?'':'s');if(res.reason==='missing_key')return 'needs API key';if(res.reason==='missing_base_url')return 'needs base URL';return 'not connected'}
+function renderStatusChips(){
+  const chips=[];
+  const keys=(window.lastKeys&&window.lastKeys.keys)||[];
+  for(const k of keys){if(!k.set)continue;const r=window.probeCache[k.provider];chips.push(`<button class="btn stat" onclick="useProvider('${escAttr(k.provider)}')" title="${escAttr((r&&(r.message||r.error))||'Click to test/use provider')}">${dotHtml(k.provider,r)}<b>${esc(k.provider==='xai'?'Grok / xAI':k.name)}</b>&nbsp;<span class="muted">${esc(probeSummary(r))}</span></button>`)}
+  const ollama=window.probeCache['ollama'];chips.push(`<button class="btn stat" onclick="useProvider('ollama')" title="${escAttr((ollama&&(ollama.message||ollama.error))||'Ollama local endpoint')}">${dotHtml('ollama',ollama)}<b>Ollama</b>&nbsp;<span class="muted">${esc(probeSummary(ollama))}</span></button>`);
+  const elc=el('statusChips');if(elc)elc.innerHTML=chips.join('')||'<span class="muted">No keys configured yet.</span>';
+}
+function renderKeyRows(){
+  if(!window.lastKeys)return;
+  const rows=window.lastKeys.keys.filter(x=>x.set).map(x=>{const r=window.probeCache[x.provider];return `<div class="kv"><span>${esc(x.name)} <span class="muted">${esc(x.env_key)} · ${esc(x.source)}</span></span><span>${dotHtml(x.provider,r)} ${esc(probeSummary(r))}</span></div>`}).join('');
+  el('keyRows').innerHTML=rows||'<span class="muted">No provider API keys stored yet. Paste one below and click Save key.</span>';
+}
+function renderProbeToModelCard(provider,res){
+  if(!el('mProvider')||el('mProvider').value!==provider)return;
+  const st=el('mStatus');
+  if(res.connected){
+    st.innerHTML=`<span class="dot ok"></span><span class="ok">Connected — ${res.count} model${res.count===1?'':'s'} available at ${esc(res.base_url)}</span>`;
+    el('mModelList').innerHTML=res.models.map(m=>`<option value="${escAttr(m)}"></option>`).join('');
+    el('mModels').innerHTML='<span class="muted">Available models:</span> '+res.models.map(m=>`<button class="btn" onclick="pickModel('${escAttr(m)}')">${esc(m)}</button>`).join('');
+  }else{
+    st.innerHTML=`${dotHtml(provider,res)}<span class="${res.reason==='missing_key'?'warn':'bad'}">${esc(res.reason==='missing_key'?'No API key set — add it in API keys above, then click Save key.':(res.message||res.error||'Not connected'))}</span>`;
+    el('mModelList').innerHTML='';el('mModels').innerHTML='';
+  }
+}
+function pickModel(m){el('mModel').value=m;toast('Model selected: '+m+' — click Save user model');}
+function useProvider(id){el('mProvider').value=id;onProviderChange();}
+function onProviderChange(){el('mModelList').innerHTML='';el('mModels').innerHTML='';el('mStatus').textContent='Testing connection…';probeSelectedProvider(true);}
+async function probeProvider(provider,base_url,silent){
+  try{
+    let url='/api/models?provider='+encodeURIComponent(provider);
+    if(base_url)url+='&base_url='+encodeURIComponent(base_url);
+    const res=await api(url);
+    window.probeCache[provider]=res;renderStatusChips();renderKeyRows();renderProbeToModelCard(provider,res);
+    if(!silent&&el('mProvider')&&el('mProvider').value!==provider)toast(provider+': '+probeSummary(res));
+    return res;
+  }catch(e){
+    const res={ok:false,connected:false,provider,reason:'error',message:e.message};window.probeCache[provider]=res;renderStatusChips();renderKeyRows();if(!silent)toast(provider+': '+e.message);return res;
+  }
+}
+async function probeSelectedProvider(showToast){
+  const provider=el('mProvider').value;
+  if(!provider){el('mStatus').textContent='Pick a provider to test and list models.';el('mModels').innerHTML='';el('mModelList').innerHTML='';return null}
+  el('mStatus').textContent='Testing connection to '+provider+'…';
+  const base=el('mUrl').value.trim()||'';
+  const res=await probeProvider(provider,base||null,true);
+  if(showToast)toast(provider+': '+probeSummary(res)+(res.connected?'':' — '+(res.error||res.message||'')));
+  return res;
+}
+async function probeKeyProvider(){
+  const provider=el('keyProvider').value;if(!provider)return;
+  toast('Testing '+provider+'…');
+  const res=await probeProvider(provider,null,true);
+  toast(provider+': '+probeSummary(res)+(res.connected?'':' — '+(res.error||res.message||'')));
+}
+async function refreshStatuses(){
+  const provs=[];
+  const keys=(window.lastKeys&&window.lastKeys.keys)||[];
+  for(const k of keys)if(k.set&&!provs.includes(k.provider))provs.push(k.provider);
+  if(el('mProvider')&&el('mProvider').value&&!provs.includes(el('mProvider').value))provs.push(el('mProvider').value);
+  if(!provs.includes('ollama'))provs.push('ollama');
+  el('statusChips').innerHTML='<span class="muted">Checking '+provs.length+' connection(s)…</span>';
+  await Promise.all(provs.map(p=>probeProvider(p,null,true)));
+  const cur=el('mProvider')&&el('mProvider').value;if(cur&&window.probeCache[cur])renderProbeToModelCard(cur,window.probeCache[cur]);
+}
+async function loadKeys(){try{const k=await api('/api/keys');window.lastKeys=k;renderKeyRows();const prev=el('keyProvider').value;el('keyProvider').innerHTML=k.keys.map(x=>`<option value="${esc(x.provider)}">${esc(x.provider)} — ${esc(x.name)} (${esc(x.env_key)})${x.set?' ✓':''}</option>`).join('');if(prev&&k.keys.some(x=>x.provider===prev))el('keyProvider').value=prev;const local=(k.local_providers||[]).map(p=>p.provider).join(', ')||'ollama';el('keyNote').textContent='Stored per-user: '+k.backend+'. Local models ('+local+') need no key. Environment variables override stored secrets; values are never returned to the page.';renderStatusChips()}catch(e){toast('Keys: '+e.message)}}
+async function saveKey(){const provider=el('keyProvider').value;const key=el('keyValue').value;if(!key.trim()){toast('Paste an API key first');return}try{el('keyNote').textContent='Saving key…';const r=await api('/api/keys',{method:'POST',body:{provider,key}});el('keyValue').value='';await loadKeys();toast('Saved '+r.env_key+' — testing connection…');const pr=await probeProvider(provider,null,true);if(pr.connected){toast('Connected ✓ '+r.env_key+' accepted — '+pr.count+' model'+(pr.count===1?'':'s')+' available');el('mProvider').value=provider;renderProbeToModelCard(provider,pr)}else{toast('Key saved, but connection failed: '+(pr.error||pr.message||'unknown error'));el('keyNote').textContent='Key saved to '+r.provider+' ('+r.source+'), but connection test failed: '+(pr.error||pr.message||'')}loadControlForms();loadOverview()}catch(e){el('keyNote').textContent='Save key failed: '+e.message;toast('Save key failed: '+e.message)}}
+async function removeKey(){const provider=el('keyProvider').value;try{const r=await api('/api/keys/remove',{method:'POST',body:{provider}});toast(r.removed?('Removed stored '+r.env_key):'No stored key for '+r.provider);await loadKeys();await probeProvider(provider,null,true);loadControlForms();loadOverview()}catch(e){toast(e.message)}}
 async function saveHierarchy(){try{const h={director:{provider:el('hDirProvider').value.trim(),model:el('hDirModel').value.trim()},worker:{provider:el('hWorkerProvider').value.trim(),model:el('hWorkerModel').value.trim()}};const r=await api('/api/config',{method:'POST',body:{hierarchy:h}});toast('Hierarchy saved');el('hierarchyNote').textContent='director='+(r.config.hierarchy.director.provider||'(inherit)')+':'+(r.config.hierarchy.director.model||'auto')+' · worker='+(r.config.hierarchy.worker.provider||'(inherit)')+':'+(r.config.hierarchy.worker.model||'auto');loadControlForms();loadOverview()}catch(e){toast(e.message)}}
 async function loadCaps(){try{const c=await api('/api/capabilities');el('capsJson').textContent=JSON.stringify(c,null,2)}catch(e){toast(e.message)}}
 async function loadConnections(){try{const m=await api('/api/mcp');el('mcpList').innerHTML=(m.raw.servers||[]).map((s,i)=>`<div class="kv"><span>${esc(s.name)} <span class="muted">${esc(s.command)} ${esc((s.args||[]).join(' '))}</span></span><button class="btn" onclick="toggleMcp('${esc(s.name)}',${s.enabled===false})">${s.enabled===false?'enable':'disable'}</button></div>`).join('')||'<span class="muted">No MCP client servers configured. Add .harness/mcp_servers.json; loaded only in developer/trusted workspaces.</span>';el('mcpNote').textContent=m.error?('Manifest error: '+m.error):'';const h=await api('/api/hooks');el('hooksList').innerHTML=(h.hooks||[]).map((x,i)=>`<div class="kv"><span>${esc(x.event)} · <span class="muted">${esc(x.command)}</span></span><button class="btn" onclick="toggleHook(${i},${!x.enabled})">${x.enabled?'disable':'enable'}</button></div>`).join('')||'<span class="muted">No hooks configured.</span>';el('hookNote').textContent=h.trusted?'Workspace trusted — enabled hooks run.':'Workspace locked/untrusted — hooks are skipped until `uh trust`.';el('surfaces').textContent=JSON.stringify(m.server_surfaces,null,2);const c=await api('/api/capabilities');el('skillsPlays').innerHTML='<b>Skills</b><br>'+c.skills.map(s=>`${esc(s.name)} <span class="muted">[${esc(s.source)}]</span>`).join(' · ')+'<br><br><b>Built-in plays</b>: '+esc(c.plays.builtin.join(', '))+'<br><b>Custom plays</b>: '+esc(c.plays.custom.join(', ')||'(none)')+'<br><b>Roles</b>: '+esc(c.roles.join(', ')||'(none)')}catch(e){toast('Connections: '+e.message)}}

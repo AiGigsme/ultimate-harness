@@ -139,6 +139,8 @@ CORE
                                   Store provider API keys per-user (macOS Keychain or 0600 secrets file; grok/claude/chatgpt aliases)
   model [name] [--provider ID] [--reset] [--json]
                                   Show or persist user-level model/provider selection
+  models [--provider ID] [--base-url URL] [--json]
+                                  Test connection and list available models (Grok/Claude/Ollama/...)
   hierarchy [set --director P[:M] --worker P[:M]|clear|--json]
                                   Director model + worker model hierarchy for delegate/campaign
   eval [--suite NAME] [--json] [--save]
@@ -1951,7 +1953,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model keys secrets auth hierarchy eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -3455,6 +3457,186 @@ fn read_secret_line(prompt: &str) -> Result<String, String> {
     }
 }
 
+fn cmd_models(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[
+            ("--provider", ""),
+            ("--base-url", ""),
+            ("--workspace", "-C"),
+        ],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh models [--provider ID] [--base-url URL] [--json] [--workspace PATH]\n\nTest the provider connection and list available models (uses env vars or the per-user secret store from `uh keys set <provider>`). Works for hosted providers (grok/xai, claude/anthropic, chatgpt/openai, gemini, ...) and local Ollama/LM Studio/llama.cpp when running. Select one with `uh model <model> --provider <id>`, or configure a director/worker hierarchy with `uh hierarchy set`."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let selection = provider::load_selection();
+    let (provider_id, provider_name, api, base_url, key, key_source, local) = if let Some(
+        raw_provider,
+    ) =
+        p.value("--provider")
+    {
+        let canon = provider::canonical_provider_id(raw_provider);
+        let profile = if canon == "custom" {
+            provider::custom_profile()
+        } else {
+            match provider::provider_by_id(&canon) {
+                Some(pr) => pr,
+                None => {
+                    ui::err(&format!(
+                        "unknown provider `{raw_provider}`. Run `uh providers` to list built-in ids."
+                    ));
+                    return 2;
+                }
+            }
+        };
+        let sel_url = selection.base_url.trim().trim_end_matches('/').to_string();
+        let base_url = p
+            .value("--base-url")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if provider::canonical_provider_id(&selection.provider)
+                    == profile.id.to_ascii_lowercase()
+                    && !sel_url.is_empty()
+                {
+                    Some(sel_url)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| profile.base_url.trim_end_matches('/').to_string());
+        if base_url.is_empty() {
+            ui::err("custom provider requires --base-url URL");
+            return 2;
+        }
+        let key = if profile.env_key.is_empty() {
+            crate::credentials::env_or_stored("HARNESS_API_KEY")
+        } else {
+            crate::credentials::env_or_stored(profile.env_key)
+                .or_else(|| crate::credentials::env_or_stored("HARNESS_API_KEY"))
+        };
+        let key_source = if profile.env_key.is_empty() {
+            if key.is_some() {
+                crate::credentials::source("HARNESS_API_KEY").to_string()
+            } else {
+                "none".to_string()
+            }
+        } else {
+            crate::credentials::source(profile.env_key).to_string()
+        };
+        if !profile.local && !profile.env_key.is_empty() && key.is_none() {
+            ui::err(&format!(
+                "Provider `{}` requires an API key. Run `uh keys set {}` (or set {} in the environment).",
+                profile.id, profile.id, profile.env_key
+            ));
+            return 1;
+        }
+        (
+            profile.id.to_string(),
+            profile.name.to_string(),
+            profile.api,
+            base_url,
+            key,
+            key_source,
+            profile.local,
+        )
+    } else {
+        let trusted = config::is_trusted(&paths.root);
+        let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+        let target = match resolve_target_for(&cfg, None, None, p.value("--base-url"), &selection) {
+            Ok(t) => t,
+            Err(e) => {
+                ui::err(&e);
+                return 1;
+            }
+        };
+        let get = |key: &str| crate::credentials::env_or_stored(key);
+        let key = match provider::resolve_api_key_for_target(None, &target, &get) {
+            Ok(k) => k,
+            Err(e) => {
+                ui::err(&e);
+                return 1;
+            }
+        };
+        let key_source = if target.env_key.is_empty() {
+            "none".to_string()
+        } else {
+            crate::credentials::source(&target.env_key).to_string()
+        };
+        (
+            target.provider_id.clone(),
+            target.provider_name.clone(),
+            target.api,
+            target.base_url.clone(),
+            key,
+            key_source,
+            target.local,
+        )
+    };
+    match provider::list_models(api, &base_url, key.as_deref(), 6) {
+        Ok(models) => {
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "connected": true,
+                        "provider": provider_id,
+                        "name": provider_name,
+                        "api": api.label(),
+                        "base_url": base_url,
+                        "local": local,
+                        "key_source": key_source,
+                        "models": models,
+                        "count": models.len(),
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::header(&format!(
+                    "{} — connected · {} model(s)",
+                    provider_name,
+                    models.len()
+                ));
+                ui::key_value("provider", &provider_id);
+                ui::key_value("endpoint", &base_url);
+                ui::key_value("key", &key_source);
+                for m in &models {
+                    println!("  {m}");
+                }
+                ui::info(&format!(
+                    "Select one: uh model <model> --provider {provider_id}"
+                ));
+            }
+            0
+        }
+        Err(e) => {
+            ui::err(&format!(
+                "Could not list models for {provider_name} at {base_url}: {e}"
+            ));
+            1
+        }
+    }
+}
+
 fn cmd_keys(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -3469,7 +3651,7 @@ fn cmd_keys(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh keys [list] [--json] | uh keys set <provider> [--from-env VAR] | uh keys remove <provider>\n\nManage provider API keys/secrets outside project files and Git history: macOS uses the login Keychain (OS-encrypted at rest); other platforms / HARNESS_SECRETS_BACKEND=file use ~/.ultimate-harness/secrets.json (mode 0600). Keys are resolved only at runtime, never returned by status/dashboard/list, and env vars take precedence.\n\nProviders accept friendly aliases: grok → xai (XAI_API_KEY), claude → anthropic (ANTHROPIC_API_KEY), chatgpt → openai (OPENAI_API_KEY), gemini (GEMINI_API_KEY), groq (GROQ_API_KEY), deepseek, openrouter, mistral, together, fireworks, custom (HARNESS_API_KEY). Local providers (ollama/lmstudio/llamacpp) need no key.\n\nExamples:\n  uh keys set grok                  # hidden prompt (or pipe key on stdin)\n  XAI_API_KEY=... uh keys set xai --from-env XAI_API_KEY\n  uh keys list\n  uh keys remove grok\n  uh model grok-4 --provider grok   # save non-secret provider/model selection\n  uh hierarchy set --director grok:grok-4 --worker ollama:qwen3-coder:30b"
+            "USAGE: uh keys [list] [--json] | uh keys set <provider> [--from-env VAR] | uh keys remove <provider>\n\nManage provider API keys/secrets outside project files and Git history: macOS uses the login Keychain (OS-encrypted at rest); other platforms / HARNESS_SECRETS_BACKEND=file use ~/.ultimate-harness/secrets.json (mode 0600). Keys are resolved only at runtime, never returned by status/dashboard/list, and env vars take precedence.\n\nProviders accept friendly aliases: grok → xai (XAI_API_KEY), claude → anthropic (ANTHROPIC_API_KEY), chatgpt → openai (OPENAI_API_KEY), gemini (GEMINI_API_KEY), groq (GROQ_API_KEY), deepseek, openrouter, mistral, together, fireworks, custom (HARNESS_API_KEY). Local providers (ollama/lmstudio/llamacpp) need no key.\n\nExamples:\n  uh keys set grok                  # hidden prompt (or pipe key on stdin)\n  XAI_API_KEY=... uh keys set xai --from-env XAI_API_KEY\n  uh keys list\n  uh models --provider grok         # test connection + list available models\n  uh keys remove grok\n  uh model grok-4 --provider grok   # save non-secret provider/model selection\n  uh hierarchy set --director grok:grok-4 --worker ollama:qwen3-coder:30b"
         );
         return 0;
     }
@@ -4857,6 +5039,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "model",
     "keys",
     "key",
+    "models",
     "auth",
     "secrets",
     "secret",
@@ -5026,6 +5209,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "play" | "plays" => cmd_play(rest),
         "providers" | "provider" => cmd_providers(rest),
         "model" => cmd_model(rest),
+        "models" => cmd_models(rest),
         "keys" | "key" | "auth" | "secrets" | "secret" => cmd_keys(rest),
         "hierarchy" | "team" => cmd_hierarchy(rest),
         "eval" => crate::eval::run_cli(rest),

@@ -2781,6 +2781,68 @@ fn p7_dashboard_control_room_api_and_ui() {
         Some(&serde_json::json!({"provider":"openai","key":"   "})),
     );
     assert_eq!(status, 400);
+    // Model listing/connection probe: scripted OpenAI-compatible /models endpoint.
+    let (models_base, _mrx) = scripted_raw_server(vec![(
+        200,
+        r#"{"data":[{"id":"grok-4"},{"id":"grok-code-fast-1"}]}"#.to_string(),
+    )]);
+    let probe_path = format!("/api/models?provider=grok&base_url={models_base}");
+    let (status, body) = http_request(port, "GET", &probe_path, Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("xai-dashboard-super-secret-456"));
+    let probe: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(probe["connected"], true, "{probe}");
+    assert_eq!(probe["provider"], "xai");
+    assert_eq!(probe["count"], 2);
+    let models = probe["models"].as_array().unwrap();
+    assert!(models.iter().any(|m| m == "grok-4"));
+    assert_eq!(probe["key_source"], "env");
+    // Ollama with no key works against a reachable endpoint and lists models.
+    let (oll_base, _orx) = scripted_raw_server(vec![(
+        200,
+        r#"{"data":[{"id":"qwen3-coder:30b"}]}"#.to_string(),
+    )]);
+    let (_, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/models?provider=ollama&base_url={oll_base}"),
+        Some(token),
+        None,
+    );
+    let oll: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(oll["connected"], true, "{oll}");
+    assert!(
+        oll["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "qwen3-coder:30b")
+    );
+    // Unreachable endpoint reports connection_failed cleanly (no key echoed).
+    let (_, body) = http_request(
+        port,
+        "GET",
+        "/api/models?provider=openai&base_url=http://127.0.0.1:1/v1",
+        Some(token),
+        None,
+    );
+    assert!(!body.contains("sk-dashboard-super-secret-123"));
+    let failed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(failed["connected"], false);
+    assert_eq!(failed["reason"], "connection_failed");
+    // Custom provider without base URL reports missing_base_url.
+    let (_, body) = http_request(
+        port,
+        "GET",
+        "/api/models?provider=custom",
+        Some(token),
+        None,
+    );
+    let mb: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(mb["connected"], false);
+    assert_eq!(mb["reason"], "missing_base_url");
+    let (status, _) = http_request(port, "GET", "/api/models", Some(token), None);
+    assert_eq!(status, 400);
     // Hierarchy save through config endpoint canonicalizes aliases.
     let (status, body) = http_request(
         port,
@@ -2973,6 +3035,68 @@ fn p9_keys_secret_store_aliases_and_runtime_resolution() {
     assert_eq!(xai_p["env_key_set"], true);
     assert_eq!(xai_p["key_source"], "stored");
 
+    // CLI model listing tests connection with stored key and lists available models.
+    let (models_base, _mrx) = scripted_raw_server(vec![(
+        200,
+        r#"{"data":[{"id":"grok-4"},{"id":"grok-4-mini"}]}"#.to_string(),
+    )]);
+    let out = env.run(&[
+        "models",
+        "--provider",
+        "grok",
+        "--base-url",
+        &models_base,
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "models failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains(secret));
+    let mv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(mv["connected"], true);
+    assert_eq!(mv["provider"], "xai");
+    assert_eq!(mv["key_source"], "stored");
+    assert_eq!(mv["count"], 2);
+    assert!(
+        mv["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "grok-4")
+    );
+    // Ollama needs no key and lists models from its endpoint.
+    let (oll_base, _orx) = scripted_raw_server(vec![(
+        200,
+        r#"{"data":[{"id":"qwen3-coder:30b"}]}"#.to_string(),
+    )]);
+    let out = env.run(&[
+        "models",
+        "--provider",
+        "ollama",
+        "--base-url",
+        &oll_base,
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "ollama models failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let ov: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ov["connected"], true);
+    assert_eq!(ov["provider"], "ollama");
+    assert!(
+        ov["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "qwen3-coder:30b")
+    );
+
     // Model call resolves stored key at runtime (no env key) against a scripted endpoint.
     let (base, rx) = scripted_server(vec![final_msg("stored key works")]);
     let out = env.run_env(
@@ -3025,6 +3149,13 @@ fn p9_keys_secret_store_aliases_and_runtime_resolution() {
         ],
         &[],
     );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("uh keys set"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    let out = env.run(&["models", "--provider", "grok", "--json"]);
     assert!(!out.status.success());
     assert!(
         stderr(&out).contains("uh keys set"),

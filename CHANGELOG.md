@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.9.0 — 2026-12-18 (connected status + available models for hosted/local providers)
+
+- **Live connection status with green dots:** new `GET /api/models?provider=ID[&base_url=URL]` probes
+  a provider's `/models` endpoint using the stored/env key (never returns key values) and returns
+  `{ok, connected, provider, base_url, key_source, models, count}` or a structured failure
+  (`missing_key`, `missing_base_url`, `connection_failed` with redacted error). Hosted Grok/xAI,
+  Claude/Anthropic, ChatGPT/OpenAI, Gemini, etc. require a key; Ollama/LM Studio/llama.cpp need no
+  key and work when the local server is running. Claude/Anthropic uses its native `/models` endpoint.
+- **Dashboard Controls:** new **Connection status** card with chips and colored dots (green =
+  connected with model count, yellow = needs key, red = not connected, gray = not tested) for every
+  stored/env keyed provider plus **Ollama** always probed. Auto-refreshes on Controls open and after
+  Save key / Remove stored; **Test connections / refresh models** button. Clicking a chip selects
+  that provider. API keys card rows show green-dot connection state; Save key immediately tests the
+  connection and reports accepted/count or failure.
+- **Available models in the model picker:** provider dropdown change probes the provider and shows
+  status (`Connected — N models available`), fills a model `<datalist>` and clickable model chips;
+  clicking a chip fills the Model field for **Save user model**. Defaults to the saved provider, else
+  the first keyed provider, else **ollama**, so a running local Ollama immediately shows connected +
+  its models. Local/ollama probe uses `/v1/models` with `/api/tags` fallback.
+- **CLI:** new `uh models [--provider ID] [--base-url URL] [--json]` tests connection and lists
+  models (uses env or per-user secret store); friendly aliases accepted; clear guidance when a key
+  is missing. `uh keys --help` mentions it.
+- **Tests:** p7 covers `/api/models` connected Grok scripted endpoint, Ollama scripted models,
+  connection_failed without secret echo, missing_base_url, missing provider 400; p9 covers `uh
+  models --provider grok --base-url ... --json` with stored key, Ollama models without key, and
+  failure guidance after key removal. 84 unit + 30 CLI = 114 tests.
+
 ## v0.8.0 — 2026-12-18 (end-user onboarding: keys/secrets store + model hierarchy)
 
 - **Secrets/keys store (`uh keys` / `uh secrets`):** `uh keys set <provider>` stores provider API
