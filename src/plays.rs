@@ -708,6 +708,25 @@ pub fn run_play(
                         message = msg;
                         exit_code = code;
                         output_tail = tail;
+                        if !ok {
+                            let stack = opts
+                                .project
+                                .primary()
+                                .map(|s| s.kind.clone())
+                                .unwrap_or_else(|| "play".to_string());
+                            let check = format!("{}.{}", play.name, step.id);
+                            if let Err(e) = crate::mind::observe_failure(
+                                &stack,
+                                &check,
+                                &output_tail,
+                                &paths.root,
+                                None,
+                            ) {
+                                if !opts.quiet {
+                                    ui::warn(&format!("mind: {e}"));
+                                }
+                            }
+                        }
                     }
                 }
             }

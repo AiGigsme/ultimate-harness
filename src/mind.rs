@@ -283,6 +283,14 @@ fn default_schema_version() -> u32 {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CounterEntry {
+    #[serde(default)]
+    count: u64,
+    #[serde(default)]
+    sessions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GapInfo {
     pub id: String,
     pub title: String,
@@ -328,6 +336,7 @@ pub struct Mind {
     dir: PathBuf,
     nodes: BTreeMap<String, Node>,
     edges: BTreeMap<String, Edge>,
+    counters: BTreeMap<String, CounterEntry>,
     skipped_nodes: usize,
     skipped_edges: usize,
     meta: Meta,
@@ -423,6 +432,10 @@ impl Mind {
                 }
             }
         }
+        let counters = fs::read_to_string(dir.join("counters.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<BTreeMap<String, CounterEntry>>(&t).ok())
+            .unwrap_or_default();
         let meta = fs::read_to_string(dir.join("meta.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<Meta>(&t).ok())
@@ -435,6 +448,7 @@ impl Mind {
             dir: dir.to_path_buf(),
             nodes,
             edges,
+            counters,
             skipped_nodes,
             skipped_edges,
             meta,
@@ -720,6 +734,15 @@ impl Mind {
         Ok(())
     }
 
+    fn save_counters(&self) -> Result<(), String> {
+        ensure_private_dir(&self.dir)?;
+        let text = serde_json::to_string_pretty(&self.counters).map_err(|e| e.to_string())?;
+        write_private_file(
+            &self.dir.join("counters.json"),
+            format!("{text}\n").as_bytes(),
+        )
+    }
+
     pub fn compact(&mut self) -> Result<(usize, usize), String> {
         ensure_private_dir(&self.dir)?;
         let lock_path = self.dir.join(".lock");
@@ -747,6 +770,7 @@ impl Mind {
         )?;
         write_private_file(&self.dir.join("nodes.jsonl"), nodes_text.as_bytes())?;
         write_private_file(&self.dir.join("edges.jsonl"), edges_text.as_bytes())?;
+        self.save_counters()?;
         self.skipped_nodes = 0;
         self.skipped_edges = 0;
         let counts = (self.nodes.len(), self.edges.len());
@@ -904,6 +928,509 @@ pub fn node_id(kind: NodeKind, key: Option<&str>, title: &str, created: &str) ->
 pub fn edge_id(from: &str, kind: EdgeKind, to: &str) -> String {
     let seed = format!("{from}:{}:{to}", kind.label());
     format!("e_{}", &sha256_hex(seed.as_bytes())[..16])
+}
+
+/// A gap signal to record: key/title/body, demand delta, and origin.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GapSignal {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    pub demand: f64,
+    pub origin: Origin,
+}
+
+/// Whether a run may write gap signals (read-only runs never write the mind).
+pub fn capture_enabled(config: &crate::config::Config, read_only: bool) -> bool {
+    !read_only && config.mind.enabled && config.mind.gap_capture
+}
+
+/// Record a gap (Gap node bump + Project node + BelongsTo edge) in the user's
+/// mind store. Caller must skip this in read-only/disabled runs.
+pub fn record_gap(
+    signal: GapSignal,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Node, String> {
+    let dir = harness_home().join("mind");
+    record_gap_at(&dir, signal, workspace_root, session)
+}
+
+pub fn record_gap_at(
+    dir: &Path,
+    signal: GapSignal,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Node, String> {
+    let mut mind = Mind::load_at(dir)?;
+    record_gap_on(&mut mind, signal, workspace_root, session)
+}
+
+fn record_gap_on(
+    mind: &mut Mind,
+    signal: GapSignal,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Node, String> {
+    let session_ref = session.map(|s| s.to_string());
+    let title = if signal.title.trim().is_empty() {
+        format!("Gap: {}", signal.key)
+    } else {
+        signal.title.clone()
+    };
+    let gap = mind.bump(
+        NodeKind::Gap,
+        &signal.key,
+        &title,
+        &signal.body,
+        signal.demand,
+        Source {
+            origin: signal.origin,
+            reference: session_ref,
+        },
+        session,
+    )?;
+    let canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let project_key = format!("project:{}", canon.to_string_lossy());
+    let project = if let Some(existing) = mind.find_by_key(NodeKind::Project, &project_key).cloned()
+    {
+        existing
+    } else {
+        let now = utc_now_iso();
+        let title = canon
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "project".to_string());
+        let node = Node {
+            id: String::new(),
+            kind: NodeKind::Project,
+            key: Some(project_key),
+            title,
+            body: canon.to_string_lossy().to_string(),
+            tags: Vec::new(),
+            source: Source {
+                origin: Origin::Sync,
+                reference: None,
+            },
+            status: NodeStatus::Active,
+            demand: 0.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: Vec::new(),
+            created: now.clone(),
+            updated: now.clone(),
+            last_reinforced: now,
+        };
+        mind.upsert_node(node)?
+    };
+    let edge = Edge {
+        id: String::new(),
+        from: gap.id.clone(),
+        to: project.id.clone(),
+        kind: EdgeKind::BelongsTo,
+        confidence: 1.0,
+        origin: EdgeOrigin::Observed,
+        status: EdgeStatus::Confirmed,
+        created: String::new(),
+        last_reinforced: String::new(),
+    };
+    mind.upsert_edge(edge)?;
+    // Only edge inference in v0.13: a missing tool name similar to an existing
+    // Capability gets a SimilarTo edge.
+    if let Some(missing) = signal.key.strip_prefix("missing_tool:") {
+        let norm = |s: &str| {
+            s.chars()
+                .filter(|c| *c != '_' && *c != '-')
+                .flat_map(|c| c.to_lowercase())
+                .collect::<String>()
+        };
+        let target = norm(missing);
+        let candidates: Vec<(String, String)> = mind
+            .all_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.kind == NodeKind::Capability && n.id != gap.id && norm(&n.title) == target
+            })
+            .map(|n| (n.id.clone(), n.title.clone()))
+            .collect();
+        for (cap_id, _) in candidates {
+            let e = Edge {
+                id: String::new(),
+                from: gap.id.clone(),
+                to: cap_id,
+                kind: EdgeKind::SimilarTo,
+                confidence: 0.5,
+                origin: EdgeOrigin::Observed,
+                status: EdgeStatus::Confirmed,
+                created: String::new(),
+                last_reinforced: String::new(),
+            };
+            mind.upsert_edge(e)?;
+        }
+    }
+    Ok(gap)
+}
+
+/// Signature for repeated-command gap capture: program basename, multiplexer
+/// subcommand, and other pipeline segment basenames. Trivial commands -> None.
+pub fn command_signature(cmd: &str) -> Option<String> {
+    let segments = split_pipeline(cmd);
+    if segments.is_empty() {
+        return None;
+    }
+    let first_words = split_shell_words(segments[0].trim());
+    if first_words.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    while idx < first_words.len() && is_env_assignment(&first_words[idx]) {
+        idx += 1;
+    }
+    let program = basename(first_words.get(idx)?).to_ascii_lowercase();
+    if program.is_empty()
+        || matches!(
+            program.as_str(),
+            "ls" | "cat" | "echo" | "pwd" | "cd" | "true"
+        )
+    {
+        return None;
+    }
+    let first_sig = if program == "python3" || program == "python" {
+        if first_words.get(idx + 1).map(|s| s.as_str()) == Some("-m") {
+            if let Some(m) = first_words.get(idx + 2) {
+                format!("{program} -m {}", basename(m).to_ascii_lowercase())
+            } else {
+                program.clone()
+            }
+        } else {
+            program.clone()
+        }
+    } else if matches!(
+        program.as_str(),
+        "git" | "cargo" | "npm" | "pnpm" | "yarn" | "docker" | "kubectl" | "gh" | "uv" | "go"
+    ) {
+        if let Some(sub) = first_words.get(idx + 1).filter(|s| !s.starts_with('-')) {
+            format!("{program} {}", basename(sub).to_ascii_lowercase())
+        } else {
+            program.clone()
+        }
+    } else {
+        program.clone()
+    };
+    let mut sig = first_sig;
+    for seg in segments.iter().skip(1) {
+        let words = split_shell_words(seg.trim());
+        if words.is_empty() {
+            continue;
+        }
+        let prog = basename(&words[0]).to_ascii_lowercase();
+        if !prog.is_empty() {
+            sig.push('|');
+            sig.push_str(&prog);
+        }
+    }
+    Some(sig)
+}
+
+fn split_pipeline(cmd: &str) -> Vec<String> {
+    // Split on single '|' or '||' outside quotes; drop empty segments.
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                '|' => {
+                    if chars.peek() == Some(&'|') {
+                        let _ = chars.next();
+                    }
+                    out.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    out.push(cur);
+    out.into_iter().filter(|s| !s.trim().is_empty()).collect()
+}
+
+fn split_shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+                has_token = true;
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    has_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                        has_token = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                ';' | '&' => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                    break;
+                }
+                _ => {
+                    cur.push(ch);
+                    has_token = true;
+                }
+            },
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    if let Some((k, _)) = word.split_once('=') {
+        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    } else {
+        false
+    }
+}
+
+fn basename(word: &str) -> String {
+    word.trim_matches(|c| c == '\'' || c == '"')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_string()
+}
+
+/// Normalize a failing output line into a deterministic 8-hex class.
+pub fn failure_class(output: &str) -> Option<String> {
+    let line = output.lines().find(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("panicked")
+            || lower.contains("exception")
+    })?;
+    let normalized = normalize_failure_line(line);
+    if normalized.trim().is_empty() {
+        return None;
+    }
+    Some(sha256_hex(normalized.as_bytes())[..8].to_string())
+}
+
+fn normalize_failure_line(line: &str) -> String {
+    let mut out_tokens: Vec<String> = Vec::new();
+    for token in line.split_whitespace() {
+        let clean = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'
+            )
+        });
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.contains('/') || clean.contains('\\') {
+            out_tokens.push("<path>".to_string());
+            continue;
+        }
+        let chars: Vec<char> = clean.chars().collect();
+        let mut tok = String::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch.is_ascii_digit() {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                tok.push_str("<num>");
+            } else if ch.is_ascii_hexdigit() {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                let run = &chars[start..i];
+                let has_alpha = run.iter().any(|c| c.is_ascii_alphabetic());
+                if run.len() >= 6 && has_alpha {
+                    tok.push_str("<hex>");
+                } else {
+                    for c in run {
+                        tok.push(c.to_ascii_lowercase());
+                    }
+                }
+            } else {
+                tok.push(ch.to_ascii_lowercase());
+                i += 1;
+            }
+        }
+        out_tokens.push(tok);
+    }
+    out_tokens.join(" ")
+}
+
+fn update_counter(
+    mind: &mut Mind,
+    counter_key: &str,
+    session: Option<&str>,
+) -> (u64, u64, u64, u64) {
+    let old = mind.counters.get(counter_key).cloned().unwrap_or_default();
+    let old_count = old.count;
+    let old_distinct = old.sessions.iter().collect::<HashSet<_>>().len() as u64;
+    let entry = mind.counters.entry(counter_key.to_string()).or_default();
+    entry.count = entry.count.saturating_add(1);
+    if let Some(s) = session {
+        entry.sessions.retain(|x| x != s);
+        entry.sessions.push(s.to_string());
+        if entry.sessions.len() > 10 {
+            let drop = entry.sessions.len() - 10;
+            entry.sessions.drain(0..drop);
+        }
+    }
+    let new_count = entry.count;
+    let new_distinct = entry.sessions.iter().collect::<HashSet<_>>().len() as u64;
+    (old_count, old_distinct, new_count, new_distinct)
+}
+
+/// Observe a command signature; capture at >=3 occurrences across >=2 sessions
+/// (+1.0 first time, +0.5 per further occurrence).
+pub fn observe_command(
+    signature: &str,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Option<(Node, f64)>, String> {
+    let dir = harness_home().join("mind");
+    observe_command_at(&dir, signature, workspace_root, session)
+}
+
+pub fn observe_command_at(
+    dir: &Path,
+    signature: &str,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Option<(Node, f64)>, String> {
+    let mut mind = Mind::load_at(dir)?;
+    let (old_count, old_distinct, new_count, new_distinct) =
+        update_counter(&mut mind, signature, session);
+    mind.save_counters()?;
+    let qualifies = new_count >= 3 && new_distinct >= 2;
+    if !qualifies {
+        return Ok(None);
+    }
+    let was_qualified = old_count >= 3 && old_distinct >= 2;
+    let delta = if was_qualified { 0.5 } else { 1.0 };
+    let key = format!("repeated_command:{signature}");
+    let node = record_gap_on(
+        &mut mind,
+        GapSignal {
+            key: key.clone(),
+            title: format!("Repeated command: {signature}"),
+            body: format!("Command signature run repeatedly: {signature}"),
+            demand: delta,
+            origin: Origin::Session,
+        },
+        workspace_root,
+        session,
+    )?;
+    Ok(Some((node, delta)))
+}
+
+/// Observe a failed check output; capture at >=2 occurrences of the same
+/// failure class (+1.0 first time, +0.5 per further occurrence).
+pub fn observe_failure(
+    stack: &str,
+    check: &str,
+    output: &str,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Option<(Node, f64)>, String> {
+    let dir = harness_home().join("mind");
+    observe_failure_at(&dir, stack, check, output, workspace_root, session)
+}
+
+pub fn observe_failure_at(
+    dir: &Path,
+    stack: &str,
+    check: &str,
+    output: &str,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Option<(Node, f64)>, String> {
+    let Some(class) = failure_class(output) else {
+        return Ok(None);
+    };
+    let mut mind = Mind::load_at(dir)?;
+    let counter_key = format!("failure:{stack}:{check}:{class}");
+    let (old_count, _old_distinct, new_count, _new_distinct) =
+        update_counter(&mut mind, &counter_key, session);
+    mind.save_counters()?;
+    if new_count < 2 {
+        return Ok(None);
+    }
+    let delta = if old_count >= 2 { 0.5 } else { 1.0 };
+    let key = format!("repeated_failure:{stack}:{check}:{class}");
+    let line = output
+        .lines()
+        .find(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("panicked")
+                || lower.contains("exception")
+        })
+        .unwrap_or("")
+        .trim();
+    let node = record_gap_on(
+        &mut mind,
+        GapSignal {
+            key,
+            title: format!("Repeated failure: {stack} {check} ({class})"),
+            body: truncate_chars(line, 500),
+            demand: delta,
+            origin: Origin::Session,
+        },
+        workspace_root,
+        session,
+    )?;
+    Ok(Some((node, delta)))
 }
 
 /// Raw accumulated demand decayed with a 14-day half-life, computed at read
@@ -1295,5 +1822,268 @@ mod tests {
         let reloaded = Mind::load_at(tmp.path()).unwrap();
         assert!(reloaded.get(&a.id).is_some());
         assert!(reloaded.get(&b.id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    #[test]
+    fn command_signature_cases() {
+        assert_eq!(
+            command_signature("curl -s https://x | jq .a").as_deref(),
+            Some("curl|jq")
+        );
+        assert_eq!(
+            command_signature("git log --oneline -5").as_deref(),
+            Some("git log")
+        );
+        assert_eq!(
+            command_signature("cargo test --all").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            command_signature("python3 -m pytest -q").as_deref(),
+            Some("python3 -m pytest")
+        );
+        assert_eq!(
+            command_signature("npm run build | tail -n 20").as_deref(),
+            Some("npm run|tail")
+        );
+        assert_eq!(
+            command_signature("docker compose up -d").as_deref(),
+            Some("docker compose")
+        );
+        assert_eq!(command_signature("cat foo.txt | grep bar").as_deref(), None);
+        assert_eq!(command_signature("ls -la").as_deref(), None);
+        assert_eq!(command_signature("echo hi").as_deref(), None);
+        assert_eq!(command_signature("pwd").as_deref(), None);
+        assert_eq!(command_signature("true").as_deref(), None);
+        assert_eq!(
+            command_signature("FOO=bar pytest -q tests/test_a.py").as_deref(),
+            Some("pytest")
+        );
+        assert_eq!(
+            command_signature("kubectl get pods").as_deref(),
+            Some("kubectl get")
+        );
+        assert_eq!(
+            command_signature("/usr/bin/git status").as_deref(),
+            Some("git status")
+        );
+    }
+
+    #[test]
+    fn failure_class_ignores_numbers_and_paths() {
+        let a = failure_class("error: test failed at line 42 in /tmp/a/foo.rs").unwrap();
+        let b = failure_class("ERROR: test failed at line 99 in /home/other/bar.rs").unwrap();
+        assert_eq!(a, b);
+        let c = failure_class("all good, nothing here").unwrap_or_default();
+        assert!(c.is_empty());
+        let d = failure_class("panicked at src/main.rs:10: thread main").unwrap();
+        assert_ne!(a, d);
+        assert_eq!(d.len(), 8);
+    }
+
+    #[test]
+    fn record_gap_creates_project_edge_and_bumps() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("mind");
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let sig = GapSignal {
+            key: "missing_tool:fetch_pdf".into(),
+            title: "Missing tool: fetch_pdf".into(),
+            body: "Need pdf tool".into(),
+            demand: 1.0,
+            origin: Origin::Agent,
+        };
+        let a = record_gap_at(&dir, sig.clone(), &root, Some("s1")).unwrap();
+        assert_eq!(a.kind, NodeKind::Gap);
+        assert_eq!(a.demand, 1.0);
+        let b = record_gap_at(&dir, sig, &root, Some("s2")).unwrap();
+        assert_eq!(a.id, b.id);
+        assert_eq!(b.demand, 2.0);
+        assert_eq!(b.occurrences, 2);
+        let mind = Mind::load_at(&dir).unwrap();
+        assert_eq!(
+            mind.all_nodes()
+                .iter()
+                .filter(|n| n.kind == NodeKind::Gap)
+                .count(),
+            1
+        );
+        let proj = mind
+            .all_nodes()
+            .into_iter()
+            .find(|n| n.kind == NodeKind::Project)
+            .unwrap();
+        assert_eq!(
+            proj.key.as_deref(),
+            Some(format!("project:{}", root.to_string_lossy()).as_str())
+        );
+        let edges = mind.neighbors(&a.id);
+        assert!(
+            edges
+                .iter()
+                .any(|(e, n)| e.kind == EdgeKind::BelongsTo && n.id == proj.id)
+        );
+    }
+
+    #[test]
+    fn similarity_edge_added_for_matching_capability() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("mind");
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let mut mind = Mind::load_at(&dir).unwrap();
+        let mut cap = Node {
+            id: String::new(),
+            kind: NodeKind::Capability,
+            key: Some("cap:tool:fetch-pdf".into()),
+            title: "fetch_pdf".into(),
+            body: String::new(),
+            tags: Vec::new(),
+            source: Source::default(),
+            status: NodeStatus::Active,
+            demand: 0.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: String::new(),
+            updated: String::new(),
+            last_reinforced: String::new(),
+        };
+        cap.created = utc_now_iso();
+        cap.updated = cap.created.clone();
+        cap.last_reinforced = cap.created.clone();
+        let cap = mind.upsert_node(cap).unwrap();
+        let gap = record_gap_at(
+            &dir,
+            GapSignal {
+                key: "missing_tool:fetch_pdf".into(),
+                title: "Missing tool: fetch_pdf".into(),
+                body: String::new(),
+                demand: 1.0,
+                origin: Origin::Agent,
+            },
+            &root,
+            Some("s1"),
+        )
+        .unwrap();
+        let mind = Mind::load_at(&dir).unwrap();
+        assert!(
+            mind.neighbors(&gap.id)
+                .iter()
+                .any(|(e, n)| e.kind == EdgeKind::SimilarTo && n.id == cap.id)
+        );
+    }
+
+    #[test]
+    fn thresholds_for_repeated_command_and_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("mind");
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        // command: needs >=3 occurrences across >=2 distinct sessions
+        assert!(
+            observe_command_at(&dir, "curl|jq", &root, Some("s1"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            observe_command_at(&dir, "curl|jq", &root, Some("s1"))
+                .unwrap()
+                .is_none()
+        );
+        // third occurrence, still only one session -> no capture yet
+        assert!(
+            observe_command_at(&dir, "curl|jq", &root, Some("s1"))
+                .unwrap()
+                .is_none()
+        );
+        let (node, delta) = observe_command_at(&dir, "curl|jq", &root, Some("s2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta, 1.0);
+        assert_eq!(node.key.as_deref(), Some("repeated_command:curl|jq"));
+        assert_eq!(node.demand, 1.0);
+        let (_, delta2) = observe_command_at(&dir, "curl|jq", &root, Some("s3"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta2, 0.5);
+        let node = Mind::load_at(&dir)
+            .unwrap()
+            .find_by_key(NodeKind::Gap, "repeated_command:curl|jq")
+            .unwrap()
+            .clone();
+        assert_eq!(node.demand, 1.5);
+        assert_eq!(node.occurrences, 2);
+        // counters file has count and capped sessions
+        let counters_text = fs::read_to_string(dir.join("counters.json")).unwrap();
+        assert!(counters_text.contains("\"count\": 5"));
+        // failure: needs >=2 occurrences of same class
+        assert!(
+            observe_failure_at(
+                &dir,
+                "python",
+                "test",
+                "error: boom at 12 /tmp/a",
+                &root,
+                Some("s1")
+            )
+            .unwrap()
+            .is_none()
+        );
+        let (fnode, fdelta) = observe_failure_at(
+            &dir,
+            "python",
+            "test",
+            "ERROR: boom at 99 /home/b",
+            &root,
+            Some("s2"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fdelta, 1.0);
+        assert!(
+            fnode
+                .key
+                .as_deref()
+                .unwrap()
+                .starts_with("repeated_failure:python:test:")
+        );
+        let (_, fdelta2) = observe_failure_at(
+            &dir,
+            "python",
+            "test",
+            "ERROR: boom at 100 /home/c",
+            &root,
+            Some("s3"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fdelta2, 0.5);
+        // trivial/unknown output ignored
+        assert!(
+            observe_failure_at(&dir, "python", "test", "all green", &root, Some("s4"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn capture_enabled_respects_flags_and_read_only() {
+        let mut cfg = crate::config::Config::default();
+        assert!(capture_enabled(&cfg, false));
+        assert!(!capture_enabled(&cfg, true));
+        cfg.mind.enabled = false;
+        assert!(!capture_enabled(&cfg, false));
+        cfg.mind.enabled = true;
+        cfg.mind.gap_capture = false;
+        assert!(!capture_enabled(&cfg, false));
     }
 }

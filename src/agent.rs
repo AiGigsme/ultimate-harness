@@ -1335,6 +1335,7 @@ impl AgentSession {
                 json!({"type": "file_mutated", "tool": name, "session": self.session_id}),
             );
         }
+        self.capture_tool_gap(name, &args, &result);
         if self.trusted {
             let post = hooks::run_event_in(
                 &self.paths,
@@ -1359,6 +1360,84 @@ impl AgentSession {
         let content = truncate_chars(&result.content, 20_000);
         print_tool_status(name, &content, result.is_error, self.quiet);
         (content, result.is_error)
+    }
+
+    fn log_mind_gap_node(&mut self, node: &crate::mind::Node, demand_delta: f64) {
+        let effective = crate::mind::effective_demand(node, crate::util::unix_millis());
+        self.log_internal(json!({
+            "type": crate::mind::events::MIND_GAP,
+            "key": node.key,
+            "node_id": node.id,
+            "demand_delta": demand_delta,
+            "effective_demand": effective,
+        }));
+    }
+
+    fn log_mind_error(&mut self, op: &str, error: &str) {
+        self.log_internal(json!({
+            "type": crate::mind::events::MIND_ERROR,
+            "op": op,
+            "error": error,
+        }));
+    }
+
+    fn capture_tool_gap(&mut self, name: &str, args: &Value, result: &tools::ToolResult) {
+        let read_only = self.approval == ApprovalMode::ReadOnly;
+        if !crate::mind::capture_enabled(&self.config, read_only) {
+            return;
+        }
+        if result.unknown_tool {
+            let key = format!("missing_tool:{name}");
+            let signal = crate::mind::GapSignal {
+                key,
+                title: format!("Missing tool: {name}"),
+                body: format!("Model requested unknown tool `{name}`"),
+                demand: 1.0,
+                origin: crate::mind::Origin::Agent,
+            };
+            match crate::mind::record_gap(signal, &self.paths.root, Some(&self.session_id)) {
+                Ok(node) => self.log_mind_gap_node(&node, 1.0),
+                Err(e) => self.log_mind_error("record_gap", &e),
+            }
+        }
+        if name == "run_command" {
+            if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+                if let Some(sig) = crate::mind::command_signature(cmd) {
+                    match crate::mind::observe_command(
+                        &sig,
+                        &self.paths.root,
+                        Some(&self.session_id),
+                    ) {
+                        Ok(Some((node, delta))) => self.log_mind_gap_node(&node, delta),
+                        Ok(None) => {}
+                        Err(e) => self.log_mind_error("observe_command", &e),
+                    }
+                }
+            }
+        }
+        if result.is_error && matches!(name, "run_build" | "run_test" | "run_lint") {
+            let stack = self
+                .project
+                .primary()
+                .map(|s| s.kind.clone())
+                .unwrap_or_else(|| "project".to_string());
+            let check = match name {
+                "run_build" => "build",
+                "run_test" => "test",
+                _ => "lint",
+            };
+            match crate::mind::observe_failure(
+                &stack,
+                check,
+                &result.content,
+                &self.paths.root,
+                Some(&self.session_id),
+            ) {
+                Ok(Some((node, delta))) => self.log_mind_gap_node(&node, delta),
+                Ok(None) => {}
+                Err(e) => self.log_mind_error("observe_failure", &e),
+            }
+        }
     }
 
     fn run_mcp_tool(&mut self, exposed_name: &str, args: &Value) -> tools::ToolResult {

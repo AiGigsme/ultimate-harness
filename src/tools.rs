@@ -170,6 +170,7 @@ pub struct ToolResult {
     pub is_error: bool,
     pub todo_items: Option<Vec<TodoItem>>,
     pub mutated: bool,
+    pub unknown_tool: bool,
 }
 
 impl ToolResult {
@@ -179,6 +180,7 @@ impl ToolResult {
             is_error: false,
             todo_items: None,
             mutated: false,
+            unknown_tool: false,
         }
     }
 
@@ -188,11 +190,17 @@ impl ToolResult {
             is_error: true,
             todo_items: None,
             mutated: false,
+            unknown_tool: false,
         }
     }
 
     pub fn mutated(mut self) -> Self {
         self.mutated = true;
+        self
+    }
+
+    pub fn mark_unknown_tool(mut self) -> Self {
+        self.unknown_tool = true;
         self
     }
 }
@@ -1593,7 +1601,7 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
         "todo_write" => handle_todo_write(ctx, args),
         "load_skill" => handle_load_skill(ctx, args),
         other if other.starts_with("custom_") => handle_custom_tool(ctx, other, args),
-        other => ToolResult::err(format!("Unknown tool `{other}`")),
+        other => ToolResult::err(format!("Unknown tool `{other}`")).mark_unknown_tool(),
     }
 }
 
