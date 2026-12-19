@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.12.1 — 2026-12-19 (Safety fixes: timeouts, unsandboxed auto approval, curl key exposure, dashboard token)
+
+- **P0-1 — Timeout process-group kill works on Linux:** `exec::kill_group` now runs
+  `kill -s KILL -- -<pid>` instead of `kill -KILL -<pid>`. procps-ng parsed `-<pid>` as an option and
+  exited 0 without signaling, so only the shell was killed while grandchildren kept stdout/stderr
+  pipes open and blocked the drain threads. Tests: `exec::tests::timeout_kills_command` and new
+  `exec::tests::timeout_kills_background_grandchildren`.
+  - **Follow-up (not in this fix):** the Docker sandbox backend still needs container cleanup on
+    timeout — killing the `docker run` client does not stop the container. A later change should
+    give each run `--name uh-<random>` and call `docker kill <name>` on timeout.
+- **P0-2 — Developer profile no longer auto-approves when no sandbox is active:** added
+  `tools::guard_unsandboxed_auto` and `tools::unattended_unsandboxed_error`. When the user requested
+  `sandbox.mode = auto` (or left the default) and it resolves to `none`, interactive sessions and
+  plays downgrade `Auto → Ask` with one warning (logged as a `sandbox_guard` session event); explicit
+  `--yes` keeps `Auto` with the warning; `--sandbox none`/config `none` remain explicit opt-outs.
+  Campaign and Constructor workers refuse to start (fail closed) instead of hanging on prompts.
+  Guarded approval is used for the system prompt and session; `uh status`, `uh profile`, and the
+  dashboard overview report `auto_edits=false` with `auto_edits_reason: "no sandbox"` and
+  `auto-edits=off (no sandbox)` in human output. README profile wording updated. Tests:
+  `tools::approval_guard_tests::guard_unsandboxed_auto_downgrades_and_warns` and
+  `tools::approval_guard_tests::unattended_campaign_and_constructor_sandbox_rejects_auto_none`.
+- **P0-3 — curl headers no longer exposed in argv:** HTTPS requests write all header lines
+  (including default `Content-Type`) to a private `uh-hdr-<32 hex>` temp file (from `/dev/urandom`,
+  `create_new`, mode 0600) and pass `-H @file` to curl; an RAII guard deletes the file on every exit
+  path. `curl_args` and header writers are factored for tests. Tests:
+  `http::tests::curl_args_never_contain_secrets` (no argv element contains secret values, file has
+  headers + 0600 mode, guard removes file) and
+  `http::tests::curl_header_file_guard_removes_file_on_drop`.
+- **P1-1 — Dashboard token hardening:** constant-time token compare (`ct_eq`) for query/header
+  auth; token stripped from the address bar after load via `history.replaceState` (403 message tells
+  the user to reopen the terminal URL); concurrent handlers capped at 32 with `503` and an atomic
+  RAII guard decrement. Test: `dashboard::token_tests::ct_eq_compares_equal_unequal_and_lengths`.
+
 ## v0.12.0 — 2026-12-19 (Manager verification gate: tests must pass before merge)
 
 - **Manager test verification gate:** after a worker task commits changes in its worktree and before

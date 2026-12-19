@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -601,6 +602,7 @@ fn send(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let out = format!(
@@ -1372,6 +1374,14 @@ fn tasks_action(ctx: &Ctx, parsed: &Value) -> (u16, Value) {
     }
 }
 
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn handle_conn(ctx: &Arc<Ctx>, mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let (method, path, query, headers, body) = match read_req(&mut stream) {
@@ -1386,13 +1396,25 @@ fn handle_conn(ctx: &Arc<Ctx>, mut stream: TcpStream) {
             return;
         }
     };
-    let authed = query.get("token").map(|t| t == &ctx.token).unwrap_or(false)
+    let authed = query
+        .get("token")
+        .map(|t| ct_eq(t, &ctx.token))
+        .unwrap_or(false)
         || headers
             .get("x-uh-token")
-            .map(|t| t == &ctx.token)
+            .map(|t| ct_eq(t, &ctx.token))
             .unwrap_or(false);
     if !authed {
-        send(&mut stream, 403, "application/json", &json!({"ok": false, "error": "missing/invalid token (open the printed URL with ?token=...)"}).to_string());
+        send(
+            &mut stream,
+            403,
+            "application/json",
+            &json!({
+                "ok": false,
+                "error": "Session token removed from URL for safety. Reopen the URL printed in the terminal."
+            })
+            .to_string(),
+        );
         return;
     }
     if method == "GET" && (path == "/" || path == "/index.html") {
@@ -1462,11 +1484,33 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
         control: Arc::new(Mutex::new(crate::orchestrator::load_state())),
         map_cache: Arc::new(Mutex::new(None)),
     });
+    let active_conns = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         match conn {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                if active_conns.load(Ordering::SeqCst) >= 32 {
+                    send(
+                        &mut stream,
+                        503,
+                        "application/json",
+                        &json!({"ok": false, "error": "too many concurrent dashboard connections"})
+                            .to_string(),
+                    );
+                    continue;
+                }
+                active_conns.fetch_add(1, Ordering::SeqCst);
+                struct ConnGuard(Arc<AtomicUsize>);
+                impl Drop for ConnGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let guard = ConnGuard(Arc::clone(&active_conns));
                 let ctx = Arc::clone(&ctx);
-                std::thread::spawn(move || handle_conn(&ctx, stream));
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    handle_conn(&ctx, stream);
+                });
             }
             Err(_) => continue,
         }
@@ -1652,6 +1696,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 </div></main><div id="toast"></div>
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
+if(TOKEN){history.replaceState(null,'',location.pathname);}
 const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
@@ -2114,3 +2159,17 @@ function ensureTracePoll(){
 }
 setupNav();loadOverview();setInterval(()=>{if(el('overview').classList.contains('on'))loadOverview()},5000);
 </script></body></html>"##;
+
+#[cfg(test)]
+mod token_tests {
+    use super::ct_eq;
+
+    #[test]
+    fn ct_eq_compares_equal_unequal_and_lengths() {
+        assert!(ct_eq("uh-secret-token", "uh-secret-token"));
+        assert!(!ct_eq("uh-secret-token", "uh-secret-tokeN"));
+        assert!(!ct_eq("short", "longer-token"));
+        assert!(!ct_eq("", "nonempty"));
+        assert!(ct_eq("", ""));
+    }
+}
