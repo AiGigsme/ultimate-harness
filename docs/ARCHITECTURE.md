@@ -766,5 +766,5 @@ are sandboxed even when invoked from another harness.
   Mind card. Reads never create files; `--read-only` denies mutations; bad edge kind fails; compact
   preserves state.
 - **Evals/tests:** `mind-gap-capture` and `mind-readonly` scenarios bring `uh eval` to 11/11
-  scenarios / 62/62 checks. 113 unit + 38 CLI = 151 tests; fmt/clippy clean; `grep -rn "fn .*scout\|
+  scenarios / 62/62 checks. 118 unit + 39 CLI = 157 tests; fmt/clippy clean; `grep -rn "fn .*scout\|
   fn .*pull\|fn .*promot" src/` is empty.

@@ -1079,7 +1079,7 @@ fn interactive_repl_handles_slash_commands_and_a_prompt() {
         let stdin = child.stdin.as_mut().unwrap();
         stdin
             .write_all(
-                b"/status\n/remember Repl fact: add uses two i32s\nWhat does add do?\n/exit\n",
+                b"/status\n/remember Repl fact: add uses two i32s\n/gap Repl gap needs docs\n/mind docs\n/help\nWhat does add do?\n/exit\n",
             )
             .unwrap();
     }
@@ -1095,11 +1095,26 @@ fn interactive_repl_handles_slash_commands_and_a_prompt() {
     assert!(text.contains("approval"), "{text}");
     assert!(text.contains("Todo") || text.contains("todos"), "{text}");
     assert!(text.contains("Repl answer: 2 + 3 = 5."), "{text}");
+    // /gap and /mind exist and are documented in /help.
+    assert!(text.contains("Repl gap needs docs"), "{text}");
+    assert!(text.contains("/gap"), "{text}");
+    assert!(text.contains("/mind"), "{text}");
     let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(req.contains("What does add do?"));
-    // /remember persisted a fact; the session ended cleanly.
+    // /remember persisted a fact; /gap persisted a Mind gap; session ended cleanly.
     let facts = fs::read_to_string(env.root.join(".harness/memory/facts.jsonl")).unwrap();
     assert!(facts.contains("add uses two i32s"), "{facts}");
+    let out = env.run(&["mind", "gaps", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let gaps: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let gap = gaps["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "user:repl-gap-needs-docs")
+        .expect("REPL /gap should create user gap");
+    assert_eq!(gap["demand"], 1.0);
+    assert!(gap["project"].as_str().is_some());
     let trace = env.run(&["trace", "latest", "--json"]);
     assert!(trace.status.success());
     let events: Value = serde_json::from_slice(&trace.stdout).unwrap();
@@ -4323,4 +4338,106 @@ fn mind_dashboard_endpoints_and_readonly_card() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = &env;
+}
+#[test]
+fn untrusted_mind_config_is_ignored_and_capabilities_completions_expose_mind() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    // Untrusted project config tries to disable/alter every mind.* setting.
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"mind":{"enabled":false,"inject":false,"inject_max_chars":500,"gap_capture":false,"scout":{"enabled":true}}}"#,
+    );
+    let out = env.run(&["status", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["trusted"], false);
+    assert_eq!(
+        status["mind"]["enabled"], true,
+        "untrusted mind.enabled must reset"
+    );
+    assert_eq!(
+        status["mind"]["inject"], true,
+        "untrusted mind.inject must reset"
+    );
+    assert_eq!(
+        status["mind"]["gap_capture"], true,
+        "untrusted mind.gap_capture must reset"
+    );
+    assert_eq!(
+        status["mind"]["inject_max_chars"], 2500,
+        "untrusted mind.inject_max_chars must reset"
+    );
+    assert!(
+        status["config_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("mind")),
+        "expected mind config warning: {}",
+        status["config_warnings"]
+    );
+
+    // Capabilities inventory exposes both mind tools and the effective mind settings.
+    let out = env.run(&["capabilities", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let inv: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let builtin: Vec<&str> = inv["tools"]["builtin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(builtin.contains(&"mind_query") && builtin.contains(&"report_gap"));
+    assert!(
+        inv["mcp_server_surfaces"]["read_only_default"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "mind_query")
+    );
+    assert!(
+        inv["mcp_server_surfaces"]["allow_write"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "report_gap")
+    );
+    assert_eq!(inv["mind"]["enabled"], true);
+    assert_eq!(inv["mind"]["inject"], true);
+    assert_eq!(inv["mind"]["gap_capture"], true);
+    assert_eq!(inv["mind"]["inject_max_chars"], 2500);
+
+    // Shell completions include the new gap/mind subcommands.
+    for shell in ["bash", "zsh", "fish"] {
+        let out = env.run(&["completions", shell]);
+        assert!(out.status.success(), "completions {shell} failed");
+        let text = stdout(&out);
+        assert!(
+            text.contains("gap") && text.contains("mind"),
+            "completions {shell} missing gap/mind:\n{text}"
+        );
+    }
+
+    // Trusting the workspace opts into the project's mind config (100 -> clamp 500).
+    let out = env.run(&["trust"]);
+    assert!(
+        out.status.success(),
+        "trust failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let out = env.run(&["status", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let trusted_status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(trusted_status["trusted"], true);
+    assert_eq!(trusted_status["mind"]["enabled"], false);
+    assert_eq!(trusted_status["mind"]["inject"], false);
+    assert_eq!(trusted_status["mind"]["gap_capture"], false);
+    assert_eq!(trusted_status["mind"]["inject_max_chars"], 500);
 }

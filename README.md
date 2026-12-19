@@ -891,7 +891,7 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 113 unit + 38 end-to-end CLI tests (**151 total**); offline `uh eval` = **11 scenarios /
+- **Tests:** 118 unit + 39 end-to-end CLI tests (**157 total**); offline `uh eval` = **11 scenarios /
   62 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;

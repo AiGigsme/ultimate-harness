@@ -867,4 +867,36 @@ mod mind_config_tests {
         .normalized();
         assert_eq!(clamped.mind.inject_max_chars, 500);
     }
+
+    #[test]
+    fn untrusted_project_mind_config_is_ignored() {
+        let raw = Config {
+            mind: MindConfig {
+                enabled: false,
+                inject: false,
+                inject_max_chars: 500,
+                gap_capture: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (effective, warnings) = raw.clone().effective_for_trust(false);
+        assert_eq!(effective.mind, MindConfig::default());
+        assert!(effective.mind.enabled);
+        assert!(effective.mind.inject);
+        assert!(effective.mind.gap_capture);
+        assert_eq!(effective.mind.inject_max_chars, 2500);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("mind")),
+            "expected untrusted mind config warning, got: {warnings:?}"
+        );
+        let (trusted, trusted_warnings) = raw.effective_for_trust(true);
+        assert!(!trusted.mind.enabled);
+        assert!(!trusted.mind.inject);
+        assert!(!trusted.mind.gap_capture);
+        assert_eq!(trusted.mind.inject_max_chars, 500);
+        assert!(trusted_warnings.is_empty());
+    }
 }

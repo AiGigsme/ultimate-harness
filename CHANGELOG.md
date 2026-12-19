@@ -76,9 +76,13 @@
   scout, pull scoring, edge proposal, promotion, or probation in v0.13. `uh doctor` warns when
   reserved flags are enabled. `grep -rn "fn .*scout\|fn .*pull\|fn .*promot" src/` is empty.
 - Runtime dependencies remain `serde`, `serde_json`, `sha2` (`tempfile` dev-only). Verification:
-  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, **113 unit + 38 CLI = 151 tests**
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, **118 unit + 39 CLI = 157 tests**
   (`cargo test --locked`), release build, and `uh eval --json` **11/11 scenarios, 62/62 checks**
   (`ok: true`, version `0.13.0`).
+- **Coverage follow-up:** the v0.12.1 sandbox-guard test was split into five individually named
+  unit tests (10 safety-fix tests total); added explicit `untrusted_project_mind_config_is_ignored`
+  and CLI coverage for untrusted `mind.*` reset + trusted application, REPL `/gap`/`/mind`/`/help`,
+  `uh capabilities --json` mind fields/tools/MCP surfaces, and shell completions (`gap`/`mind`).
 
 ## v0.12.1 — 2026-12-19 (Safety fixes: timeouts, unsandboxed auto approval, curl key exposure, dashboard token)
 

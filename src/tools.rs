@@ -2220,7 +2220,7 @@ mod approval_guard_tests {
     use super::*;
 
     #[test]
-    fn guard_unsandboxed_auto_downgrades_and_warns() {
+    fn guard_unsandboxed_auto_auto_none_downgrades_to_ask() {
         let (mode, warn) = guard_unsandboxed_auto(
             ApprovalMode::Auto,
             SandboxMode::Auto,
@@ -2231,7 +2231,10 @@ mod approval_guard_tests {
         let warn = warn.expect("warning expected");
         assert!(warn.contains("downgraded to ask"), "{warn}");
         assert!(warn.contains("sandbox=auto resolved to none"), "{warn}");
+    }
 
+    #[test]
+    fn guard_unsandboxed_auto_auto_none_yes_keeps_auto_and_warns() {
         let (mode, warn) = guard_unsandboxed_auto(
             ApprovalMode::Auto,
             SandboxMode::Auto,
@@ -2241,7 +2244,10 @@ mod approval_guard_tests {
         assert_eq!(mode, ApprovalMode::Auto);
         let warn = warn.expect("warning expected");
         assert!(warn.contains("--yes keeps auto approval"), "{warn}");
+    }
 
+    #[test]
+    fn guard_unsandboxed_auto_explicit_none_stays_auto_without_warning() {
         let (mode, warn) = guard_unsandboxed_auto(
             ApprovalMode::Auto,
             SandboxMode::None,
@@ -2250,25 +2256,20 @@ mod approval_guard_tests {
         );
         assert_eq!(mode, ApprovalMode::Auto);
         assert!(warn.is_none());
+    }
 
-        let (mode, warn) = guard_unsandboxed_auto(
-            ApprovalMode::Auto,
-            SandboxMode::Auto,
-            SandboxMode::Bwrap,
-            false,
-        );
-        assert_eq!(mode, ApprovalMode::Auto);
-        assert!(warn.is_none());
+    #[test]
+    fn guard_unsandboxed_auto_with_native_backend_stays_auto_without_warning() {
+        for backend in [SandboxMode::Bwrap, SandboxMode::SandboxExec] {
+            let (mode, warn) =
+                guard_unsandboxed_auto(ApprovalMode::Auto, SandboxMode::Auto, backend, false);
+            assert_eq!(mode, ApprovalMode::Auto);
+            assert!(warn.is_none(), "backend {backend:?} should not warn");
+        }
+    }
 
-        let (mode, warn) = guard_unsandboxed_auto(
-            ApprovalMode::Auto,
-            SandboxMode::Auto,
-            SandboxMode::SandboxExec,
-            false,
-        );
-        assert_eq!(mode, ApprovalMode::Auto);
-        assert!(warn.is_none());
-
+    #[test]
+    fn guard_unsandboxed_auto_ask_and_readonly_unchanged_without_warning() {
         for approval in [ApprovalMode::Ask, ApprovalMode::ReadOnly] {
             let (mode, warn) =
                 guard_unsandboxed_auto(approval, SandboxMode::Auto, SandboxMode::None, false);
