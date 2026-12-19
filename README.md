@@ -712,7 +712,10 @@ with Rust 1.100.1: 84 unit + 30 end-to-end CLI tests (114 total) passing, Clippy
 `cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. v0.9.0 adds live provider
 connection status with green dots + available model discovery (`GET /api/models`, `uh models`,
 dashboard Connection status card and model chips) for hosted keys and running local Ollama. Previous
-v0.9.3 release: fixes HTTPS provider POST bodies (curl now uses `--data-binary @-`; previous
+v0.9.3 release: CI run 50431258561 green on Ubuntu + macOS, release
+`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.3` (`uh-macos-aarch64` signed
+sha256 `0cb2a65f…`, `uh-linux-x86_64`, `SHA256SUMS`), live `uh update --apply --json` upgraded
+0.9.2 → 0.9.3, live xAI Grok launch returned `OK`; fixes HTTPS provider POST bodies (curl now uses `--data-binary @-`; previous
 `curl -X POST` sent empty body causing xAI/other HTTPS chat 400 JSON EOF while GET `/models` worked);
 verified live with xAI Grok. v0.9.2 release: CI run 50421826522 green on Ubuntu + macOS, release
 `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.2` (`uh-macos-aarch64` signed

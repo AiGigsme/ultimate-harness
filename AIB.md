@@ -668,3 +668,14 @@ runs, UI/TUI editor surface.
   POST body. GET `/models` was unaffected (hence connection/12 models worked; launch failed). Fixed
   by adding `--data-binary @-` when body.is_some(). New p11 test uses a fake curl in PATH to assert
   args and captured JSON body; live xAI check verified.
+
+### Post-AIB v0.9.3 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50431258561` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.3` (`uh-macos-aarch64` signed
+  sha256 `0cb2a65f2191293354309835dfa52558a588fd6cb5df327a5183b471c080b79f`, `uh-linux-x86_64` sha256
+  `564da16551916fc51bd81774afa18f8531e90a9ac8cfecf2bd66ad886a2f081d`, `SHA256SUMS`).
+- Live `uh update --apply --json` upgraded installed 0.9.2 → 0.9.3 (SHA-256 verified); installed
+  eval 9/9 52/52. Live xAI Grok launch from release build in temp workspace returned `OK` (fix
+  confirmed end-to-end). New p11 fake-curl test asserts `--data-binary @-` + non-empty JSON body.
