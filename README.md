@@ -1,6 +1,17 @@
 # Ultimate Harness
 
+[![CI](https://github.com/AiGigsme/ultimate-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/AiGigsme/ultimate-harness/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/AiGigsme/ultimate-harness)](https://github.com/AiGigsme/ultimate-harness/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
+[![Platforms: macOS · Linux](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux-lightgrey.svg)](#quick-start)
+
 **One binary that turns any project into an agent-ready workspace.**
+
+> **Visual Control Room, Orchestrator + Constructor Manager, MCP client/server, sandboxing, and
+> offline evals** — all in a single Rust binary with no runtime dependencies. See [Quick start](#quick-start),
+> [Visual Orchestration](#visual-orchestration-control-room-panels), and the
+> [latest release](https://github.com/AiGigsme/ultimate-harness/releases/latest).
 
 Ultimate Harness (`uh`) is a universal, plug-and-play AI coding harness written in Rust. Drop the
 `uh` binary into any repository and it creates the surrounding system that turns a model into a
@@ -46,24 +57,71 @@ harness, rules, memory, plays, approvals, and traces stay the same.
 - **Safe by default and sandboxed** — workspace-contained paths, symlink-escape refusal, destructive-
   pattern denial, secret-looking memory rejection, OS-level command sandboxing (`sandbox-exec` on
   macOS, bubblewrap or Docker on Linux), trusted-build networking in developer profile, and API keys
-  read from the environment only.
+  stored per-user outside the repo (`uh keys`; macOS Keychain / 0600 file) or read from the environment.
 - **Observable and measurable** — per-call token usage and optional cost from your price table,
   bounded retries with backoff for 429/5xx/transport errors, context-overflow recovery, SSE
   streaming accumulation, JSONL session traces with usage totals, and `uh eval` deterministic
   offline policy scenarios.
-- **Tiny and portable** — single Rust binary with only `serde`/`serde_json` dependencies. Plain HTTP
-  uses std TCP for local models; HTTPS uses the system `curl`. No TLS stack, no Node/Python runtime.
+- **Tiny and portable** — single Rust binary with only `serde`, `serde_json`, and `sha2`
+  dependencies. Plain HTTP uses std TCP for local models; HTTPS uses the system `curl`. No TLS stack,
+  no Node/Python runtime.
 
 ## Quick start
 
-Requirements: Rust 1.85+ to build. For local models, an OpenAI-compatible endpoint such as
-[Ollama](https://ollama.com/) (default `http://127.0.0.1:11434/v1`). `curl` is needed for HTTPS
-endpoints and self-update.
+### Install a prebuilt binary (recommended)
+
+Latest release assets: `uh-macos-aarch64` (Developer ID signed, hardened runtime), `uh-linux-x86_64`,
+and `SHA256SUMS` — at <https://github.com/AiGigsme/ultimate-harness/releases/latest>.
+
+**macOS (Apple Silicon):**
 
 ```bash
-cd ~/ultimate-harness          # this repository checkout
-cargo build --release
-install -m 755 target/release/uh ~/.local/bin/uh   # optional, puts `uh` on PATH
+curl -fL -O https://github.com/AiGigsme/ultimate-harness/releases/latest/download/uh-macos-aarch64
+curl -fL -O https://github.com/AiGigsme/ultimate-harness/releases/latest/download/SHA256SUMS
+grep ' uh-macos-aarch64$' SHA256SUMS | shasum -a 256 -c -
+chmod +x uh-macos-aarch64
+mkdir -p ~/.local/bin && mv uh-macos-aarch64 ~/.local/bin/uh
+uh --version
+```
+
+**Linux x86_64:**
+
+```bash
+curl -fL -O https://github.com/AiGigsme/ultimate-harness/releases/latest/download/uh-linux-x86_64
+curl -fL -O https://github.com/AiGigsme/ultimate-harness/releases/latest/download/SHA256SUMS
+grep ' uh-linux-x86_64$' SHA256SUMS | sha256sum -c -
+chmod +x uh-linux-x86_64
+mkdir -p ~/.local/bin && mv uh-linux-x86_64 ~/.local/bin/uh
+uh --version
+```
+
+Ensure `~/.local/bin` is on your `PATH`. Self-update later with `uh update --check` / `uh update --apply`
+(verifies SHA-256 against the release `SHA256SUMS`; `--force` overrides).
+
+Other platforms / architectures (Intel macOS, Linux arm64): build from source below. Windows is not
+currently supported.
+
+### Build from source
+
+Requirements: Rust 1.85+ (stable). `curl` is needed for HTTPS model endpoints and self-updates.
+
+```bash
+git clone https://github.com/AiGigsme/ultimate-harness
+cd ultimate-harness
+cargo build --release --locked
+install -m 755 target/release/uh ~/.local/bin/uh
+uh --version
+```
+
+### First run
+
+For local models, run an OpenAI-compatible endpoint such as [Ollama](https://ollama.com/)
+(default `http://127.0.0.1:11434/v1`), or add a hosted provider key:
+
+```bash
+uh keys set grok          # or claude, chatgpt, gemini, deepseek, openrouter, ... (hidden prompt)
+uh models --provider ollama
+uh model qwen3-coder:30b --provider ollama      # or: uh model grok-4 --provider grok
 ```
 
 Then, in **any** project:
@@ -81,14 +139,20 @@ uh launch "fix the failing tests"
 uh run "explain src/main.rs" --read-only
 ```
 
+Open the visual Control Room (Mind Map, Orchestrator, Constructor, Sandbox, Live Trace):
+
+```bash
+uh dashboard
+```
+
 Swap models while keeping the harness:
 
 ```bash
 uh providers                                      # list profiles, env keys, context windows
 uh model                                          # show active provider/model/endpoint resolution
 uh model qwen3-coder:30b --provider ollama        # save user-level selection (local)
-uh model claude-sonnet-4-5 --provider anthropic   # hosted; export ANTHROPIC_API_KEY first
-uh model gpt-4.1-mini --provider openai           # export OPENAI_API_KEY first
+uh model claude-sonnet-4-5 --provider anthropic   # hosted; run uh keys set claude first (or set ANTHROPIC_API_KEY)
+uh model gpt-4.1-mini --provider openai           # similarly uh keys set chatgpt / OPENAI_API_KEY
 uh model --reset                                  # clear saved selection
 uh launch "review the pending changes"            # uses the saved provider/model
 ```
@@ -110,10 +174,12 @@ uh test --fix --sandbox sandbox-exec
 uh launch "try this cautiously" --sandbox docker
 ```
 
-Provider API keys are environment-only: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`,
-`TOGETHER_API_KEY`, `FIREWORKS_API_KEY`, `GEMINI_API_KEY`; `HARNESS_API_KEY` overrides any provider
-key. Keys are never written to config, memory, logs, or output.
+Provider keys can be stored per-user with `uh keys set <provider>` (macOS Keychain by default;
+other platforms `~/.ultimate-harness/secrets.json` mode 0600) or supplied via environment variables:
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`,
+`MISTRAL_API_KEY`, `XAI_API_KEY`, `TOGETHER_API_KEY`, `FIREWORKS_API_KEY`, `GEMINI_API_KEY`;
+`HARNESS_API_KEY` overrides any provider key. Keys are never written to project config, memory, logs,
+or output.
 
 ## Command map
 
@@ -751,40 +817,41 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Published `v0.11.0` (CI run 50452354677 green Ubuntu + macOS; release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.11.0`, signed macOS asset
-`3952bbbf…`, live `uh update --apply --json` 0.10.2 → 0.11.0 verified). Published `v0.12.0` (CI run 50455654572 green Ubuntu + macOS; release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.12.0`, signed macOS asset
-`4cf1d785…`, live `uh update --apply --json` 0.11.0 → 0.12.0 verified). v0.12.0 adds the Manager **verification gate**: each task's worktree is scanned for its stack test
-command and run under the sandbox before merge; failing tests feed their output back to the Director
-Manager + worker for a retry, and nothing failing is merged (worktree kept for review if retry still
-fails).
+- **Latest release:** [`v0.12.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.12.0)
+  — `uh-macos-aarch64` (Developer ID signed), `uh-linux-x86_64`, `SHA256SUMS`; verified live
+  self-update with SHA-256 verification.
+- **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
+  (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
+  artifacts.
+- **Tests:** 85 unit + 33 end-to-end CLI tests (**118 total**); offline `uh eval` = **9 scenarios /
+  52 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean.
+- **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
+  Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
+  rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,
+  `bubblewrap`, Docker); deterministic plays and repair loops; MCP server **and** MCP client;
+  per-user secret store (`uh keys`, macOS Keychain / 0600 file); autonomy profiles (`plan` /
+  `developer` / `locked`); worktree delegation + concurrent campaigns + merge gate; visual Control
+  Room (`uh dashboard`) with **PC Mind Map**, **Orchestrator**, **Constructor Manager** (sequential
+  tasks, director direction, verification gate, feedback retries, automatic merge), **Sandbox**,
+  and unified **Live Trace**; self-update and deterministic offline evals.
+- **Honest limits / roadmap:** see [`docs/CAPABILITY_REVIEW.md`](docs/CAPABILITY_REVIEW.md) and
+  [`AIB.md`](AIB.md). Still open: external benchmark dataset runs (Terminal-Bench/τ²-bench in their
+  containers), full-screen TUI/native editor, hosted HTTP/OAuth MCP transports, remote/cloud sandbox
+  backends, persistent peer agent teams, semantic/vector memory, Windows, multimodal/computer-use
+  tools, live hosted-provider matrix, and hard token/cost caps.
 
-v0.11.0 adds a Constructor **Manager** that executes plan tasks one at a time (director gives
-direction per step from the plan/context, worker executes, Manager verifies commits and merges,
-retries no-change/failed tasks with feedback) instead of batching all tasks at workers at once.
+## Contributing, security, and community
 
-Published at `https://github.com/AiGigsme/ultimate-harness` with CI run 50447326646 green on
-Ubuntu + macOS and release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.0`
-(`uh-macos-aarch64` signed sha256 `473889ee…`, `uh-linux-x86_64`, `SHA256SUMS`); live
-`uh update --apply --json` upgraded installed 0.9.3 → 0.10.0 with SHA-256 verification and live
-browser smoke verified Orchestrator/Constructor routes, 89-project PC Mind Map with green connected
-badge, and Sandbox resources/switches with zero console errors.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, offline test conventions, PR checklist,
+  release process.
+- [`SECURITY.md`](SECURITY.md) — how to report vulnerabilities privately, supported versions, and
+  the security model summary. Never paste API keys or secrets in public issues.
+- [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — Contributor Covenant.
+- [`CHANGELOG.md`](CHANGELOG.md) — release history; [`AIB.md`](AIB.md) — blueprint/roadmap;
+  [`docs/CAPABILITY_REVIEW.md`](docs/CAPABILITY_REVIEW.md) — honest wired-vs-remaining capability audit.
+- Issues and feature requests use the templates under [`.github/ISSUE_TEMPLATE`](.github/ISSUE_TEMPLATE);
+  security reports go through [GitHub Security Advisories](https://github.com/AiGigsme/ultimate-harness/security/advisories/new).
 
-Published `v0.10.1` (CI run 50449241389 green Ubuntu + macOS; release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.1`, signed macOS asset
-`9f4e716a…`, live `uh update --apply --json` 0.10.0 → 0.10.1 verified). Published `v0.10.2` (CI run 50451270823 green Ubuntu + macOS; release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.2`, signed macOS asset
-`f67ba13f…`, live `uh update --apply --json` 0.10.1 → 0.10.2 verified). v0.10.2 wires Live Trace to a unified auto-refreshing `/api/live` stream (Orchestrator chat/plan,
-Constructor log, live worker sessions inside worktrees, workspace sessions) with source filter.
-v0.10.1 fixes Constructor reporting: tasks where a worker made no commits are now marked
-`no_changes` / `empty` (job `partial`) instead of counted as merged, worktrees are cleaned, and
-worker prompts explicitly require real file edits. v0.10.0 — Visual Orchestration in the Control Room: interactive **PC Mind Map**,
-**Orchestrator** (chat + director-model plan generation), **Constructor** (worker-model background
-build of the plan into a fresh git project with worktree auto-merge), and **Sandbox** (resource cards
-+ safe-testing/real-work presets + policy switches). Verified locally on macOS (arm64) with Rust
-1.100.1: 85 unit + 32 CLI (117 tests) passing, Clippy `-D warnings` clean, `cargo fmt --check` clean,
-offline `uh eval` 9 scenarios / 52 checks.
 ## License
 
 MIT

@@ -774,3 +774,12 @@ runs, UI/TUI editor surface.
   sha256 `4cf1d785f229b52465dad5f8209bf01c94643c404e3712261b379fffc58d7be1`, `uh-linux-x86_64` sha256
   `e9ac7572e967eda58d4814920e5249c6b2978d64ea91878f1771624a3e35bacd`, `SHA256SUMS`).
 - Live update installed 0.11.0 → 0.12.0 SHA-256 verified; installed eval 9/9 52/52.
+
+### Post-AIB v0.12.0 public-readiness polish
+
+- Public repo metadata: description/topics set on GitHub; README now has CI/release/license badges,
+  prebuilt release install instructions with SHA-256 verification (macOS arm64 + Linux x86_64),
+  fixed stale environment-only key wording, and a concise current Status section. Added
+  SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, issue/PR templates, dependabot, and CI
+  permissions/concurrency/tag triggers. License MIT. No secrets tracked (test fixtures are obvious
+  fake tokens).

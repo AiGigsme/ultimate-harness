@@ -1,6 +1,6 @@
 # Capability review (v0.6.0)
 
-Audit of every harness layer and reference-project capability (v0.10.0), with what is wired now and
+Audit of every harness layer and reference-project capability (v0.12.0), with what is wired now and
 what is deliberately still open. `uh capabilities [--json]` prints the live inventory for a workspace.
 
 ## Wired
@@ -18,7 +18,7 @@ what is deliberately still open. `uh capabilities [--json]` prints the live inve
 | Autonomy/trust UX | profiles plan/developer/locked, one-boundary `uh trust`, visible policy, `--no-init`/`--allow-home`, global flags before subcommands |
 | Packaging/release | single Rust binary, macOS+Linux, signed release assets, SHA256SUMS, live self-update, CI, CHANGELOG, AIB, eval harness, benchmark adapter recipe |
 | Secrets + onboarding | `uh keys`/`uh secrets` per-user store (macOS Keychain / 0600 file, env precedence, never in repo/logs/dashboard values); dashboard keys card; provider aliases; `uh hierarchy` director→local worker routing for delegate/campaign |
-| Visual Orchestration | **PC Mind Map** (live project constellation, click select/deselect targets, green connected dot), **Orchestrator** (director chat + JSON plan from selected targets), **Constructor** (worker builds plan in fresh git project via worktrees + auto-merge), **Sandbox** panel (resource status dots + safe-testing/real-work presets + policy/MCP/hook switches) |
+| Visual Orchestration | **PC Mind Map** (live project constellation, click select/deselect targets, green connected dot), **Orchestrator** (director chat + JSON plan from selected targets), **Constructor Manager** (sequential tasks, director direction, detected test verification gate, feedback retries, auto-merge into fresh git project), **Sandbox** panel (resource status dots + safe-testing/real-work presets + policy/MCP/hook switches) |
 | Control Room / admin surface | `uh dashboard`: loopback-only web admin panel + token-protected JSON API — overview, live trace, profile/model/config/sandbox switches, MCP/hooks, campaigns merge gate, memory/skills, eval/update; secrets redacted |
 
 ## Remaining capability gaps (honest)
