@@ -753,7 +753,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 Published `v0.11.0` (CI run 50452354677 green Ubuntu + macOS; release
 `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.11.0`, signed macOS asset
-`3952bbbf…`, live `uh update --apply --json` 0.10.2 → 0.11.0 verified). v0.12.0 adds the Manager **verification gate**: each task's worktree is scanned for its stack test
+`3952bbbf…`, live `uh update --apply --json` 0.10.2 → 0.11.0 verified). Published `v0.12.0` (CI run 50455654572 green Ubuntu + macOS; release
+`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.12.0`, signed macOS asset
+`4cf1d785…`, live `uh update --apply --json` 0.11.0 → 0.12.0 verified). v0.12.0 adds the Manager **verification gate**: each task's worktree is scanned for its stack test
 command and run under the sandbox before merge; failing tests feed their output back to the Director
 Manager + worker for a retry, and nothing failing is merged (worktree kept for review if retry still
 fails).

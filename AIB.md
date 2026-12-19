@@ -765,3 +765,12 @@ runs, UI/TUI editor surface.
   Manager/worker retry feedback; non-passing work is never merged (worktree kept after final failure);
   job tracks verified/verify_failed and UI shows them. p13 test validates failing attempt retry and
   passing merge; 118 tests.
+
+### Post-AIB v0.12.0 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50455654572` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.12.0` (`uh-macos-aarch64` signed
+  sha256 `4cf1d785f229b52465dad5f8209bf01c94643c404e3712261b379fffc58d7be1`, `uh-linux-x86_64` sha256
+  `e9ac7572e967eda58d4814920e5249c6b2978d64ea91878f1771624a3e35bacd`, `SHA256SUMS`).
+- Live update installed 0.11.0 → 0.12.0 SHA-256 verified; installed eval 9/9 52/52.
