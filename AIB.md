@@ -646,3 +646,17 @@ runs, UI/TUI editor surface.
   Director/Worker model fields are dropdowns (`hDirModelSelect`, `hWorkerModelSelect`) probed from
   their providers, synced to hidden inputs; provider change reprobes models. Tested JS syntax and
   live browser smoke with real xAI key (12 options) and Ollama.
+
+### Post-AIB v0.9.2 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50421826522` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.2` (`uh-macos-aarch64` signed
+  sha256 `97d5f8cdb0d879bd742fc85d581e083dfa64df3d6b1578b932ea3583347250b0`, `uh-linux-x86_64` sha256
+  `c64b1b0567049eaa3324b895e704fb67fbb7a3bd603ba1c1169c13eec2586112`, `SHA256SUMS`).
+- Live `uh update --apply --json` upgraded installed 0.9.1 → 0.9.2 (SHA-256 verified); installed
+  eval 9/9 52/52. Real-key browser smoke: Grok chip connected 12 models at api.x.ai/v1; model
+  dropdown listed 12 Grok models; hierarchy worker prefilled ollama:gpt-oss:20b with 2 Ollama model
+  options; no console errors. Fixed prior onProviderChange null datalist ref and cleared stale model
+  on provider switch. Save user model auto-writes hierarchy side (hosted=director, local=worker)
+  preserving other side; empty hierarchy prefilled from selection.
