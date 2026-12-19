@@ -751,7 +751,9 @@ badge, and Sandbox resources/switches with zero console errors.
 
 Published `v0.10.1` (CI run 50449241389 green Ubuntu + macOS; release
 `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.1`, signed macOS asset
-`9f4e716a…`, live `uh update --apply --json` 0.10.0 → 0.10.1 verified). v0.10.2 wires Live Trace to a unified auto-refreshing `/api/live` stream (Orchestrator chat/plan,
+`9f4e716a…`, live `uh update --apply --json` 0.10.0 → 0.10.1 verified). Published `v0.10.2` (CI run 50451270823 green Ubuntu + macOS; release
+`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.2`, signed macOS asset
+`f67ba13f…`, live `uh update --apply --json` 0.10.1 → 0.10.2 verified). v0.10.2 wires Live Trace to a unified auto-refreshing `/api/live` stream (Orchestrator chat/plan,
 Constructor log, live worker sessions inside worktrees, workspace sessions) with source filter.
 v0.10.1 fixes Constructor reporting: tasks where a worker made no commits are now marked
 `no_changes` / `empty` (job `partial`) instead of counted as merged, worktrees are cleaned, and

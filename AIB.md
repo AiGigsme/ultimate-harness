@@ -737,3 +737,14 @@ runs, UI/TUI editor surface.
   Constructor log, live worker sessions in constructed project `.harness/worktrees/*/.harness/sessions`,
   and recent workspace sessions, with source filter/live badge/status metadata. p12 verifies live
   view includes orchestrator chat/plan + constructor Merged task events.
+
+### Post-AIB v0.10.2 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50451270823` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.2` (`uh-macos-aarch64` signed
+  sha256 `f67ba13fc1eebd1168244579e9118e189a7aa1e87ef8271b258e6f83c59eb878`, `uh-linux-x86_64` sha256
+  `436d767f935032bc5163475365da4e9939922388b967b99278a641dfde679f4f`, `SHA256SUMS`).
+- Live update installed 0.10.1 → 0.10.2 SHA-256 verified; installed eval 9/9 52/52. User's running
+  dashboard job (v2 with qwen3.6:35b) was not restarted; note to let constructor finish before
+  restarting dashboard to load unified Live Trace.
