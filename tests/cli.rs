@@ -4018,3 +4018,307 @@ fn mind_notes_injected_into_system_prompt_and_logged_once() {
     assert!(ids.iter().any(|v| v.as_str() == Some("n_gap_pdf")));
     assert!(ids.iter().any(|v| v.as_str() == Some("n_fact_notes")));
 }
+
+#[test]
+fn mind_cli_gap_gaps_link_compact_sync_and_read_only() {
+    let env = TestEnv::new();
+    // First `uh gap` records demand 1.0, second bumps the same key to 2.0.
+    let out = env.run(&["gap", "need a pdf reader"]);
+    assert!(
+        out.status.success(),
+        "gap failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let out = env.run(&["gap", "need a pdf reader", "--json"]);
+    assert!(
+        out.status.success(),
+        "gap json failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let gap_out: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(gap_out["demand"], 2.0);
+    assert_eq!(gap_out["key"], "user:need-a-pdf-reader");
+
+    // gaps JSON is project-scoped and carries demand + project.
+    let out = env.run(&["mind", "gaps", "--json"]);
+    assert!(
+        out.status.success(),
+        "mind gaps failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let gaps_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let gaps = gaps_json["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "expected one project gap: {gaps_json}");
+    assert_eq!(gaps[0]["key"], "user:need-a-pdf-reader");
+    assert_eq!(gaps[0]["demand"], 2.0);
+    assert_eq!(gaps[0]["occurrences"], 2);
+    assert!(
+        gaps[0]["project"].as_str().is_some(),
+        "gap should be linked to a project: {gaps_json}"
+    );
+    assert!(gaps[0]["effective_demand"].as_f64().unwrap() > 1.9);
+
+    // stats / list / show / query work and never need workspace init.
+    let out = env.run(&["mind", "stats", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(stats["nodes"].as_u64().unwrap() >= 2);
+    assert!(stats["edges"].as_u64().unwrap() >= 1);
+    let out = env.run(&["mind", "list", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let nodes = listed["nodes"].as_array().unwrap();
+    let gap_id = nodes
+        .iter()
+        .find(|n| n["kind"] == "gap")
+        .and_then(|n| n["id"].as_str())
+        .unwrap()
+        .to_string();
+    let proj_id = nodes
+        .iter()
+        .find(|n| n["kind"] == "project")
+        .and_then(|n| n["id"].as_str())
+        .unwrap()
+        .to_string();
+    let out = env.run(&["mind", "show", "user:need-a-pdf-reader", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown["node"]["id"], gap_id.as_str());
+    assert!(
+        shown["neighbors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["edge"]["kind"] == "belongs_to")
+    );
+    let out = env.run(&["mind", "query", "pdf", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let queried: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        queried["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == gap_id.as_str())
+    );
+
+    // Bad edge kind fails; good link succeeds.
+    let out = env.run(&["mind", "link", &gap_id, &proj_id, "bogus_kind"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("unknown edge kind"),
+        "{}",
+        stderr(&out)
+    );
+    let out = env.run(&[
+        "mind",
+        "link",
+        &gap_id,
+        &proj_id,
+        "similar_to",
+        "--confidence",
+        "0.8",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let linked: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(linked["edge"]["kind"], "similar_to");
+    assert_eq!(linked["edge"]["origin"], "user");
+
+    // compact preserves state.
+    let out = env.run(&["mind", "stats", "--json"]);
+    let stats_pre_compact: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let before_nodes = stats_pre_compact["nodes"].clone();
+    let before_edges = stats_pre_compact["edges"].clone();
+    let out = env.run(&["mind", "compact", "--read-only"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("read-only"));
+    let out = env.run(&["mind", "compact", "--json"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let compacted: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(compacted["nodes"], before_nodes);
+    assert_eq!(compacted["edges"], before_edges);
+    let out = env.run(&["mind", "gaps", "--json"]);
+    let after_gaps: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(after_gaps["gaps"][0]["demand"], 2.0);
+    assert_eq!(after_gaps["gaps"][0]["occurrences"], 2);
+
+    // sync populates capability nodes for built-in tools (including mind tools).
+    let out = env.run(&["mind", "sync", "--json"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let synced: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(synced["synced"].as_u64().unwrap() >= 18);
+    let out = env.run(&["mind", "list", "--kind", "capability", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let caps: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let keys: Vec<&str> = caps["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["key"].as_str())
+        .collect();
+    assert!(keys.contains(&"cap:tool:read_file"));
+    assert!(keys.contains(&"cap:tool:mind_query"));
+    assert!(keys.contains(&"cap:tool:report_gap"));
+    let out = env.run(&["mind", "sync", "--read-only"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("read-only"));
+
+    // Read-only mutations write nothing; reads are allowed. Snapshot all mind files.
+    let mind_dir = env.home.join("mind");
+    let snapshot = |dir: &Path| -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().to_string(),
+                    fs::read(e.path()).unwrap_or_default(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = snapshot(&mind_dir);
+    let out = env.run(&["gap", "blocked gap", "--read-only"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("read-only"));
+    let out = env.run(&["mind", "archive", &gap_id, "--read-only"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("read-only"));
+    let out = env.run(&["mind", "stats", "--read-only", "--json"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let after = snapshot(&mind_dir);
+    assert_eq!(
+        before, after,
+        "read-only commands must not change mind files"
+    );
+    let out = env.run(&["mind", "gaps", "--json"]);
+    let final_gaps: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(final_gaps["gaps"][0]["demand"], 2.0);
+    assert_eq!(final_gaps["gaps"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn mind_read_only_session_writes_nothing_to_mind() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let (base, rx) = scripted_server(vec![
+        tool_call("call_1", "nonexistent_tool", r#"{"x":1}"#),
+        final_msg("read-only session done"),
+    ]);
+    let out = env.run_env(
+        &["launch", "Try a missing tool", "--read-only", "--quiet"],
+        &[("HARNESS_BASE_URL", &base), ("HARNESS_MODEL", "eval-model")],
+    );
+    assert!(
+        out.status.success(),
+        "read-only launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("read-only session done"));
+    let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        !env.home.join("mind").exists(),
+        "read-only session must not create/write the mind store"
+    );
+    let events = trace_events(&env);
+    assert!(
+        find_event(&events, "mind_gap").is_none(),
+        "read-only session must not capture gaps: {events}"
+    );
+}
+
+#[test]
+fn mind_unwritable_dir_still_completes_scripted_session() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let blocker = env.home.join("blocked-home");
+    fs::write(&blocker, "not a directory").unwrap();
+    let (base, _rx) = scripted_server(vec![final_msg("completed despite mind error")]);
+    let out = env.run_env(
+        &["launch", "Hello", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", &base),
+            ("HARNESS_MODEL", "eval-model"),
+            ("HARNESS_HOME", blocker.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "unwritable mind dir must not fail session: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("completed despite mind error"));
+    // Best-effort mind failure is logged, not fatal.
+    let events = trace_events(&env);
+    assert!(
+        find_event(&events, "mind_error").is_some(),
+        "expected mind_error event: {events}"
+    );
+}
+
+#[test]
+fn mind_dashboard_endpoints_and_readonly_card() {
+    use std::io::{BufRead, BufReader};
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["gap", "need a pdf reader"]);
+    env.run(&["gap", "need a pdf reader"]);
+    let mut child = env
+        .cmd(&["dashboard", "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Dashboard: ") {
+            url = rest.to_string();
+            break;
+        }
+    }
+    assert!(url.starts_with("http://127.0.0.1:"), "no url: `{url}`");
+    let (host_port, token) = url
+        .trim_start_matches("http://")
+        .split_once("/?token=")
+        .unwrap();
+    let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
+    let (status, html) = http_request(port, "GET", "/", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(html.contains("Mind (read-only)"));
+    let (status, body) = http_request(port, "GET", "/api/mind/stats", Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    let stats: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(stats["ok"], true);
+    assert!(stats["nodes"].as_u64().unwrap() >= 2);
+    assert!(stats["edges"].as_u64().unwrap() >= 1);
+    assert_eq!(stats["enabled"], true);
+    let (status, body) = http_request(port, "GET", "/api/mind/gaps?limit=5", Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    let gaps: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(gaps["ok"], true);
+    let arr = gaps["gaps"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["demand"], 2.0);
+    assert!(arr[0]["project"].as_str().is_some());
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = &env;
+}

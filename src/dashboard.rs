@@ -20,6 +20,7 @@ use crate::hooks;
 use crate::learn;
 use crate::mcp_client;
 use crate::memory;
+use crate::mind;
 use crate::plays;
 use crate::provider::{self, TargetRequest, UserSelection};
 use crate::tasks;
@@ -191,6 +192,9 @@ impl Ctx {
         let plays_custom: Vec<String> = plays::load_custom_plays(&self.paths)
             .map(|p| p.into_iter().map(|x| x.name).collect())
             .unwrap_or_default();
+        let mind_stats = mind::Mind::load_at(&crate::util::harness_home().join("mind"))
+            .ok()
+            .map(|m| m.stats());
         json!({
             "workspace": self.paths.root, "profile": profile.label(), "trusted": trusted,
             "tools": {"builtin": builtin, "custom": custom, "custom_error": custom_res.err()},
@@ -206,6 +210,13 @@ impl Ctx {
             },
             "secrets_backend": crate::credentials::backend().label(),
             "sandbox_availability": crate::sandbox::backend_status_line(),
+            "mind": {
+                "enabled": eff.mind.enabled,
+                "inject": eff.mind.inject,
+                "inject_max_chars": eff.mind.inject_max_chars,
+                "gap_capture": eff.mind.gap_capture,
+                "stats": mind_stats,
+            },
         })
     }
 
@@ -1234,6 +1245,53 @@ fn api(
                 Err(e) => json_err(e),
             }
         }
+        ("GET", "/api/mind/stats") => {
+            let (_, _, _, eff) = ctx.settings();
+            match mind::Mind::load_at(&crate::util::harness_home().join("mind")) {
+                Ok(m) => {
+                    let st = m.stats();
+                    let mut v = serde_json::to_value(&st).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("ok".to_string(), json!(true));
+                        obj.insert("enabled".to_string(), json!(eff.mind.enabled));
+                        obj.insert("inject".to_string(), json!(eff.mind.inject));
+                        obj.insert(
+                            "inject_max_chars".to_string(),
+                            json!(eff.mind.inject_max_chars),
+                        );
+                        obj.insert("gap_capture".to_string(), json!(eff.mind.gap_capture));
+                    }
+                    json_ok(v)
+                }
+                Err(e) => json_err(format!("mind: {e}")),
+            }
+        }
+        ("GET", "/api/mind/gaps") => {
+            let limit = query
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(20)
+                .clamp(1, 100);
+            let all = query
+                .get("all")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            match mind::Mind::load_at(&crate::util::harness_home().join("mind")) {
+                Ok(m) => {
+                    let gaps = m.top_gaps(
+                        if all {
+                            None
+                        } else {
+                            Some(ctx.paths.root.as_path())
+                        },
+                        limit,
+                        unix_millis(),
+                    );
+                    json_ok(json!({"ok": true, "gaps": gaps, "count": gaps.len()}))
+                }
+                Err(e) => json_err(format!("mind: {e}")),
+            }
+        }
         ("GET", "/api/memory") => json_ok(json!({"facts": memory::load_facts(&ctx.paths)})),
         ("POST", "/api/memory") => memory_action(ctx, &parsed),
         ("GET", "/api/tasks") => json_ok(
@@ -1691,7 +1749,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="sp"></div><div class="card"><h3>Raw capabilities</h3><button class="btn" onclick="loadCaps()">Refresh</button><pre id="capsJson"></pre></div></section>
 <section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpList"></div><p class="muted" id="mcpNote"></p></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
 <section id="campaigns"><h2>Campaigns / Task Board</h2><div class="card"><div class="row"><button class="btn" onclick="loadTasks()">Refresh</button><span class="muted">Merge gate requires done task + clean parent outside .harness; conflicts abort and keep parent intact.</span></div><div class="sp"></div><table><thead><tr><th>id</th><th>status</th><th>title</th><th>role</th><th>worktree / note</th><th>actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
-<section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div></section>
+<section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div><div class="sp"></div><div class="card"><h3>Mind (read-only)</h3><div id="mindStats" class="muted">Loading…</div><div class="sp"></div><table><thead><tr><th>gap</th><th>key</th><th>demand</th><th>occurrences</th><th>project</th></tr></thead><tbody id="mindGapRows"></tbody></table></div></section>
 <section id="diag"><h2>Diagnostics — Eval, update, raw overview</h2><div class="cards"><div class="card"><h3>Offline eval (uh eval core, 9 scenarios)</h3><div class="row"><button class="btn pri" onclick="runEval()">Run eval</button><button class="btn" onclick="loadEval()">Load saved</button></div><pre id="evalOut"></pre></div><div class="card"><h3>Update check</h3><div class="row"><button class="btn" onclick="checkUpdate()">Check GitHub release</button></div><pre id="updOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Overview JSON</h3><pre id="rawOverview"></pre></div></section>
 </div></main><div id="toast"></div>
 <script>
@@ -1835,7 +1893,8 @@ async function toggleMcp(name,enabled){try{await api('/api/mcp/toggle',{method:'
 async function toggleHook(i,enabled){try{await api('/api/hooks/toggle',{method:'POST',body:{index:i,enabled}});toast('Hook updated');loadConnections()}catch(e){toast(e.message)}}
 async function loadTasks(){try{const t=await api('/api/tasks');el('taskRows').innerHTML=(t.tasks||[]).slice().reverse().map(x=>`<tr><td>${esc(x.id)}</td><td><span class="badge">${esc(x.status)}</span></td><td>${esc(x.title)}</td><td>${esc(x.role)}</td><td>${esc(x.worktree)}<br><span class="muted">${esc(x.note)}</span></td><td><div class="row">${x.status==='done'?'<button class="btn pri" onclick="taskAction(\'merge\',\''+esc(x.id)+'\')">merge</button>':''}<button class="btn" onclick="taskAction(\'set\',\''+esc(x.id)+'\',\'blocked\')">block</button></div></td></tr>`).join('')||'<tr><td colspan="6" class="muted">No tasks yet. Use `uh campaign` or `delegate`.</td></tr>'}catch(e){toast('Tasks: '+e.message)}}
 async function taskAction(action,id,status){try{await api('/api/tasks',{method:'POST',body:{action,id,status}});toast(action+' '+id);loadTasks();loadOverview()}catch(e){toast(e.message)}}
-async function loadMemory(){try{const m=await api('/api/memory');el('factRows').innerHTML=(m.facts||[]).map(f=>`<tr><td>${esc(f.id)}</td><td>${esc(f.text)}</td><td>${esc((f.tags||[]).join(', '))}</td><td><button class="btn" onclick="forgetFact('${esc(f.id)}')">forget</button></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No facts yet.</td></tr>';const s=await api('/api/skills');el('skillList').innerHTML=s.skills.map(x=>`<div class="kv"><span><b>${esc(x.name)}</b> <span class="muted">[${esc(x.source)}]</span></span><span class="muted">${esc(x.description)}</span></div>`).join('')}catch(e){toast('Memory: '+e.message)}}
+async function loadMemory(){try{const m=await api('/api/memory');el('factRows').innerHTML=(m.facts||[]).map(f=>`<tr><td>${esc(f.id)}</td><td>${esc(f.text)}</td><td>${esc((f.tags||[]).join(', '))}</td><td><button class="btn" onclick="forgetFact('${esc(f.id)}')">forget</button></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No facts yet.</td></tr>';const s=await api('/api/skills');el('skillList').innerHTML=s.skills.map(x=>`<div class="kv"><span><b>${esc(x.name)}</b> <span class="muted">[${esc(x.source)}]</span></span><span class="muted">${esc(x.description)}</span></div>`).join('')}catch(e){toast('Memory: '+e.message)}loadMind()}
+async function loadMind(){try{const s=await api('/api/mind/stats');const g=await api('/api/mind/gaps?limit=10');const gaps=(g.gaps||[]);el('mindStats').textContent=`${s.nodes} node(s) · ${s.edges} edge(s) · ${(s.by_kind&&s.by_kind.gap)||0} gap(s) · enabled=${s.enabled} · inject=${s.inject} · gap_capture=${s.gap_capture} · last sync=${s.last_capability_sync||'(never)'}`;el('mindGapRows').innerHTML=gaps.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.key||'-')}</td><td>${Number(x.demand||0).toFixed(2)} (eff ${Number(x.effective_demand||0).toFixed(2)})</td><td>${x.occurrences}</td><td>${esc(x.project||'(none)')}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No gaps recorded for this workspace.</td></tr>'}catch(e){el('mindStats').textContent='Mind unavailable: '+e.message;el('mindGapRows').innerHTML=''}}
 async function memAction(action){try{const body={action};if(action==='add'){body.text=el('memText').value;body.tags=el('memTags').value.split(',').map(s=>s.trim()).filter(Boolean)}await api('/api/memory',{method:'POST',body});toast('Memory '+action+' ok');if(action==='add'){el('memText').value='';el('memTags').value=''}loadMemory();loadOverview()}catch(e){toast(e.message)}}
 async function forgetFact(id){try{await api('/api/memory',{method:'POST',body:{action:'forget',id}});toast('Forgot '+id);loadMemory();loadOverview()}catch(e){toast(e.message)}}
 async function gcRun(){try{const r=await api('/api/memory',{method:'POST',body:{action:'gc',days:Number(el('gcDays').value),dry_run:el('gcDry').value==='true'}});el('gcOut').textContent=JSON.stringify(r,null,2);toast('gc done');loadOverview()}catch(e){toast(e.message)}}

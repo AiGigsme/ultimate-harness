@@ -18,6 +18,7 @@ use crate::learn;
 use crate::mcp;
 use crate::mcp_client;
 use crate::memory;
+use crate::mind;
 use crate::plays::{self, PlayRunOptions};
 use crate::provider::{self, ApiKind, TargetRequest, UserSelection};
 use crate::sandbox::{self, ResolvedSandbox, SandboxMode};
@@ -26,7 +27,10 @@ use crate::tasks;
 use crate::tools::{self, ApprovalMode};
 use crate::ui;
 use crate::update;
-use crate::util::{rel_display, resolve_for_write, workspace_root, write_atomic};
+use crate::util::{
+    harness_home, rel_display, resolve_for_write, slugify, truncate_chars, unix_millis,
+    workspace_root, write_atomic,
+};
 
 struct Parsed {
     flags: HashSet<String>,
@@ -150,6 +154,9 @@ MEMORY & SKILLS
   remember <text> [--tags a,b]    Save a durable project fact
   recall [query]                  Search saved facts
   memory list|add|edit|forget|search|compact|sessions
+  gap <text...> [--json]          Record a user gap in the persistent user-level Mind graph
+  mind [stats|list|show|query|gaps|link|archive|sync|compact] [--json]
+                                  Inspect/manage the persistent Mind graph (gaps, capabilities, notes)
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
   learn [latest|SESSION] [--json] Distill a session into a learned skill + memory fact
   campaign <task>... [--concurrency N] [--background] [--json]
@@ -880,6 +887,81 @@ fn build_launch_options(
     })
 }
 
+fn mind_stats_info(cfg: &Config) -> Value {
+    let dir = harness_home().join("mind");
+    match mind::Mind::load_at(&dir) {
+        Ok(m) => {
+            let st = m.stats();
+            json!({
+                "enabled": cfg.mind.enabled,
+                "inject": cfg.mind.inject,
+                "inject_max_chars": cfg.mind.inject_max_chars,
+                "gap_capture": cfg.mind.gap_capture,
+                "nodes": st.nodes,
+                "edges": st.edges,
+                "gaps": st.by_kind.get("gap").copied().unwrap_or(0),
+                "by_kind": st.by_kind,
+                "by_status": st.by_status,
+                "edges_by_kind": st.edges_by_kind,
+                "skipped_lines": st.skipped_lines,
+                "top_gaps": st.top_gaps,
+                "schema_version": st.schema_version,
+                "last_capability_sync": st.last_capability_sync,
+            })
+        }
+        Err(e) => json!({
+            "enabled": cfg.mind.enabled,
+            "inject": cfg.mind.inject,
+            "gap_capture": cfg.mind.gap_capture,
+            "error": e,
+        }),
+    }
+}
+
+fn mind_info_line(info: &Value) -> String {
+    if let Some(err) = info.get("error").and_then(|v| v.as_str()) {
+        return format!("unavailable ({err})");
+    }
+    let nodes = info.get("nodes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let edges = info.get("edges").and_then(|v| v.as_u64()).unwrap_or(0);
+    let gaps = info.get("gaps").and_then(|v| v.as_u64()).unwrap_or(0);
+    let enabled = info
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let inject = info
+        .get("inject")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let capture = info
+        .get("gap_capture")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let last = info
+        .get("last_capability_sync")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    format!(
+        "{nodes} node(s) · {edges} edge(s) · {gaps} gap(s) · enabled={enabled} · inject={inject} · gap_capture={capture} · last sync={}",
+        if last.is_empty() { "(never)" } else { last }
+    )
+}
+
+fn mind_home_summary() -> Option<String> {
+    match mind::Mind::load_at(&harness_home().join("mind")) {
+        Ok(m) => {
+            let st = m.stats();
+            Some(format!(
+                "{} node(s) · {} edge(s) · {} gap(s)",
+                st.nodes,
+                st.edges,
+                st.by_kind.get("gap").copied().unwrap_or(0)
+            ))
+        }
+        Err(e) => Some(format!("unavailable ({e})")),
+    }
+}
+
 fn print_launch_banner(session: &AgentSession, interactive: bool) {
     ui::header(&format!(
         "Ultimate Harness v{} — {}",
@@ -951,6 +1033,17 @@ fn print_launch_banner(session: &AgentSession, interactive: bool) {
             }
         ),
     );
+    if let Some(line) = mind_home_summary() {
+        ui::key_value(
+            "mind",
+            &format!(
+                "{line} · enabled={} · inject={} · gap_capture={}",
+                session.config.mind.enabled,
+                session.config.mind.inject,
+                session.config.mind.gap_capture
+            ),
+        );
+    }
     if interactive {
         println!(
             "\n{}",
@@ -964,7 +1057,7 @@ fn print_launch_banner(session: &AgentSession, interactive: bool) {
 
 fn print_repl_help() {
     println!(
-        "{}\n  /help                 Show this help\n  /status               Session, provider/model sources, sandbox, context, memory, todos, stack\n  /usage                Session token totals, optional cost, estimated context usage\n  /model [name]         Change the model for this session (persist with `uh model`)\n  /approval [mode]      Show or set approval mode: ask | auto | read-only\n  /stream [on|off]      Show or toggle SSE streaming for this session\n  /understand           Refresh deterministic project map + rules snapshot\n  /build [--fix]        Run build play (optionally with agent repair)\n  /test [--fix]         Run test play (optionally with agent repair)\n  /verify               Run build + tests + optional lint\n  /memory [query]       Search project facts (empty = recent)\n  /remember <text>      Save a durable project fact\n  /skills               List skills\n  /skill <name>         Load a skill\n  /todo                 Show session todo list\n  /compact              Drop earlier turns from active context (log is preserved)\n  /learn                Distill this session into a learned skill + memory fact\n  /new                  Start a fresh session\n  /resume [session]     Resume latest or named session\n  /exit, /quit          End session and exit",
+        "{}\n  /help                 Show this help\n  /status               Session, provider/model sources, sandbox, context, memory, todos, stack\n  /usage                Session token totals, optional cost, estimated context usage\n  /model [name]         Change the model for this session (persist with `uh model`)\n  /approval [mode]      Show or set approval mode: ask | auto | read-only\n  /stream [on|off]      Show or toggle SSE streaming for this session\n  /understand           Refresh deterministic project map + rules snapshot\n  /build [--fix]        Run build play (optionally with agent repair)\n  /test [--fix]         Run test play (optionally with agent repair)\n  /verify               Run build + tests + optional lint\n  /memory [query]       Search project facts (empty = recent)\n  /remember <text>      Save a durable project fact\n  /gap <text>           Record a gap in the persistent Mind graph\n  /mind [query]         Show Mind stats or query Mind notes\n  /skills               List skills\n  /skill <name>         Load a skill\n  /todo                 Show session todo list\n  /compact              Drop earlier turns from active context (log is preserved)\n  /learn                Distill this session into a learned skill + memory fact\n  /new                  Start a fresh session\n  /resume [session]     Resume latest or named session\n  /exit, /quit          End session and exit",
         ui::bold("Slash commands:")
     );
 }
@@ -1048,6 +1141,9 @@ fn print_repl_status(session: &AgentSession) {
         "skills",
         &skills::list_skills(&session.paths).len().to_string(),
     );
+    if let Some(line) = mind_home_summary() {
+        ui::key_value("mind", &line);
+    }
     if let Some(s) = session.project.primary() {
         ui::key_value("stack", &format!("{} ({})", s.kind, s.manifest));
         ui::key_value("build", s.build.as_deref().unwrap_or("none"));
@@ -1231,6 +1327,69 @@ fn handle_slash(session: &mut AgentSession, line: &str) -> ReplAction {
                 }
             }
         }
+        "/gap" => {
+            if arg.trim().is_empty() {
+                ui::warn("usage: /gap <missing capability or workflow gap>");
+            } else {
+                match record_gap_text(
+                    arg.trim(),
+                    &session.paths.root,
+                    Some(&session.session_id),
+                    session.approval == ApprovalMode::ReadOnly,
+                ) {
+                    Ok((node, eff)) => {
+                        let _ = memory::log_event(
+                            &session.paths,
+                            &session.session_id,
+                            json!({
+                                "type": mind::events::MIND_GAP,
+                                "key": node.key,
+                                "node_id": node.id,
+                                "demand_delta": 1.0,
+                                "effective_demand": eff,
+                            }),
+                        );
+                        ui::ok(&format!(
+                            "Recorded gap `{}` ({}) — demand +1 (effective {:.2}).",
+                            node.title, node.id, eff
+                        ));
+                    }
+                    Err(e) => ui::err(&e),
+                }
+            }
+        }
+        "/mind" => match mind::Mind::load_at(&harness_home().join("mind")) {
+            Ok(m) => {
+                if arg.trim().is_empty() {
+                    let st = m.stats();
+                    ui::key_value(
+                        "mind",
+                        &format!(
+                            "{} node(s) · {} edge(s) · {} gap(s) · schema v{}",
+                            st.nodes,
+                            st.edges,
+                            st.by_kind.get("gap").copied().unwrap_or(0),
+                            st.schema_version
+                        ),
+                    );
+                } else {
+                    let nodes = m.search(arg.trim(), None, 10);
+                    let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+                    let _ = memory::log_event(
+                        &session.paths,
+                        &session.session_id,
+                        json!({
+                            "type": mind::events::MIND_QUERY,
+                            "query": arg.trim(),
+                            "result_count": nodes.len(),
+                            "node_ids": ids,
+                        }),
+                    );
+                    print_mind_nodes(&nodes, arg.trim());
+                }
+            }
+            Err(e) => ui::err(&format!("mind: {e}")),
+        },
         "/skills" => println!(
             "{}",
             skills::render_index(&skills::list_skills(&session.paths))
@@ -1319,7 +1478,7 @@ fn cmd_launch(args: &[String]) -> i32 {
             "USAGE: uh launch [prompt...] [options]\n\n\
 Launch the durable agent harness. With no prompt it starts an interactive REPL; with a prompt it runs one turn and exits. If the workspace has no harness yet, it is auto-initialized.\n\n\
 OPTIONS:\n  --workspace PATH, -C PATH   Project directory\n  --provider ID               Provider profile id (see `uh providers`; else HARNESS_PROVIDER / config / user selection)\n  --role NAME                 Role routing (plan/edit/review from trusted config roles.*)\n  --model NAME                Model id (else HARNESS_MODEL / config / user selection / auto-detect)\n  --base-url URL              OpenAI-compatible or Anthropic API root (overrides profile URL)\n  --yes, -y                   Auto-approve writes/commands for this run\n  --read-only                 Deny writes/commands (inspect/plan mode)\n  --resume [SESSION]          Resume latest or named session\n  --session ID                Resume a specific session id\n  --new                       Force a new session even if resuming\n  --max-steps N               Tool model-call budget per user turn (default 16)\n  --max-retries N             Retries for transient HTTP 429/5xx/transport errors (0-10)\n  --stream                    Enable SSE streaming responses (also HARNESS_STREAM=1 / config stream)\n  --sandbox MODE              auto | none | sandbox-exec | bwrap | docker\n  --sandbox-network           Allow network inside sandboxed commands (default denied)\n  --no-init                   Do not auto-create harness scaffold files on launch\n  --allow-home                Allow init/launch in HOME or filesystem root (explicit opt-in)\n  --quiet                     Suppress banner/progress; single-shot prints only the answer\n\n\
-Interactive slash commands: /help /status /usage /model /approval /stream /understand /build /test /verify /memory /remember /skills /skill /todo /compact /new /resume /exit"
+Interactive slash commands: /help /status /usage /model /approval /stream /understand /build /test /verify /memory /remember /gap /mind /skills /skill /todo /compact /new /resume /exit"
         );
         return 0;
     }
@@ -1957,7 +2116,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -2350,6 +2509,7 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         .filter(|s| s.name.starts_with("learned-"))
         .map(|s| s.name)
         .collect();
+    let mind_caps = mind_stats_info(&cfg);
     let inv = json!({
         "workspace": root,
         "profile": profile.label(),
@@ -2372,6 +2532,7 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         "plays": {"builtin": builtin_plays, "custom": custom_plays},
         "roles": roles,
         "hierarchy": hierarchy,
+        "mind": mind_caps.clone(),
         "config": {"auto_learn": cfg.auto_learn, "stream": cfg.stream, "max_retries": cfg.max_retries, "build_network": cfg.sandbox.build_network},
     });
     if p.flag("--json") {
@@ -2446,8 +2607,693 @@ fn cmd_capabilities(args: &[String]) -> i32 {
                 cfg.hierarchy.worker.label()
             ),
         );
+        ui::key_value("mind", &mind_info_line(&mind_caps));
     }
     0
+}
+
+fn resolve_mind_node(mind: &mind::Mind, target: &str) -> Result<mind::Node, String> {
+    let t = target.trim();
+    if t.is_empty() {
+        return Err("node id or key is required".to_string());
+    }
+    if let Some(node) = mind.get(t) {
+        return Ok(node.clone());
+    }
+    mind.all_nodes()
+        .into_iter()
+        .find(|n| n.key.as_deref() == Some(t))
+        .cloned()
+        .ok_or_else(|| format!("mind node not found for `{t}` (use `uh mind list`)"))
+}
+
+fn mind_kind_arg(raw: Option<&str>) -> Result<Option<mind::NodeKind>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => mind::NodeKind::parse(s)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "unknown mind node kind `{s}` (expected capability, gap, project, skill, fact, candidate, or sheet)"
+                )
+            }),
+    }
+}
+
+fn print_mind_nodes(nodes: &[&mind::Node], query: &str) {
+    if nodes.is_empty() {
+        if query.is_empty() {
+            println!("{}", ui::dim("Mind is empty."));
+        } else {
+            println!(
+                "{}",
+                ui::dim(&format!("No matching mind nodes for `{query}`."))
+            );
+        }
+        return;
+    }
+    let now = unix_millis();
+    for n in nodes {
+        let eff = mind::effective_demand(n, now);
+        println!(
+            "- [{}:{}] {} (id {}, demand {:.2})",
+            n.kind.label(),
+            n.status.label(),
+            n.title,
+            n.id,
+            eff
+        );
+        if let Some(k) = &n.key {
+            println!("    key: {k}");
+        }
+        if !n.body.trim().is_empty() {
+            println!("    {}", truncate_chars(&n.body.replace('\n', " "), 240));
+        }
+    }
+}
+
+fn record_gap_text(
+    text: &str,
+    root: &Path,
+    session: Option<&str>,
+    read_only: bool,
+) -> Result<(mind::Node, f64), String> {
+    if read_only {
+        return Err(
+            "gap capture is disabled in read-only mode (no mind changes were written)".to_string(),
+        );
+    }
+    let paths = HarnessPaths::new(root);
+    let trusted = config::is_trusted(&paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    if !cfg.mind.enabled || !cfg.mind.gap_capture {
+        return Err(
+            "Mind gap capture is disabled (mind.enabled or mind.gap_capture is false)".to_string(),
+        );
+    }
+    let title = truncate_chars(text.trim(), mind::TITLE_LIMIT);
+    if title.trim().is_empty() {
+        return Err("gap text must not be empty".to_string());
+    }
+    let slug = slugify(&title);
+    let slug = if slug.is_empty() {
+        "gap".to_string()
+    } else {
+        slug
+    };
+    let signal = mind::GapSignal {
+        key: format!("user:{slug}"),
+        title: title.clone(),
+        body: format!("Reported via uh gap: {title}"),
+        demand: 1.0,
+        origin: mind::Origin::User,
+    };
+    let node = mind::record_gap(signal, root, session)?;
+    let eff = mind::effective_demand(&node, unix_millis());
+    Ok((node, eff))
+}
+
+fn cmd_gap(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", ""), ("--read-only", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh gap <text...> [--json] [--read-only] [--workspace PATH]\n\nRecord a user gap (missing capability, tool, or repeated workflow) in the persistent user-level Mind graph (~/.ultimate-harness/mind, HARNESS_HOME overrides). The gap is linked to the current workspace Project and increments demand by 1.0; repeats bump the same key. Read-only runs never write the mind."
+        );
+        return 0;
+    }
+    let text = p.positionals.join(" ");
+    if text.trim().is_empty() {
+        ui::err("usage: uh gap <text...>");
+        return 2;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    match record_gap_text(&text, &root, None, p.flag("--read-only")) {
+        Ok((node, eff)) => {
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "id": node.id,
+                        "key": node.key,
+                        "title": node.title,
+                        "demand": node.demand,
+                        "occurrences": node.occurrences,
+                        "effective_demand": eff,
+                        "node": node,
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::ok(&format!(
+                    "Recorded gap `{}` ({}) — demand +1 (effective {:.2}).",
+                    node.title, node.id, eff
+                ));
+            }
+            0
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
+}
+
+fn cmd_mind(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--json", ""),
+            ("--read-only", ""),
+            ("--all", ""),
+        ],
+        &[
+            ("--workspace", "-C"),
+            ("--limit", ""),
+            ("--kind", ""),
+            ("--confidence", ""),
+        ],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh mind [stats|list|show|query|gaps|link|archive|sync|compact] [options]\n\n\
+Inspect and manage the persistent user-level Mind graph (~/.ultimate-harness/mind, HARNESS_HOME overrides). Reads are always allowed; --read-only denies mutations (link/archive/sync/compact).\n\n\
+SUBCOMMANDS:\n  stats                         Graph counts, top gaps, skipped lines, last capability sync\n  list [--kind K] [--limit N] [--all]\n                                List nodes (archived hidden unless --all)\n  show <id|key>                 Show one node and its edges/neighbors\n  query <terms...> [--kind K] [--limit N]\n                                Lexical search over Mind nodes\n  gaps [--limit N] [--all]      Top gaps by decayed effective demand for this project (or all)\n  link <from> <to> <kind> [--confidence F]\n                                Add an edge (belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)\n  archive <id|key>              Archive a node (hidden from search/injection)\n  sync                          Sync built-in/custom/MCP tools and skills into Mind capabilities\n  compact                       Rewrite op logs to snapshots without losing state\n\n\
+OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidence F, --all"
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let dir = harness_home().join("mind");
+    let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("stats");
+    let rest: &[String] = if p.positionals.len() > 1 {
+        &p.positionals[1..]
+    } else {
+        &[]
+    };
+    let json_out = p.flag("--json");
+    let read_only = p.flag("--read-only");
+    let deny_ro = |action: &str| -> i32 {
+        ui::err(&format!(
+            "{action} is disabled in read-only mode (no mind changes were written)"
+        ));
+        1
+    };
+    match sub {
+        "stats" | "summary" => match mind::Mind::load_at(&dir) {
+            Ok(m) => {
+                let st = m.stats();
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    ui::header(&format!("Mind — {}", dir.display()));
+                    ui::key_value("nodes", &st.nodes.to_string());
+                    ui::key_value("edges", &st.edges.to_string());
+                    ui::key_value("schema", &format!("v{}", st.schema_version));
+                    ui::key_value(
+                        "gaps",
+                        &st.by_kind.get("gap").copied().unwrap_or(0).to_string(),
+                    );
+                    ui::key_value("skipped lines", &st.skipped_lines.to_string());
+                    ui::key_value(
+                        "last capability sync",
+                        if st.last_capability_sync.is_empty() {
+                            "(never)"
+                        } else {
+                            &st.last_capability_sync
+                        },
+                    );
+                    let kinds: Vec<String> =
+                        st.by_kind.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    if !kinds.is_empty() {
+                        ui::key_value("by kind", &kinds.join(" · "));
+                    }
+                    if !st.top_gaps.is_empty() {
+                        ui::key_value("top gaps", "");
+                        for g in &st.top_gaps {
+                            println!(
+                                "    - {} (demand {:.2}{})",
+                                g.title,
+                                g.effective_demand,
+                                g.project
+                                    .as_ref()
+                                    .map(|p| format!(", project {p}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                ui::err(&format!("mind: {e}"));
+                1
+            }
+        },
+        "list" | "ls" => {
+            let kind = match mind_kind_arg(p.value("--kind")) {
+                Ok(k) => k,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let limit = match p.value("--limit") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(n) => n.clamp(1, 500),
+                    Err(_) => {
+                        ui::err(&format!("invalid --limit `{raw}`"));
+                        return 2;
+                    }
+                },
+                None => 50,
+            };
+            match mind::Mind::load_at(&dir) {
+                Ok(m) => {
+                    let all = p.flag("--all");
+                    let mut nodes: Vec<&mind::Node> = m
+                        .all_nodes()
+                        .into_iter()
+                        .filter(|n| kind.map(|k| n.kind == k).unwrap_or(true))
+                        .filter(|n| all || n.status != mind::NodeStatus::Archived)
+                        .collect();
+                    nodes.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+                    nodes.truncate(limit);
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"nodes": nodes, "count": nodes.len()})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if nodes.is_empty() {
+                        println!("{}", ui::dim("No matching mind nodes."));
+                    } else {
+                        print_mind_nodes(&nodes, "");
+                    }
+                }
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            }
+            0
+        }
+        "show" => {
+            let Some(target) = rest.first() else {
+                ui::err("usage: uh mind show <id|key>");
+                return 2;
+            };
+            match mind::Mind::load_at(&dir) {
+                Ok(m) => match resolve_mind_node(&m, target) {
+                    Ok(node) => {
+                        let neighbors: Vec<Value> = m
+                            .neighbors(&node.id)
+                            .into_iter()
+                            .map(|(e, n)| json!({"edge": e, "node": n}))
+                            .collect();
+                        if json_out {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(
+                                    &json!({"node": node, "neighbors": neighbors})
+                                )
+                                .unwrap_or_else(|_| "{}".into())
+                            );
+                        } else {
+                            ui::header(&format!("Mind node {}", node.id));
+                            ui::key_value(
+                                "kind",
+                                &format!("{} / {}", node.kind.label(), node.status.label()),
+                            );
+                            ui::key_value("title", &node.title);
+                            if let Some(k) = &node.key {
+                                ui::key_value("key", k);
+                            }
+                            ui::key_value(
+                                "demand",
+                                &format!(
+                                    "{:.2} (effective {:.2}), occurrences {}",
+                                    node.demand,
+                                    mind::effective_demand(&node, unix_millis()),
+                                    node.occurrences
+                                ),
+                            );
+                            if !node.body.trim().is_empty() {
+                                ui::key_value("body", &truncate_chars(&node.body, 2000));
+                            }
+                            if neighbors.is_empty() {
+                                ui::key_value("edges", "(none)");
+                            } else {
+                                ui::key_value("edges", "");
+                                for (e, n) in m.neighbors(&node.id) {
+                                    println!(
+                                        "    - {} → [{}:{}] {} ({})",
+                                        e.kind.label(),
+                                        n.kind.label(),
+                                        n.status.label(),
+                                        n.title,
+                                        n.id
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                },
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            }
+            0
+        }
+        "query" | "search" => {
+            let query = rest.join(" ");
+            let kind = match mind_kind_arg(p.value("--kind")) {
+                Ok(k) => k,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let limit = match p.value("--limit") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(n) => n.clamp(1, 50),
+                    Err(_) => {
+                        ui::err(&format!("invalid --limit `{raw}`"));
+                        return 2;
+                    }
+                },
+                None => 10,
+            };
+            match mind::Mind::load_at(&dir) {
+                Ok(m) => {
+                    let nodes = m.search(&query, kind, limit);
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"query": query, "nodes": nodes, "count": nodes.len()})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        print_mind_nodes(&nodes, &query);
+                    }
+                }
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            }
+            0
+        }
+        "gaps" => {
+            let limit = match p.value("--limit") {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(n) => n.clamp(1, 100),
+                    Err(_) => {
+                        ui::err(&format!("invalid --limit `{raw}`"));
+                        return 2;
+                    }
+                },
+                None => 20,
+            };
+            match mind::Mind::load_at(&dir) {
+                Ok(m) => {
+                    let all = p.flag("--all");
+                    let gaps = m.top_gaps(
+                        if all { None } else { Some(root.as_path()) },
+                        limit,
+                        unix_millis(),
+                    );
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"gaps": gaps, "count": gaps.len()})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if gaps.is_empty() {
+                        println!("{}", ui::dim("No gaps recorded for this project yet."));
+                    } else {
+                        ui::header(if all {
+                            "Mind gaps (all projects)"
+                        } else {
+                            "Mind gaps (this project)"
+                        });
+                        for g in &gaps {
+                            println!(
+                                "- {} [{}] demand {:.2}, occurrences {}{}",
+                                g.title,
+                                g.key.as_deref().unwrap_or("-"),
+                                g.effective_demand,
+                                g.occurrences,
+                                g.project
+                                    .as_ref()
+                                    .map(|p| format!(" · project {p}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            }
+            0
+        }
+        "link" => {
+            if read_only {
+                return deny_ro("mind link");
+            }
+            if rest.len() < 3 {
+                ui::err("usage: uh mind link <from> <to> <kind> [--confidence F]");
+                return 2;
+            }
+            let kind = match mind::EdgeKind::parse(&rest[2]) {
+                Some(k) => k,
+                None => {
+                    ui::err(&format!(
+                        "unknown edge kind `{}` (valid: belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)",
+                        rest[2]
+                    ));
+                    return 1;
+                }
+            };
+            let confidence = match p.value("--confidence") {
+                Some(raw) => match raw.parse::<f64>() {
+                    Ok(v) if v.is_finite() => v.clamp(0.0, 1.0),
+                    _ => {
+                        ui::err(&format!("invalid --confidence `{raw}`"));
+                        return 2;
+                    }
+                },
+                None => 1.0,
+            };
+            let mut m = match mind::Mind::load_at(&dir) {
+                Ok(m) => m,
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            };
+            let from = match resolve_mind_node(&m, &rest[0]) {
+                Ok(n) => n,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let to = match resolve_mind_node(&m, &rest[1]) {
+                Ok(n) => n,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let edge = mind::Edge {
+                id: String::new(),
+                from: from.id.clone(),
+                to: to.id.clone(),
+                kind,
+                confidence,
+                origin: mind::EdgeOrigin::User,
+                status: mind::EdgeStatus::Confirmed,
+                created: String::new(),
+                last_reinforced: String::new(),
+            };
+            match m.upsert_edge(edge) {
+                Ok(saved) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({"ok": true, "edge": saved}))
+                                .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!(
+                            "Linked {} —{}→ {} ({})",
+                            from.title,
+                            saved.kind.label(),
+                            to.title,
+                            saved.id
+                        ));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    1
+                }
+            }
+        }
+        "archive" => {
+            if read_only {
+                return deny_ro("mind archive");
+            }
+            let Some(target) = rest.first() else {
+                ui::err("usage: uh mind archive <id|key>");
+                return 2;
+            };
+            let mut m = match mind::Mind::load_at(&dir) {
+                Ok(m) => m,
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            };
+            let node = match resolve_mind_node(&m, target) {
+                Ok(n) => n,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            match m.archive(&node.id) {
+                Ok(()) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"ok": true, "archived": node.id, "title": node.title})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!("Archived {} ({})", node.title, node.id));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    1
+                }
+            }
+        }
+        "sync" => {
+            if read_only {
+                return deny_ro("mind sync");
+            }
+            let paths = HarnessPaths::new(&root);
+            match mind::sync_capabilities(&paths) {
+                Ok(count) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"ok": true, "synced": count, "capabilities": count})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!("Synced {count} Mind capabilities."));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&format!("mind sync: {e}"));
+                    1
+                }
+            }
+        }
+        "compact" => {
+            if read_only {
+                return deny_ro("mind compact");
+            }
+            let mut m = match mind::Mind::load_at(&dir) {
+                Ok(m) => m,
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            };
+            match m.compact() {
+                Ok((nodes, edges)) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"ok": true, "nodes": nodes, "edges": edges})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!("Compacted mind: {nodes} node(s), {edges} edge(s)"));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&format!("mind compact: {e}"));
+                    1
+                }
+            }
+        }
+        other => {
+            ui::err(&format!("unknown mind subcommand `{other}`"));
+            eprintln!("Run `uh mind --help` for subcommands.");
+            2
+        }
+    }
 }
 
 fn cmd_tasks(args: &[String]) -> i32 {
@@ -3053,7 +3899,7 @@ fn cmd_mcp(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh mcp [--workspace PATH] [--allow-write] [--allow-exec] [--print-config]\n\nServe Ultimate Harness tools over MCP stdio (newline-delimited JSON-RPC 2.0). Default is read-only tools (project_map, list_files, read_file, search_files, git_status, git_diff, recall, load_skill). --allow-write adds write_file, edit_file, remember. --allow-exec adds run_command, run_build, run_test, run_lint. Use --print-config to emit a .mcp.json snippet. stdout is reserved for protocol messages; logs never go there."
+            "USAGE: uh mcp [--workspace PATH] [--allow-write] [--allow-exec] [--print-config]\n\nServe Ultimate Harness tools over MCP stdio (newline-delimited JSON-RPC 2.0). Default is read-only tools (project_map, list_files, read_file, search_files, git_status, git_diff, recall, load_skill, mind_query). --allow-write adds write_file, edit_file, remember, report_gap. --allow-exec adds run_command, run_build, run_test, run_lint. Use --print-config to emit a .mcp.json snippet. stdout is reserved for protocol messages; logs never go there."
         );
         return 0;
     }
@@ -3196,6 +4042,7 @@ fn cmd_status(args: &[String]) -> i32 {
             "build": s.build, "test": s.test, "lint": s.lint,
         })
     });
+    let mind_info = mind_stats_info(&cfg);
     if p.flag("--json") {
         let v = json!({
             "version": VERSION,
@@ -3228,6 +4075,7 @@ fn cmd_status(args: &[String]) -> i32 {
             "sessions": sessions.len(),
             "latest_session": latest,
             "project_state_at": info.as_ref().map(|i| i.generated_at.clone()),
+            "mind": mind_info,
         });
         println!(
             "{}",
@@ -3326,6 +4174,7 @@ fn cmd_status(args: &[String]) -> i32 {
             "{facts} fact(s) · {skill_count} skill(s) · {hook_count} hook(s) · {custom_plays} custom play(s)"
         ),
     );
+    ui::key_value("mind", &mind_info_line(&mind_info));
     ui::key_value(
         "sessions",
         &format!(
@@ -4561,6 +5410,42 @@ fn cmd_doctor(args: &[String]) -> i32 {
         "pass",
         &format!("{facts} fact(s), {sessions} session(s) on disk"),
     ));
+    match mind::Mind::load_at(&harness_home().join("mind")) {
+        Ok(m) => {
+            let st = m.stats();
+            let gaps = st.by_kind.get("gap").copied().unwrap_or(0);
+            if cfg.mind.enabled {
+                checks.push(check_value(
+                    "mind",
+                    "pass",
+                    &format!(
+                        "enabled: {} node(s), {} gap(s), {} edge(s); inject={} (max {} chars); gap_capture={}; last sync={}",
+                        st.nodes,
+                        gaps,
+                        st.edges,
+                        cfg.mind.inject,
+                        cfg.mind.inject_max_chars,
+                        cfg.mind.gap_capture,
+                        if st.last_capability_sync.is_empty() {
+                            "(never)"
+                        } else {
+                            &st.last_capability_sync
+                        }
+                    ),
+                ));
+            } else {
+                checks.push(check_value(
+                    "mind",
+                    "pass",
+                    &format!(
+                        "disabled (mind.enabled=false); {} node(s) on disk",
+                        st.nodes
+                    ),
+                ));
+            }
+        }
+        Err(e) => checks.push(check_value("mind", "warn", &format!("unavailable: {e}"))),
+    }
     let custom = plays::load_custom_plays(&paths);
     checks.push(match custom {
         Ok(p) => check_value(
@@ -5095,6 +5980,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "memory",
     "remember",
     "recall",
+    "gap",
+    "mind",
     "skill",
     "skills",
     "hooks",
@@ -5268,6 +6155,8 @@ pub fn run(args: Vec<String>) -> i32 {
         "dashboard" | "dash" => dashboard::run_cli(rest),
         "capabilities" | "capability" => cmd_capabilities(rest),
         "completions" => cmd_completions(rest),
+        "gap" => cmd_gap(rest),
+        "mind" => cmd_mind(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];
             a.extend_from_slice(rest);
