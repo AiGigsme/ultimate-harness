@@ -181,8 +181,15 @@ fn https_via_curl(
     let has_ct = headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
-    if body.is_some() && !has_ct {
-        cmd.args(["-H", "Content-Type: application/json"]);
+    if body.is_some() {
+        // curl does not read stdin as the request body unless told to; without
+        // `--data-binary @-` a `-X POST` sends an empty body (providers reject it
+        // with JSON EOF 400). `@-` streams from the stdin pipe below so large
+        // payloads never hit argv limits.
+        cmd.args(["--data-binary", "@-"]);
+        if !has_ct {
+            cmd.args(["-H", "Content-Type: application/json"]);
+        }
     }
     let mut child = cmd.spawn().map_err(|e| {
         format!("spawn curl for https (install curl or use a local http endpoint): {e}")

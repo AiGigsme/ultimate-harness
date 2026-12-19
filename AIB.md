@@ -660,3 +660,11 @@ runs, UI/TUI editor surface.
   options; no console errors. Fixed prior onProviderChange null datalist ref and cleared stale model
   on provider switch. Save user model auto-writes hierarchy side (hosted=director, local=worker)
   preserving other side; empty hierarchy prefilled from selection.
+
+### Post-AIB v0.9.3 HTTPS body fix
+
+- Root cause of user's HTTP 400 `EOF while parsing a value at line 1 column 0`: `https_via_curl`
+  ran `curl -X POST` with body written to stdin but omitted `--data-binary @-`, so curl sent an empty
+  POST body. GET `/models` was unaffected (hence connection/12 models worked; launch failed). Fixed
+  by adding `--data-binary @-` when body.is_some(). New p11 test uses a fake curl in PATH to assert
+  args and captured JSON body; live xAI check verified.

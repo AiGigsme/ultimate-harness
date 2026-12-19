@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.9.3 — 2026-12-18 (fix HTTPS provider requests sending empty body)
+
+- **Fix:** `http::https_via_curl` invoked `curl -X POST` and wrote the JSON body to curl's stdin
+  pipe but never told curl to use stdin as the request body, so every HTTPS chat completion sent an
+  empty body. xAI (and other HTTPS providers) rejected it with HTTP 400
+  `Failed to parse the request body as JSON: EOF while parsing a value at line 1 column 0`. GET
+  `/models` worked (no body), which is why connection tests showed 12 models while `uh launch` failed.
+  curl now gets `--data-binary @-` whenever a body is present (streamed over stdin; no argv size
+  limits), with `Content-Type: application/json` if not already supplied.
+- **Tests:** new end-to-end `p11_https_curl_path_sends_request_body` puts a fake `curl` in PATH,
+  drives `uh launch` against an `https://` base URL, and asserts curl received `--data-binary @-`,
+  the chat-completions URL, and a non-empty valid JSON body with model/messages. 84 unit + 31 CLI =
+  115 tests; eval 9/9 52/52; verified live against xAI Grok.
+
 ## v0.9.2 — 2026-12-18 (model dropdowns for connected providers and hierarchy)
 
 - **Model / provider card:** Model is now a real **dropdown** (`<select>`) populated from the

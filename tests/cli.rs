@@ -3335,3 +3335,67 @@ fn p10_model_hierarchy_director_and_worker() {
     );
     assert!(!env.root.join("worker.txt").exists());
 }
+
+#[test]
+fn p11_https_curl_path_sends_request_body() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    // Fake curl in PATH captures argv/stdin and returns a valid chat completion + status line.
+    let fake_dir = env.root.join("fakebin");
+    fs::create_dir_all(&fake_dir).unwrap();
+    let script = r#"#!/bin/sh
+printf '%s\n' "$@" > "$CAP/args"
+cat > "$CAP/stdin"
+printf '%s\n200' '{"choices":[{"message":{"role":"assistant","content":"curl path works"},"finish_reason":"stop"}]}'
+"#;
+    let curl_path = fake_dir.join("curl");
+    fs::write(&curl_path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&curl_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cap = env.root.join("capture");
+    fs::create_dir_all(&cap).unwrap();
+    let path_env = format!("{}:/usr/bin:/bin", fake_dir.display());
+    let out = env.run_env(
+        &[
+            "launch",
+            "hello https",
+            "--quiet",
+            "--provider",
+            "xai",
+            "--model",
+            "fake-grok",
+            "--base-url",
+            "https://fake.x.ai/v1",
+        ],
+        &[
+            ("PATH", path_env.as_str()),
+            ("CAP", cap.to_string_lossy().as_ref()),
+            ("XAI_API_KEY", "xai-test-key"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "https launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("curl path works"), "{}", stdout(&out));
+    let args = fs::read_to_string(cap.join("args")).unwrap();
+    assert!(
+        args.contains("--data-binary") && args.contains("@-"),
+        "curl args missing stdin body flag: {args}"
+    );
+    assert!(
+        args.contains("https://fake.x.ai/v1/chat/completions"),
+        "curl args missing endpoint: {args}"
+    );
+    let sent = fs::read_to_string(cap.join("stdin")).unwrap();
+    assert!(!sent.trim().is_empty(), "curl stdin body was empty");
+    let parsed: Value = serde_json::from_str(&sent).expect("curl body must be JSON");
+    assert_eq!(parsed["model"], "fake-grok");
+    assert!(parsed["messages"].is_array());
+}
