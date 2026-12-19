@@ -3399,3 +3399,281 @@ printf '%s\n200' '{"choices":[{"message":{"role":"assistant","content":"curl pat
     assert_eq!(parsed["model"], "fake-grok");
     assert!(parsed["messages"].is_array());
 }
+
+#[test]
+fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
+    use std::io::{BufRead, BufReader};
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    // PC mind-map root with two projects (one depth-1 marker, one nested marker).
+    env.write("pc/alpha-project/requirements.txt", "flask\n");
+    env.write("pc/Documents/beta-app/package.json", "{}\n");
+    let map_root = env.root.join("pc");
+    let plan_json = serde_json::json!({
+        "project_name": "hello-constructed",
+        "summary": "A small constructed hello project.",
+        "stack": ["python"],
+        "tasks": [{"title": "Create hello file", "description": "Create hello.txt containing built by constructor."}]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg("Let us design a tiny project."),
+        final_msg(&plan_json),
+    ]);
+    let (builder_base, builder_rx) = scripted_server(vec![
+        tool_call(
+            "b1",
+            "write_file",
+            r#"{"path":"hello.txt","content":"built by constructor\n"}"#,
+        ),
+        final_msg("constructor worker done"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let mut child = env
+        .cmd(&["dashboard", "--port", "0"])
+        .env("HARNESS_MINDMAP_ROOT", &map_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Dashboard: ") {
+            url = rest.to_string();
+            break;
+        }
+    }
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "no dashboard url: {url}"
+    );
+    let (host_port, token) = url
+        .trim_start_matches("http://")
+        .split_once("/?token=")
+        .unwrap();
+    let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
+
+    let (status, html) = http_request(port, "GET", "/", Some(token), None);
+    assert_eq!(status, 200);
+    for id in ["orchestrator", "constructor", "mindmap", "sandbox"] {
+        assert!(
+            html.contains(&format!("id=\"{id}\"")),
+            "missing section {id}"
+        );
+    }
+    assert!(html.contains("PC Mind Map") && html.contains("Connected to Orchestrator"));
+
+    // Mind map scan + selection.
+    let (status, body) = http_request(port, "GET", "/api/mindmap", Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    let m: Value = serde_json::from_str(&body).unwrap();
+    let projects = m["map"]["projects"].as_array().unwrap();
+    let names: Vec<&str> = projects
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"alpha-project"), "projects: {names:?}");
+    assert!(names.contains(&"beta-app"), "projects: {names:?}");
+    let alpha_path = projects
+        .iter()
+        .find(|p| p["name"] == "alpha-project")
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/mindmap/select",
+        Some(token),
+        Some(&serde_json::json!({"path": alpha_path, "selected": true})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let sel: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        sel["selected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &alpha_path)
+    );
+    let (_, body) = http_request(port, "GET", "/api/orchestrator", Some(token), None);
+    let ov: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        ov["state"]["selected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &alpha_path)
+    );
+    assert_eq!(ov["director"]["provider"], "custom");
+    assert_eq!(ov["director"]["model"], "planner-model");
+    assert_eq!(ov["worker"]["model"], "builder-model");
+
+    // Sandbox view + presets.
+    let (status, body) = http_request(port, "GET", "/api/sandbox", Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    let sb: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sb["profile"], "developer");
+    assert!(!sb["backend_status"].as_str().unwrap().is_empty());
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/sandbox/preset",
+        Some(token),
+        Some(&serde_json::json!({"mode":"safe"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let safe: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(safe["view"]["profile"], "plan");
+    assert_eq!(safe["view"]["config"]["sandbox"]["network"], false);
+    assert_eq!(safe["view"]["config"]["sandbox"]["build_network"], false);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/sandbox/preset",
+        Some(token),
+        Some(&serde_json::json!({"mode":"real"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let real: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(real["view"]["profile"], "developer");
+    assert_eq!(real["view"]["config"]["sandbox"]["build_network"], true);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/sandbox/preset",
+        Some(token),
+        Some(&serde_json::json!({"mode":"nope"})),
+    );
+    assert_eq!(status, 400);
+
+    // Orchestrator chat + plan via the director route.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/chat",
+        Some(token),
+        Some(&serde_json::json!({"message":"What should we design for alpha?"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let chat: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(chat["reply"], "Let us design a tiny project.");
+    let _chat_req = planner_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(token),
+        Some(&serde_json::json!({"goal":"Build a tiny hello project"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let planned: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(planned["plan"]["project_name"], "hello-constructed");
+    assert_eq!(planned["plan"]["tasks"].as_array().unwrap().len(), 1);
+    assert!(
+        planned["plan"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &alpha_path)
+    );
+    let plan_req = planner_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        plan_req.contains("planner-model"),
+        "plan request missing director model"
+    );
+    assert!(
+        plan_req.contains("alpha-project"),
+        "plan request missing selected target context"
+    );
+
+    // Constructor builds the plan in a fresh project using the worker route.
+    let dest = env.root.join("built-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(token),
+        Some(&serde_json::json!({"path": dest.to_string_lossy()})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let started: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(started["job"]["status"], "running");
+    let first_builder_req = builder_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(
+        first_builder_req.contains("builder-model"),
+        "constructor worker should use builder model"
+    );
+    let mut final_state = Value::Null;
+    for _ in 0..200 {
+        let (_, body) = http_request(port, "GET", "/api/orchestrator", Some(token), None);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let status_field = v["state"]["constructor"]["status"].as_str().unwrap_or("");
+        if status_field != "running" && !status_field.is_empty() {
+            final_state = v;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !final_state.is_null(),
+        "constructor job did not finish in time"
+    );
+    assert_eq!(final_state["state"]["constructor"]["status"], "done");
+    assert_eq!(final_state["state"]["constructor"]["merged"], 1);
+    assert_eq!(final_state["state"]["plan"]["tasks"][0]["status"], "done");
+    assert!(
+        final_state["state"]["constructor"]["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap_or("").contains("Merged"))
+    );
+    assert_eq!(
+        fs::read_to_string(dest.join("hello.txt")).unwrap(),
+        "built by constructor\n"
+    );
+    assert!(dest.join(".git").is_dir());
+    let _second_worker = builder_rx.recv_timeout(Duration::from_secs(3)).ok();
+
+    // Presets refused while job is not running? Reset clears plan/conversation but keeps targets.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/reset",
+        Some(token),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let reset: Value = serde_json::from_str(&body).unwrap();
+    assert!(reset["state"]["plan"].is_null());
+    assert!(
+        reset["state"]["selected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &alpha_path)
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

@@ -678,3 +678,28 @@ are sandboxed even when invoked from another harness.
   (green/yellow/red/gray) with model counts; Model card defaults to saved provider/first keyed
   provider/ollama, shows connection status, model datalist + clickable chips, and a test/refresh
   button. Key rows show dot + `connected · N models` / `needs API key` / `not connected`.
+
+## 21. v0.10.0 Visual Orchestration (Mind Map, Orchestrator, Constructor, Sandbox)
+
+- **`mindmap.rs`:** bounded read-only scan of `$HOME` (or `HARNESS_MINDMAP_ROOT`) depth ≤ 2:
+  marker files / `.git` projects at depth 1 and nested under `Documents`/`Desktop`/`Downloads`;
+  other top-level folders with entries included; ignored dirs/symlinks skipped; stats capped at 400
+  entries depth 2; contents list up to 40; heuristics assign domain/color/kind. Cached per dashboard
+  process (`Ctx.map_cache`), refreshable via `?refresh=1`.
+- **`orchestrator.rs`:** persisted per-user `ControlState` (`selected`, goal, conversation, plan,
+  constructor job) in `~/.ultimate-harness/orchestrator.json` mode 0600. Route resolution uses
+  effective config + candidate roles (`resolve_route`/`preview_route`); `simple_complete` builds a
+  provider request (OpenAI-compatible or native Anthropic) with tools disabled, posts with retry, no
+  project side effects. `generate_plan` asks for strict JSON (`project_name`, `summary`, `stack`,
+  `tasks`) and parses fences/braces robustly; `chat` includes selected target summaries + last 10
+  messages. `start_constructor` validates plan/job/destination, creates + `init_workspace` + git
+  commits a fresh project, then spawns `run_constructor_job` running `campaign::run_campaign` with
+  explicit worker route (worker role if configured else director/user selection), marks plan tasks,
+  auto-merges completed campaign tasks via `tasks::merge_task` (conflicts logged and left in
+  worktree), and updates job progress/log in shared state.
+- **Dashboard:** new tabs/sections Orchestrator, Constructor, PC Mind Map, Sandbox; APIs
+  `/api/mindmap`, `/api/mindmap/select`, `/api/orchestrator`, `/api/orchestrator/chat`,
+  `/api/orchestrator/plan`, `/api/orchestrator/reset`, `/api/constructor/start`, `/api/sandbox`,
+  `/api/sandbox/preset`. Frontend uses embedded canvas 3D projection for the mind map (drag/zoom/
+  click select, domain dimming, detail card), chat renderer, plan/task cards with polling while
+  constructor runs, route connection probes via `/api/models`, and sandbox resource/switch controls.

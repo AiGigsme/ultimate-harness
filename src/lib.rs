@@ -21,6 +21,8 @@ pub mod learn;
 pub mod mcp;
 pub mod mcp_client;
 pub mod memory;
+pub mod mindmap;
+pub mod orchestrator;
 pub mod plays;
 pub mod provider;
 pub mod sandbox;

@@ -679,3 +679,16 @@ runs, UI/TUI editor surface.
 - Live `uh update --apply --json` upgraded installed 0.9.2 → 0.9.3 (SHA-256 verified); installed
   eval 9/9 52/52. Live xAI Grok launch from release build in temp workspace returned `OK` (fix
   confirmed end-to-end). New p11 fake-curl test asserts `--data-binary @-` + non-empty JSON body.
+
+### Post-AIB v0.10.0 Visual Orchestration
+
+- **[x] PC Mind Map:** dynamic PC scan, interactive constellation, green-dot connected status,
+  select/deselect targets persisted for Orchestrator.
+- **[x] Orchestrator:** director-model chat + structured JSON plan generation with selected target
+  context; conversation/plan state persisted per-user.
+- **[x] Constructor:** worker-model background build of plan tasks in fresh git project via campaign
+  worktrees + auto-merge; status/log/tasks polled in panel.
+- **[x] Sandbox panel:** connected resource cards + safe-testing/real-work presets + profile and
+  sandbox policy switches + MCP/hook toggles.
+- **Tests:** p12 end-to-end dashboard test covers map scan/select, sandbox presets, director chat +
+  plan with scripted route, worker constructor auto-merge and constructed file. 85 unit + 32 CLI = 117.

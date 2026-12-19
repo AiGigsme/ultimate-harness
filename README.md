@@ -142,7 +142,9 @@ key. Keys are never written to config, memory, logs, or output.
 | `uh learn [latest\|SESSION] [--json]` | Distill a session into `.harness/skills/learned-<id>.md` + a deduplicated memory fact (also automatic on finish with `auto_learn`) |
 | `uh campaign <task>... [--concurrency N] [--background] [--json]` | Run isolated worktree child agents concurrently (developer/`--yes`); parent merge gate via `uh tasks merge` |
 | `uh capabilities [--json]` | Inventory all wired tools, MCP surfaces, skills, hooks, plays, roles, profile, and sandbox policy |
-| `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — live overview/trace, profile/model/config/sandbox switches, MCP/hooks, task board merge gate, memory/skills, eval/update |
+| `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — Overview, **Orchestrator**, **Constructor**, **PC Mind Map**, **Sandbox**, Live Trace, Controls, Connections, Campaigns, Memory & Skills, Diagnostics |
+| PC Mind Map + Orchestrator/Constructor | Scan PC projects into an interactive constellation; select/deselect targets, chat/plan with the director model, then build the plan into a fresh git project with the worker model via worktrees + merge gate; header green dot shows map↔Orchestrator connection |
+| Sandbox panel | Resource/connection cards with green dots + switches: safe-testing vs real-work presets, profile, sandbox mode/writable/network/build-network, MCP servers, hooks, model routes |
 | `uh hooks list` / `uh hooks test <event>` | Inspect hooks or explicitly test one event |
 | `uh trust [--revoke] [--list]` | One consent boundary: trust workspace → `developer` profile (unlocks project config/hooks/plays/tools/roles + sandboxed auto edits); `--revoke` returns to `locked` |
 | `uh profile [plan\|developer\|locked] [--json]` | Show/set the per-workspace autonomy profile and effective capabilities (`auto-edits`, build network, run_command network) |
@@ -443,6 +445,42 @@ uh tasks merge <id>
 - Untrusted/locked workspaces ignore project hierarchy config until `uh trust`; the dashboard warns.
 - Parent workspace stays untouched until `uh tasks merge <id>`; merge gate still applies.
 
+## Visual Orchestration (Control Room panels)
+
+Start the dashboard in the project whose hierarchy/trust should drive orchestration (or pass
+`--workspace`):
+
+```bash
+cd ~/uh-playground          # trusted workspace with director (Grok) + worker (Ollama) hierarchy
+uh dashboard
+```
+
+- **PC Mind Map:** live constellation of projects under your home folder (domains, file counts,
+  git flags; click nodes for details). Green header dot = connected to Orchestrator. Click any
+  project node to select/deselect it as Orchestrator context (green ring; persisted per-user).
+  `HARNESS_MINDMAP_ROOT` overrides the scan root if you want a different folder.
+- **Orchestrator:** shows director and worker model routes with connection dots and selected
+  targets. Chat with the director model or click **Analyze & Design Plan** to produce a structured
+  JSON plan (`project_name`, summary, stack, tasks) using selected targets as context. **New plan /
+  clear** resets conversation/plan/job while keeping selections.
+- **Constructor:** shows the plan tasks with live statuses and destination (default
+  `~/uh-constructs/<project_name>`; existing non-empty paths are refused). **Start Construction**
+  creates a fresh git repo, runs plan tasks through the **worker** model in `campaign` worktrees
+  (concurrency 2, auto-init/commit), auto-merges clean branches with the merge gate, and streams
+  log/progress. Plans/results live in `~/.ultimate-harness/orchestrator.json` (never project files).
+  The director/worker hierarchy only applies when the dashboard workspace is trusted
+  (`uh trust` / developer profile); in a locked workspace both routes fall back to your saved user
+  model selection. If a worker merge conflicts, its worktree is kept and logged for review.
+- **Sandbox:** shows active backend/availability/workspace plus resource cards (director/worker model
+  connection dots, custom tools, skills, MCP servers, hooks, stored key providers). Controls:
+  **Safe testing** (plan/read-only, no sandbox network, no build network) and **Real work**
+  (developer profile, trusted build network, run_command network still off) presets; profile
+  buttons; sandbox mode / writable paths / docker image / run_command network / build network
+  switches saved to project config; MCP server and hook enable/disable controls.
+- APIs: `GET /api/mindmap?refresh=1`, `POST /api/mindmap/select`, `GET /api/orchestrator`,
+  `POST /api/orchestrator/chat`, `POST /api/orchestrator/plan`, `POST /api/orchestrator/reset`,
+  `POST /api/constructor/start`, `GET /api/sandbox`, `POST /api/sandbox/preset`.
+
 ## Sandboxed command execution## Sandboxed command execution
 
 ```json
@@ -704,40 +742,12 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-Version `0.8.0` — end-user onboarding on top of v0.7.x (Control Room, provider key hygiene):
-per-user secret store (`uh keys set grok`; macOS Keychain, else 0600 file, env precedence, no
-project/Git storage), dashboard keys + hierarchy cards, and a two-level model hierarchy
-(hosted director → local worker via `delegate`/`uh campaign`). Verified locally on macOS (arm64)
-with Rust 1.100.1: 84 unit + 30 end-to-end CLI tests (114 total) passing, Clippy `-D warnings` clean,
-`cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. v0.9.0 adds live provider
-connection status with green dots + available model discovery (`GET /api/models`, `uh models`,
-dashboard Connection status card and model chips) for hosted keys and running local Ollama. Previous
-v0.9.3 release: CI run 50431258561 green on Ubuntu + macOS, release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.3` (`uh-macos-aarch64` signed
-sha256 `0cb2a65f…`, `uh-linux-x86_64`, `SHA256SUMS`), live `uh update --apply --json` upgraded
-0.9.2 → 0.9.3, live xAI Grok launch returned `OK`; fixes HTTPS provider POST bodies (curl now uses `--data-binary @-`; previous
-`curl -X POST` sent empty body causing xAI/other HTTPS chat 400 JSON EOF while GET `/models` worked);
-verified live with xAI Grok. v0.9.2 release: CI run 50421826522 green on Ubuntu + macOS, release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.2` (`uh-macos-aarch64` signed
-sha256 `97d5f8cd…`, `uh-linux-x86_64`, `SHA256SUMS`), live `uh update --apply --json` upgraded
-0.9.1 → 0.9.2; model dropdown lists connected models (12 Grok models / Ollama), hierarchy model
-fields are dropdowns, and saving a user model updates the matching hierarchy role (hosted →
-director, local → worker). v0.9.1 release: CI run 50419105480 green on Ubuntu + macOS, release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.1` (`uh-macos-aarch64` signed
-sha256 `bd14342e…`, `uh-linux-x86_64`, `SHA256SUMS`), live `uh update --apply --json` upgraded
-0.9.0 → 0.9.1; fixes Keychain save hanging on `/dev/tty` from terminal-launched dashboard by using
-`security -i` + `-X <hex>` over stdin. v0.9.0 release: CI run 50416880213 green on Ubuntu + macOS and release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.0` (`uh-macos-aarch64` signed
-sha256 `a5061ee0…`, `uh-linux-x86_64`, `SHA256SUMS`); live `uh update --apply --json` upgraded
-0.8.0 → 0.9.0 with SHA-256 verification, and installed dashboard live-smoked against running Ollama
-(green `Ollama connected · 2 models`, chips `gpt-oss:20b` and `qwen3.6:35b-a3b-64k`, no console
-errors). v0.8.0 release: CI run 50410641545 green on Ubuntu + macOS and release
-`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.8.0` (`uh-macos-aarch64` signed
-sha256 `7710afe1…`, `uh-linux-x86_64`, `SHA256SUMS`); live `uh update --apply --json` upgraded
-0.7.2 → 0.8.0 with SHA-256 verification, installed eval 9/9 52/52, and installed keys/dashboard
-smoke passed (macOS Keychain default + dashboard keys/hierarchy cards/APIs). Still next: external
-benchmark dataset runs, full-screen TUI/editor surface, hosted HTTP/OAuth MCP transports, remote
-sandbox backends.
+Version `0.10.0` — Visual Orchestration in the Control Room: interactive **PC Mind Map**,
+**Orchestrator** (chat + director-model plan generation), **Constructor** (worker-model background
+build of the plan into a fresh git project with worktree auto-merge), and **Sandbox** (resource cards
++ safe-testing/real-work presets + policy switches). Verified locally on macOS (arm64) with Rust
+1.100.1: 85 unit + 32 CLI (117 tests) passing, Clippy `-D warnings` clean, `cargo fmt --check` clean,
+offline `uh eval` 9 scenarios / 52 checks.
 ## License
 
 MIT

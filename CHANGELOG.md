@@ -1,5 +1,41 @@
 # Changelog
 
+## v0.10.0 — 2026-12-19 (Visual Orchestration: Orchestrator, Constructor, PC Mind Map, Sandbox panels)
+
+- **PC Mind Map panel:** new `mindmap.rs` scanner builds a live project constellation of the user's PC
+  (`$HOME`, depth ≤ 2, marker files / git repos / project folders; bounded entry counts, skips
+  symlinks and cache/build dirs; `HARNESS_MINDMAP_ROOT` overrides root for tests). The dashboard adds
+  an interactive 3D-projected canvas (drag rotate, wheel zoom, hover/click) with domain legend
+  (dim domains) and node detail card (path, kind, files/bytes/age/git, top contents). Clicking a
+  project selects/deselects it for the Orchestrator (green ring; persisted per-user); header shows
+  green-dot **Connected to Orchestrator** status. `GET /api/mindmap[?refresh=1]`,
+  `POST /api/mindmap/select`.
+- **Orchestrator panel:** chat with the **director** model (hierarchy `director` when workspace
+  trusted, else user selection) and click **Analyze & Design Plan** to generate a structured JSON
+  plan (`project_name`, summary, stack, tasks) using selected mind-map targets as context.
+  Conversation, plan and target selection persist in `~/.ultimate-harness/orchestrator.json`.
+  APIs: `GET /api/orchestrator`, `POST /api/orchestrator/chat`, `POST /api/orchestrator/plan`,
+  `POST /api/orchestrator/reset`; live route cards with connection dots for director and worker.
+- **Constructor panel:** shows the designed plan with per-task status and a destination path
+  (default `~/uh-constructs/<project_name>`, refuses existing non-empty paths). **Start
+  Construction** creates and initializes a fresh git project, then runs plan tasks in the background
+  through `campaign` worktrees using the **worker** model (hierarchy `worker`, else director/user
+  selection), auto-merges clean task branches via the merge gate, records merged/failed counts and a
+  log, and exposes progress via polling. APIs: `POST /api/constructor/start` (+ state in
+  `GET /api/orchestrator`).
+- **Sandbox panel:** new view of connected resources and permissions with live controls: Safe testing
+  preset (plan/read-only, sandbox network off, build network off) and Real work preset (developer,
+  trusted builds, run_command network still off) via `POST /api/sandbox/preset`; individual sandbox
+  mode/writable/image/network/build_network switches saved through `/api/config`; autonomy profile
+  buttons; backend availability + active policy; connected resource rows for director/worker model
+  routes (green/red dots), custom tools, skills, MCP client servers and hooks with enable/disable
+  controls, and stored API key status. API: `GET /api/sandbox`.
+- **Tests:** new end-to-end `p12_visual_orchestrator_constructor_mindmap_and_sandbox` spawns the real
+  dashboard, scans a temp PC map, selects a target, runs sandbox presets, chats + generates a plan
+  with a scripted director route, starts a constructor job with a scripted worker route, waits for
+  auto-merge and verifies the constructed git project contains the worker-written file. 84 unit + 31
+  CLI = 115 tests.
+
 ## v0.9.3 — 2026-12-18 (fix HTTPS provider requests sending empty body)
 
 - **Fix:** `http::https_via_curl` invoked `curl -X POST` and wrote the JSON body to curl's stdin

@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::VERSION;
@@ -31,6 +31,8 @@ struct Ctx {
     paths: HarnessPaths,
     token: String,
     exe: PathBuf,
+    control: Arc<Mutex<crate::orchestrator::ControlState>>,
+    map_cache: Arc<Mutex<Option<(String, crate::mindmap::MindMap)>>>,
 }
 
 fn env_get(key: &str) -> Option<String> {
@@ -237,6 +239,89 @@ impl Ctx {
         };
         json!({"profiles": profiles, "selection": selection, "target": target_json})
     }
+}
+
+fn map_root(ctx: &Ctx) -> PathBuf {
+    std::env::var("HARNESS_MINDMAP_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| ctx.paths.root.clone())
+}
+
+fn load_mindmap(ctx: &Ctx, refresh: bool) -> crate::mindmap::MindMap {
+    let root = map_root(ctx);
+    let key = root.to_string_lossy().to_string();
+    if !refresh {
+        let cache = ctx.map_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, map)) = cache.as_ref() {
+            if k == &key {
+                return map.clone();
+            }
+        }
+    }
+    let map = crate::mindmap::scan_map(&root);
+    let mut cache = ctx.map_cache.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some((key, map.clone()));
+    map
+}
+
+fn orchestrator_view(ctx: &Ctx) -> Value {
+    let state = ctx
+        .control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let director = crate::orchestrator::preview_route(&ctx.paths.root, Some("director"), &[]).ok();
+    let worker =
+        crate::orchestrator::preview_route(&ctx.paths.root, Some("worker"), &["director"]).ok();
+    let suggested = state
+        .plan
+        .as_ref()
+        .map(crate::orchestrator::suggested_destination);
+    let trusted = config::is_trusted(&ctx.paths.root);
+    let profile = config::workspace_profile(&ctx.paths.root).label();
+    json!({
+        "state": state,
+        "director": director,
+        "worker": worker,
+        "suggested_destination": suggested,
+        "map_connected": true,
+        "workspace": ctx.paths.root,
+        "profile": profile,
+        "trusted": trusted,
+    })
+}
+
+fn sandbox_view(ctx: &Ctx) -> Value {
+    let (raw, trusted, profile, eff) = ctx.settings();
+    let resolved = crate::sandbox::ResolvedSandbox::resolve(&eff.sandbox, None, None, &ctx.paths.root)
+        .map(|s| {
+            json!({
+                "active": s.label(),
+                "backend": s.backend.label(),
+                "network": s.network,
+                "build_network": s.build_network,
+                "writable": s.writable.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                "image": s.image,
+            })
+        })
+        .unwrap_or_else(|e| json!({"error": e}));
+    json!({
+        "profile": profile.label(),
+        "trusted": trusted,
+        "config": raw,
+        "effective_config": eff,
+        "sandbox": resolved,
+        "backend_status": crate::sandbox::backend_status_line(),
+        "workspace": ctx.paths.root,
+    })
 }
 
 fn query_decode(s: &str) -> String {
@@ -638,6 +723,218 @@ fn api(
                 Err(e) => json_err(e),
             }
         }
+        ("GET", "/api/mindmap") => {
+            let refresh = query
+                .get("refresh")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false);
+            let map = load_mindmap(ctx, refresh);
+            let selected = ctx
+                .control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .selected
+                .clone();
+            json_ok(json!({
+                "ok": true,
+                "map": map,
+                "selected": selected,
+                "orchestrator_connected": true,
+            }))
+        }
+        ("POST", "/api/mindmap/select") => {
+            let raw_path = parsed
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if raw_path.is_empty() {
+                return json_err("path is required");
+            }
+            let p = PathBuf::from(&raw_path);
+            if !p.is_dir() {
+                return json_err(format!("target path is not a directory: {raw_path}"));
+            }
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            let canon_s = canon.to_string_lossy().to_string();
+            let selected = parsed
+                .get("selected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+            if selected {
+                if !st.selected.contains(&canon_s) {
+                    st.selected.push(canon_s.clone());
+                }
+            } else {
+                st.selected.retain(|s| s != &canon_s && s != &raw_path);
+            }
+            crate::orchestrator::persist_locked(&st);
+            json_ok(json!({"ok": true, "selected": st.selected.clone()}))
+        }
+        ("GET", "/api/orchestrator") => json_ok(orchestrator_view(ctx)),
+        ("POST", "/api/orchestrator/chat") => {
+            let message = parsed
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if message.is_empty() {
+                return json_err("message is required");
+            }
+            let (selected, history) = {
+                let st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                (st.selected.clone(), st.conversation.clone())
+            };
+            let (text, reply, route) =
+                match crate::orchestrator::chat(&ctx.paths.root, &selected, &history, &message) {
+                    Ok(v) => v,
+                    Err(e) => return json_err(e),
+                };
+            let mut st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+            let now = crate::util::utc_now_iso();
+            if st.goal.trim().is_empty() {
+                st.goal = message.clone();
+            }
+            st.conversation.push(crate::orchestrator::ChatMsg {
+                role: "user".to_string(),
+                content: message,
+                at: now,
+            });
+            st.conversation.push(reply);
+            if st.conversation.len() > 60 {
+                let drop = st.conversation.len() - 60;
+                st.conversation.drain(0..drop);
+            }
+            crate::orchestrator::persist_locked(&st);
+            json_ok(json!({
+                "ok": true,
+                "reply": text,
+                "route": route,
+                "state": st.clone(),
+            }))
+        }
+        ("POST", "/api/orchestrator/plan") => {
+            let (selected, state_goal) = {
+                let st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(job) = &st.constructor {
+                    if job.status == "running" {
+                        return json_err(
+                            "a constructor job is running; wait for it to finish before replacing the plan",
+                        );
+                    }
+                }
+                let last_user = st
+                    .conversation
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "user")
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                (st.selected.clone(), (last_user, st.goal.clone()))
+            };
+            let goal = parsed
+                .get("goal")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if !state_goal.0.trim().is_empty() {
+                        Some(state_goal.0)
+                    } else {
+                        Some(state_goal.1)
+                    }
+                })
+                .unwrap_or_default();
+            let (plan, route) =
+                match crate::orchestrator::generate_plan(&ctx.paths.root, &selected, &goal) {
+                    Ok(v) => v,
+                    Err(e) => return json_err(e),
+                };
+            let mut st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+            st.goal = plan.goal.clone();
+            st.plan = Some(plan.clone());
+            st.constructor = None;
+            crate::orchestrator::persist_locked(&st);
+            json_ok(json!({
+                "ok": true,
+                "plan": plan,
+                "route": route,
+                "state": st.clone(),
+            }))
+        }
+        ("POST", "/api/orchestrator/reset") => {
+            let mut st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = &st.constructor {
+                if job.status == "running" {
+                    return json_err("constructor job is still running; wait for it to finish");
+                }
+            }
+            st.goal.clear();
+            st.conversation.clear();
+            st.plan = None;
+            st.constructor = None;
+            crate::orchestrator::persist_locked(&st);
+            json_ok(json!({"ok": true, "state": st.clone()}))
+        }
+        ("POST", "/api/constructor/start") => {
+            let path = parsed
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                    st.plan
+                        .as_ref()
+                        .map(crate::orchestrator::suggested_destination)
+                });
+            let Some(path) = path else {
+                return json_err("no plan yet — design a plan in the Orchestrator panel first");
+            };
+            match crate::orchestrator::start_constructor(
+                &ctx.paths.root,
+                Arc::clone(&ctx.control),
+                &path,
+            ) {
+                Ok(job) => {
+                    let state = ctx
+                        .control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    json_ok(json!({"ok": true, "job": job, "state": state}))
+                }
+                Err(e) => json_err(e),
+            }
+        }
+        ("GET", "/api/sandbox") => json_ok(sandbox_view(ctx)),
+        ("POST", "/api/sandbox/preset") => {
+            let mode = parsed.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            let mut raw = ctx.paths.load_config();
+            let profile = match mode {
+                "safe" => {
+                    raw.approval = "read-only".to_string();
+                    raw.sandbox.network = false;
+                    raw.sandbox.build_network = false;
+                    AutonomyProfile::Plan
+                }
+                "real" => {
+                    raw.approval = "ask".to_string();
+                    raw.sandbox.network = false;
+                    raw.sandbox.build_network = true;
+                    AutonomyProfile::Developer
+                }
+                _ => return json_err("mode must be `safe` or `real`"),
+            };
+            if let Err(e) = ctx.paths.save_config(&raw.normalized()) {
+                return json_err(e);
+            }
+            if let Err(e) = config::set_workspace_profile(&ctx.paths.root, profile) {
+                return json_err(e);
+            }
+            json_ok(json!({"ok": true, "view": sandbox_view(ctx)}))
+        }
         ("GET", "/api/mcp") => {
             let path = mcp_client::servers_config_path(&ctx.paths);
             let mut raw: Value = fs::read_to_string(&path)
@@ -970,7 +1267,13 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
     println!(
         "Press Ctrl-C to stop. Local loopback only; token required for every page/API request."
     );
-    let ctx = Arc::new(Ctx { paths, token, exe });
+    let ctx = Arc::new(Ctx {
+        paths,
+        token,
+        exe,
+        control: Arc::new(Mutex::new(crate::orchestrator::load_state())),
+        map_cache: Arc::new(Mutex::new(None)),
+    });
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
@@ -991,7 +1294,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "USAGE: uh dashboard [--port PORT] [--workspace PATH]\n\nStart the local Control Room (loopback-only web admin panel + token-protected JSON API): live overview, activity trace, profile/model/provider/sandbox/loop controls, MCP client servers, hooks, memory, skills, campaigns/tasks merge gate, eval, update check. Open the printed URL; token required. Secrets/API keys are shown only as set/unset, never returned."
+                    "USAGE: uh dashboard [--port PORT] [--workspace PATH]\n\nStart the local Control Room (loopback-only web admin panel + token-protected JSON API): Overview, Orchestrator (director chat + project plan), Constructor (worker build of plan into a fresh git project), PC Mind Map (interactive project constellation + target selection), Sandbox (resources + safe/real presets + policy switches), Live Trace, Controls (profile/model/keys/hierarchy/config), Connections (MCP/hooks), Campaigns, Memory & Skills, Diagnostics. Open the printed URL; token required. Secrets/API keys are shown only as set/unset, never returned."
                 );
                 return 0;
             }
@@ -1063,10 +1366,85 @@ input,select,textarea{background:#0d1117;color:var(--text);border:1px solid var(
 pre{white-space:pre-wrap;word-break:break-word;background:#0d1117;border:1px solid var(--line);border-radius:6px;padding:8px;max-height:420px;overflow:auto;font-size:12px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.muted{color:var(--dim)}.sp{height:12px}#toast{position:fixed;bottom:16px;right:16px;background:#1f6feb;padding:8px 14px;border-radius:8px;display:none;max-width:460px}
 section{display:none}section.on{display:block}h2{font-size:15px;margin:0 0 12px}
+
+nav{width:196px}main{grid-template-columns:196px 1fr}
+.chatlog{max-height:340px;overflow:auto;display:flex;flex-direction:column;gap:8px}
+.msg{padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:#0d1117;white-space:pre-wrap;font-size:13px}
+.msg.user{border-color:#1f6feb55;background:#0e1a2f}
+.msg.assistant{border-color:#2b6b4a55;background:#0e1f18}
+.msg .who{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);margin-bottom:4px}
+.switchrow{display:flex;flex-direction:row;align-items:center;gap:8px;color:var(--text);font-size:13px;padding:7px 0;cursor:pointer}
+.switchrow input{width:16px;height:16px;accent-color:#3fb950}
+.taskrow{padding:9px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:8px;background:#0d1117}
+.taskrow .ttl{font-weight:600}.taskrow .desc{color:var(--dim);font-size:12px;margin-top:3px;white-space:pre-wrap}
+.badge.blue{color:#58a6ff;border-color:#1f6feb55}.badge.warn{color:var(--warn)}
+.mapwrap{position:relative;background:#080b14;border:1px solid var(--line);border-radius:10px;overflow:hidden;height:640px}
+#mapCanvas{width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+.maptool{background:rgba(13,17,23,.86);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px}
+#mapLegend{position:absolute;top:12px;right:12px;max-height:260px;overflow:auto;min-width:170px}
+.legrow{display:flex;align-items:center;gap:7px;padding:4px 6px;border-radius:6px;cursor:pointer;font-size:12px}
+.legrow:hover{background:#141b2e}.legrow.off{opacity:.35}.legrow .n{margin-left:auto;color:var(--dim);font-family:var(--mono);font-size:11px}
+#mapDetail{position:absolute;left:12px;bottom:12px;width:min(380px,80%);display:none;max-height:55%;overflow:auto;background:rgba(10,14,25,.94);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+#mapDetail .row{padding:2px 0;font-size:12px}
+code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-all}
 </style></head><body>
 <header><h1>◆ Ultimate Harness — Control Room</h1><span id="live" class="badge ok">connecting…</span><span id="ws" class="muted"></span><span id="ver" class="badge"></span></header>
 <main><nav id="nav"></nav><div id="view">
 <section id="overview" class="on"><h2>Overview <span class="muted" style="font-weight:400;font-size:12px">auto-refreshes every 5s · click the tabs on the left</span></h2><div class="cards" id="ovCards"></div><div class="sp"></div><div class="card"><h3>Effective policy</h3><pre id="ovPolicy"></pre></div></section>
+<section id="orchestrator">
+<h2>Orchestrator <span class="muted" style="font-weight:400;font-size:12px">analyze, design and plan a new project with the director model</span></h2>
+<div class="cards">
+ <div class="card"><h3>Director model — Orchestrator</h3><div id="orchDirector" class="muted">Loading…</div><p class="muted">Plans and reviews using the selected PC Mind Map targets. Director comes from your hierarchy config (trusted workspace) or user model selection.</p></div>
+ <div class="card"><h3>Worker model — Constructor</h3><div id="orchWorker" class="muted">Loading…</div><p class="muted">Executes Constructor plan tasks in isolated worktrees with the worker model, then merges clean results.</p></div>
+ <div class="card"><h3>Selected PC targets <button class="btn" style="float:right;padding:2px 8px" onclick="openTab('mindmap')">Open map</button></h3><div id="orchTargets" class="row"></div><p class="muted" id="orchWorkspaceNote"></p></div>
+</div><div class="sp"></div>
+<div class="card"><h3>Analyze &amp; design</h3>
+ <textarea id="orchInput" rows="4" style="width:100%" placeholder="Describe what you want to analyze, design and build... e.g. Build a small Flask app that tracks reading goals with tests, using my existing notes as reference"></textarea>
+ <div class="sp"></div>
+ <div class="row"><button class="btn" id="orchChatBtn" onclick="sendOrchChat()">Send to Orchestrator</button><button class="btn pri" id="orchPlanBtn" onclick="generateOrchPlan()">Analyze &amp; Design Plan</button><button class="btn" onclick="resetOrchestrator()">New plan / clear</button><span class="muted" id="orchStatus"></span></div>
+</div><div class="sp"></div>
+<div class="cards">
+ <div class="card" style="grid-column:span 2;min-width:360px"><h3>Conversation</h3><div id="orchChat" class="chatlog"><span class="muted">No messages yet — describe your idea or click Analyze &amp; Design Plan.</span></div></div>
+ <div class="card"><h3>Current plan</h3><div id="orchPlanPreview" class="muted">No plan yet.</div><div class="sp"></div><button class="btn pri" onclick="openTab('constructor')">Open Constructor</button></div>
+</div>
+</section>
+<section id="constructor">
+<h2>Constructor <span class="muted" style="font-weight:400;font-size:12px">complete the designed plan with the connected models</span></h2>
+<div class="cards">
+ <div class="card"><h3>Plan</h3><div id="constructPlanMeta" class="muted">No plan yet — design one in Orchestrator.</div></div>
+ <div class="card"><h3>Build model</h3><div id="constructRoute" class="muted">Loading…</div><p class="muted" id="constructDestNote"></p></div>
+</div><div class="sp"></div>
+<div class="card"><h3>Destination &amp; execution</h3>
+ <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
+ <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). Plan tasks run through the worker model in isolated worktrees and auto-merge when clean; conflicts keep their worktree for review.</p>
+ <div id="constructStatus" class="muted"></div><div class="sp"></div><div id="constructTasks"></div><div class="sp"></div><pre id="constructLog" style="max-height:260px">No job yet.</pre>
+</div>
+</section>
+<section id="mindmap">
+<h2>PC Mind Map <span id="mapOrchBadge" class="badge"><span class="dot"></span>connecting…</span> <span class="muted" id="mapSummary" style="font-weight:400;font-size:12px"></span></h2>
+<div class="mapwrap">
+ <canvas id="mapCanvas"></canvas>
+ <div class="maptool" style="position:absolute;top:12px;left:12px;display:flex;gap:6px;flex-wrap:wrap"><button class="btn" onclick="loadMindMap(true)">Refresh map</button><button class="btn" onclick="resetMapView()">Reset view</button><span class="muted" style="align-self:center">drag = rotate · wheel = zoom · click project = select/deselect</span></div>
+ <div class="maptool" id="mapLegend" style="position:absolute;top:12px;right:12px"><span class="muted">Loading domains…</span></div>
+ <div class="maptool" id="mapDetail" style="position:absolute;left:12px;bottom:12px;display:none"></div>
+</div><div class="sp"></div>
+<div class="card"><h3>Selected for Orchestrator <span id="mapSelCount" class="badge">0</span> <button class="btn" style="float:right;padding:2px 8px" onclick="openTab('orchestrator')">Open Orchestrator</button></h3><div id="mapSelected" class="row"><span class="muted">No targets selected — Orchestrator will design a greenfield project.</span></div><p class="muted">Click project nodes on the map to select/deselect what the Orchestrator analyses. Selected nodes get a green ring; the green dot above shows the map is connected to the Orchestrator.</p></div>
+</section>
+<section id="sandbox">
+<h2>Sandbox <span id="sandboxProfileBadge" class="badge"><span class="dot"></span>loading…</span> <span class="muted" style="font-weight:400;font-size:12px">resources, permissions and safe-testing / real-work switches</span></h2>
+<div class="cards">
+ <div class="card"><h3>Mode presets</h3><div class="row"><button class="btn" onclick="setSandboxPreset('safe')">Safe testing</button><button class="btn pri" onclick="setSandboxPreset('real')">Real work</button><button class="btn" onclick="loadSandbox()">Refresh</button></div><p class="muted" id="sandboxPresetNote">Safe testing = plan profile (read-only) + no network + no build network. Real work = developer profile (trusted) + sandboxed build network, run_command network still off unless toggled.</p></div>
+ <div class="card"><h3>Autonomy profile</h3><div class="row"><button class="btn" onclick="setProfile('plan')">plan</button><button class="btn" onclick="setProfile('developer')">developer</button><button class="btn" onclick="setProfile('locked')">locked</button></div><p class="muted">plan = read-only; developer = trusted, auto-edits inside sandbox; locked = ask before mutations. Shared with CLI in this workspace.</p></div>
+ <div class="card"><h3>Sandbox backend</h3><div id="sandboxBackend" class="muted">Loading…</div></div>
+</div><div class="sp"></div>
+<div class="cards">
+ <div class="card"><h3>Policy switches</h3><div class="grid2"><label>Sandbox mode<select id="sbMode" onchange="saveSandboxPolicy()"><option>auto</option><option>sandbox-exec</option><option>bwrap</option><option>docker</option><option>none</option></select></label><label>Writable paths (comma)<input id="sbWritable" onchange="saveSandboxPolicy()"></label><label>Docker image<input id="sbImage" onchange="saveSandboxPolicy()"></label></div><div class="sp"></div>
+ <label class="switchrow"><input type="checkbox" id="sbNetwork" onchange="saveSandboxPolicy()"> Allow network for run_command / custom tools</label>
+ <label class="switchrow"><input type="checkbox" id="sbBuildNetwork" onchange="saveSandboxPolicy()"> Allow network for trusted builds / tests / lint</label>
+ <div class="sp"></div><p class="muted" id="sbSaveNote">Changes save directly to this project's .harness/config.json and apply on the next run.</p></div>
+ <div class="card"><h3>Connected resources</h3><div id="sandboxResources"><span class="muted">Loading…</span></div><div class="sp"></div><div id="sandboxMcpHooks"></div></div>
+</div>
+</section>
 <section id="trace"><h2>Live Activity / Trace</h2><div class="row"><select id="trSession"></select><button class="btn" onclick="loadTrace()">Refresh</button></div><div class="sp"></div><pre id="trEvents"></pre></section>
 <section id="controls"><h2>Switches &amp; Knobs</h2><div class="card"><h3>Autonomy profile — one consent boundary</h3><div class="row"><button class="btn" onclick="setProfile('plan')">plan (read-only)</button><button class="btn" onclick="setProfile('developer')">developer (trust + auto inside sandbox)</button><button class="btn" onclick="setProfile('locked')">locked / untrusted</button></div><p class="muted" id="profNote"></p></div><div class="sp"></div>
 <div class="card"><h3>Connection status</h3><div class="row" id="statusChips"><span class="muted">Checking providers and Ollama…</span></div><div class="sp"></div><div class="row"><button class="btn" onclick="refreshStatuses()">Test connections / refresh models</button><span class="muted">Green dot = live connection succeeded (key accepted / Ollama running). Click a status chip to choose that provider.</span></div></div><div class="sp"></div>
@@ -1083,15 +1461,16 @@ section{display:none}section.on{display:block}h2{font-size:15px;margin:0 0 12px}
 </div></main><div id="toast"></div>
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
-const TABS=[['overview','Overview'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
+const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
 async function api(path,opt){opt=opt||{};const h=Object.assign({'X-UH-Token':TOKEN},opt.headers||{});if(opt.body&&typeof opt.body!=='string'){opt.body=JSON.stringify(opt.body);h['Content-Type']='application/json'}const r=await fetch(path,{method:opt.method||'GET',headers:h,body:opt.body});if(!r.ok){let e='HTTP '+r.status;try{const j=await r.json();e=j.error||e}catch(_){}throw new Error(e)}return r.json()}
 function el(id){return document.getElementById(id)}
 function kv(k,v,cls){return `<div class="kv"><span>${k}</span><span class="${cls||''}">${v}</span></div>`}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
-function showTab(id,btn){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='trace')loadTrace();if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
+function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button data-tab="${id}" class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
+function openTab(id){const b=document.querySelector('#nav button[data-tab="'+id+'"]');if(b)showTab(id,b);}
+function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace')loadTrace();if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
 async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
@@ -1228,5 +1607,274 @@ async function learnLatest(){try{const r=await api('/api/skills/learn',{method:'
 async function loadEval(){try{const r=await api('/api/eval');el('evalOut').textContent=r.report?JSON.stringify({version:r.report.version,ok:r.report.ok,passed:r.report.passed,total:r.report.total,checks:r.report.checks_passed+'/'+r.report.checks_total},null,2):'No saved eval report yet — click Run eval.'}catch(e){toast(e.message)}}
 async function runEval(){try{el('evalOut').textContent='Running offline eval suite…';const r=await api('/api/eval/run',{method:'POST',body:{}});const q=r.report;el('evalOut').textContent=JSON.stringify({version:q.version,ok:q.ok,passed:q.passed,total:q.total,checks:q.checks_passed+'/'+q.checks_total,scenarios:q.scenarios.map(s=>({name:s.name,passed:s.passed}))},null,2);toast('Eval '+(q.ok?'passed':'failed'));loadOverview()}catch(e){toast(e.message);el('evalOut').textContent=e.message}}
 async function checkUpdate(){try{el('updOut').textContent='Checking…';const r=await api('/api/update');el('updOut').textContent=JSON.stringify(r,null,2)}catch(e){el('updOut').textContent=e.message}}
+
+let orchData=null, orchPollId=null, routeProbes={};
+function routeDot(res){if(!res)return '<span class="dot"></span>';return `<span class="dot ${res.connected?'ok':(res.reason==='missing_key'?'warn':'bad')}"></span>`}
+async function probeRouteInto(elId, route){
+  const target=el(elId);if(!target)return;
+  if(!route){target.innerHTML='<span class="muted">Not configured</span>';return}
+  const key=route.provider+'|'+route.base_url;
+  if(routeProbes[key]){target.innerHTML=routeProbes[key];return}
+  let res=null;try{res=await api('/api/models?provider='+encodeURIComponent(route.provider)+'&base_url='+encodeURIComponent(route.base_url))}catch(e){res={connected:false,error:e.message,reason:'error'}}
+  const html=routeDot(res)+`<b>${esc(route.provider_name||route.provider)}</b> <span class="muted">${esc(route.model)}</span> <span class="muted">· ${esc(route.base_url)}</span> <span class="badge ${res.connected?'ok':'bad'}">${res.connected?'connected · '+res.count+' models':'not connected'}</span> <span class="muted">(${esc(route.role)} via ${esc(route.model_source||route.provider_source||'config')})</span>`;
+  routeProbes[key]=html;target.innerHTML=html;
+}
+function renderOrchRoutes(d){
+  const dir=el('orchDirector'),wrk=el('orchWorker');
+  if(dir){dir.innerHTML='<span class="muted">Checking director connection…</span>';probeRouteInto('orchDirector',d.director)}
+  if(wrk){wrk.innerHTML='<span class="muted">Checking worker connection…</span>';probeRouteInto('orchWorker',d.worker)}
+  const cr=el('constructRoute');if(cr){cr.innerHTML='<span class="muted">Checking worker connection…</span>';probeRouteInto('constructRoute',d.worker)}
+}
+function renderOrchTargets(targets){
+  const box=el('orchTargets');if(!box)return;
+  if(!targets||!targets.length){box.innerHTML='<span class="muted">No targets selected — open PC Mind Map to select projects as context (greenfield design otherwise).</span>'}
+  else box.innerHTML=targets.map(p=>`<span class="badge blue" title="${esc(p)}">${esc(p.split('/').filter(Boolean).pop()||p)} <a href="#" onclick="toggleMapSelection('${escAttr(p)}',false);return false" style="color:inherit;text-decoration:none">✕</a></span>`).join(' ');
+  const note=el('orchWorkspaceNote');if(note&&orchData)note.textContent='Workspace: '+orchData.workspace+' · profile='+orchData.profile+(orchData.trusted?' (trusted hierarchy active)':' (locked: hierarchy config ignored — click developer in Sandbox or uh trust)');
+}
+function renderOrchPlan(plan){
+  const meta=el('constructPlanMeta'),prev=el('orchPlanPreview');
+  if(!plan){
+    if(meta)meta.innerHTML='<span class="muted">No plan yet — design one in Orchestrator.</span>';
+    if(prev)prev.innerHTML='<span class="muted">No plan yet.</span>';
+    if(el('constructTasks'))el('constructTasks').innerHTML='';
+    return;
+  }
+  const tasks=(plan.tasks||[]).map(t=>`<div class="taskrow"><div class="ttl">${esc(t.title)} <span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div><div class="desc">${esc(t.description||'')}</div>${t.note?`<div class="desc">${esc(t.note)}</div>`:''}</div>`).join('');
+  if(meta)meta.innerHTML=`<b>${esc(plan.project_name)}</b> <span class="muted">· ${esc(plan.model||'')} · ${esc(plan.created_at||'')}</span><div class="sp"></div><div>${esc(plan.summary||'')}</div><div class="sp"></div><div class="row">${(plan.stack||[]).map(x=>`<span class="badge">${esc(x)}</span>`).join('')}</div><div class="sp"></div><div class="muted">Goal: ${esc(plan.goal||'')}</div>`;
+  if(prev)prev.innerHTML=`<b>${esc(plan.project_name)}</b><div class="muted">${esc(plan.summary||'')}</div><div class="sp"></div><div class="muted">${(plan.tasks||[]).length} task(s) · model ${esc(plan.model||'')}</div><div class="sp"></div>${(plan.tasks||[]).slice(0,4).map(t=>`<div class="kv"><span>${esc(t.title)}</span><span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div>`).join('')}`;
+  if(el('constructTasks'))el('constructTasks').innerHTML=tasks||'<span class="muted">No tasks in plan.</span>';
+  const cr=el('constructPath');
+  if(cr&&!cr.value.trim()&&orchData&&orchData.suggested_destination)cr.value=orchData.suggested_destination;
+}
+function taskStatusClass(st){st=(st||'pending').toLowerCase();if(st==='done'||st==='merged')return 'ok';if(st==='failed')return 'bad';if(st==='running'||st==='partial')return 'warn';return ''}
+function renderOrchChat(conv){
+  const box=el('orchChat');if(!box)return;
+  if(!conv||!conv.length){box.innerHTML='<span class="muted">No messages yet — describe your idea or click Analyze &amp; Design Plan.</span>';return}
+  box.innerHTML=conv.map(m=>`<div class="msg ${m.role==='user'?'user':'assistant'}"><div class="who">${m.role==='user'?'you':'orchestrator'}</div>${esc(m.content)}</div>`).join('');
+  box.scrollTop=box.scrollHeight;
+}
+function renderOrchState(d){
+  if(!d)return;
+  const st=d.state||{};
+  renderOrchRoutes(d);
+  renderOrchTargets(st.selected||[]);
+  renderOrchChat(st.conversation||[]);
+  renderOrchPlan(st.plan||null);
+  const dest=el('constructPath');
+  if(dest&&!dest.value.trim())dest.value=d.suggested_destination||'';
+  const job=st.constructor;
+  const status=el('constructStatus'),log=el('constructLog'),btn=el('constructStartBtn');
+  if(status){
+    if(!job){status.innerHTML=st.plan?'<span class="muted">Ready to start.</span>':'<span class="muted">No constructor job yet.</span>'}
+    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · merged ${job.merged||0} · failed ${job.failed||0} · project <code class="path">${esc(job.project_dir||'')}</code>`}
+  }
+  if(log&&job)log.textContent=(job.log||[]).join('\n')||'(no log yet)';
+  if(btn)btn.disabled=!st.plan||(job&&job.status==='running');
+  if(st.plan&&el('constructDestNote'))el('constructDestNote').textContent='Default destination: '+(d.suggested_destination||'');
+  if(job&&job.status==='running'&&!orchPollId){orchPollId=setInterval(()=>loadOrchestrator(true),2000)}
+  if((!job||job.status!=='running')&&orchPollId){clearInterval(orchPollId);orchPollId=null}
+}
+async function loadOrchestrator(silent){
+  try{const d=await api('/api/orchestrator');orchData=d;routeProbes={};renderOrchState(d);if(silent!==true&&document.getElementById('sandbox').classList.contains('on'))loadSandbox();}
+  catch(e){if(silent!==true)toast('Orchestrator: '+e.message)}
+}
+async function sendOrchChat(){
+  const input=el('orchInput'),msg=input.value.trim();if(!msg){toast('Enter a message for the Orchestrator first');return}
+  const b1=el('orchChatBtn'),b2=el('orchPlanBtn');if(b1)b1.disabled=true;if(b2)b2.disabled=true;
+  el('orchStatus').textContent='Director model thinking…';
+  try{const r=await api('/api/orchestrator/chat',{method:'POST',body:{message:msg}});input.value='';routeProbes={};el('orchStatus').textContent='Reply received';await loadOrchestrator();toast('Orchestrator replied')}
+  catch(e){toast(e.message);el('orchStatus').textContent=e.message}
+  finally{if(b1)b1.disabled=false;if(b2)b2.disabled=false}
+}
+async function generateOrchPlan(){
+  const input=el('orchInput');const goal=input.value.trim()||(orchData&&orchData.state&&orchData.state.goal)||'';
+  if(!goal){toast('Enter a design brief first');return}
+  const b1=el('orchChatBtn'),b2=el('orchPlanBtn');if(b1)b1.disabled=true;if(b2)b2.disabled=true;
+  el('orchStatus').textContent='Designing plan with director model… this can take a moment';
+  try{const r=await api('/api/orchestrator/plan',{method:'POST',body:{goal}});routeProbes={};el('orchStatus').textContent='Plan created — open Constructor to build';await loadOrchestrator();toast('Plan created: '+r.plan.project_name)}
+  catch(e){toast('Plan failed: '+e.message);el('orchStatus').textContent=e.message}
+  finally{if(b1)b1.disabled=false;if(b2)b2.disabled=false}
+}
+async function resetOrchestrator(){
+  if(!confirm('Clear the current conversation, plan and constructor job? Selected map targets stay.'))return;
+  try{await api('/api/orchestrator/reset',{method:'POST',body:{}});el('orchInput').value='';routeProbes={};await loadOrchestrator();toast('Orchestrator cleared')}catch(e){toast(e.message)}
+}
+function resetConstructPath(){if(orchData&&orchData.suggested_destination)el('constructPath').value=orchData.suggested_destination;else el('constructPath').value='';}
+async function startConstructor(){
+  const path=el('constructPath').value.trim();
+  const btn=el('constructStartBtn');if(btn)btn.disabled=true;el('constructStatus').textContent='Creating project and starting workers…';
+  try{const r=await api('/api/constructor/start',{method:'POST',body:{path}});toast('Constructor started: '+r.job.project_dir);await loadOrchestrator()}
+  catch(e){toast('Constructor failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}
+}
+// ---------------- PC Mind Map canvas ----------------
+let mapData=null,mapSelected=new Set(),mapNodes=[],mapEdges=[],mapDimmed={},mapSelNode=null,mapRotX=-0.35,mapRotY=0.4,mapZoom=1,mapTargetZoom=1,mapDrag=false,mapLastX=0,mapLastY=0,mapMoved=0,mapHover=null,mapLoopStarted=false,mapW=900,mapH=640;
+function updateMapBadge(ok,text){
+  const b=el('mapOrchBadge');if(!b)return;
+  b.innerHTML=`<span class="dot ${ok?'ok':'bad'}"></span>${esc(text||(ok?'Connected to Orchestrator':'Disconnected'))}`;
+  b.className='badge '+(ok?'ok':'bad');
+}
+function buildMapGraph(){
+  mapNodes=[];mapEdges=[];
+  if(!mapData)return;
+  const root={id:'__root',type:'root',name:(mapData.root||'PC').split('/').filter(Boolean).pop()||'PC',x:0,y:0,z:0,r:10,color:'#ffffff'};
+  mapNodes.push(root);
+  const domains=mapData.domains||[];
+  const hubs=[];
+  domains.forEach((d,i)=>{
+    const ga=Math.PI*(3-Math.sqrt(5));const n=domains.length;
+    const y=n<2?0:1-(i/(n-1))*2;const rad=Math.sqrt(Math.max(0,1-y*y));const t=ga*i;
+    const hub={id:'hub:'+d.key,type:'hub',name:d.label,key:d.key,color:d.color,count:d.count,x:Math.cos(t)*rad*230,y:y*230,z:Math.sin(t)*rad*230,r:7.5};
+    hubs.push(hub);mapNodes.push(hub);mapEdges.push([root,hub]);
+  });
+  for(const p of (mapData.projects||[])){
+    let hub=hubs.find(h=>h.key===p.domain)||hubs[0];if(!hub)continue;
+    const idx=(mapData.projects||[]).filter(x=>x.domain===p.domain).indexOf(p);
+    const total=Math.max(1,hub.count);const ga=Math.PI*(3-Math.sqrt(5));
+    const y=total<2?0:1-(idx/(total-1))*2;const rad=Math.sqrt(Math.max(0,1-y*y));const t=ga*idx;
+    const spread=70+Math.min(total,30)*2.2;
+    const node={id:p.id,type:'leaf',name:p.name,path:p.path,project:p,color:p.color,domain:p.domain,parent:hub,x:hub.x+Math.cos(t)*rad*spread,y:hub.y+y*spread,z:hub.z+Math.sin(t)*rad*spread,r:3.2+Math.sqrt(Math.max(1,p.files||1))*0.55};
+    mapNodes.push(node);mapEdges.push([hub,node]);
+  }
+}
+function resizeMapCanvas(){
+  const c=el('mapCanvas');if(!c)return false;
+  const rect=c.getBoundingClientRect();if(rect.width<10||rect.height<10)return false;
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  if(c.width!==Math.round(rect.width*dpr)||c.height!==Math.round(rect.height*dpr)){c.width=Math.round(rect.width*dpr);c.height=Math.round(rect.height*dpr)}
+  mapW=rect.width;mapH=rect.height;
+  const ctx=c.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);
+  return true;
+}
+function drawMap(){
+  const c=el('mapCanvas');if(!c)return;
+  if(!el('mindmap').classList.contains('on')){requestAnimationFrame(drawMap);return}
+  if(!resizeMapCanvas()){requestAnimationFrame(drawMap);return}
+  const ctx=c.getContext('2d');mapZoom+=(mapTargetZoom-mapZoom)*0.12;
+  if(!mapDrag)mapRotY+=0.0013;
+  const W=mapW,H=mapH,FOV=900;
+  const g=ctx.createRadialGradient(W/2,H*0.42,0,W/2,H*0.42,Math.max(W,H)*0.75);
+  g.addColorStop(0,'#0e1424');g.addColorStop(1,'#060810');ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  const project=n=>{let cx=Math.cos(mapRotY),sx=Math.sin(mapRotY);let x1=n.x*cx+n.z*sx,z1=-n.x*sx+n.z*cx;let cy=Math.cos(mapRotX),sy=Math.sin(mapRotX);let y1=n.y*cy-z1*sy,z2=n.y*sy+z1*cy;const p=FOV/(FOV+z2);n.px=W/2+x1*p*mapZoom;n.py=H/2+y1*p*mapZoom;n.pz=z2;n.pp=p*mapZoom;};
+  mapNodes.forEach(project);
+  const anyDim=Object.values(mapDimmed).some(Boolean);
+  const lit=n=>{if(n.type==='root')return true;const dom=n.type==='hub'?n.key:n.domain;return !anyDim||!mapDimmed[dom]};
+  for(const [a,b] of mapEdges){const on=lit(b);const dep=Math.max(0,Math.min(1,(b.pz+340)/680));ctx.globalAlpha=(on?0.42:0.05)*(0.35+dep*0.65);ctx.strokeStyle=b.color;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(a.px,a.py);ctx.lineTo(b.px,b.py);ctx.stroke();}
+  ctx.globalAlpha=1;
+  const draws=[...mapNodes].sort((a,b)=>b.pz-a.pz);
+  for(const n of draws){
+    const on=lit(n);const dep=Math.max(0,Math.min(1,(n.pz+340)/680));const rr=Math.max(1.5,n.r*n.pp*(n.type==='root'?1:1));
+    const sel=n.type==='leaf'&&mapSelected.has(n.path),hov=mapHover===n;
+    let a=on?(0.55+dep*0.45):0.09;if(sel||hov)a=1;
+    ctx.globalAlpha=a*(sel||hov?0.75:0.45);ctx.fillStyle=sel?'#3fb950':n.color;ctx.beginPath();ctx.arc(n.px,n.py,rr+(sel?8:hov?5:3),0,7);ctx.shadowBlur=sel?24:hov?16:10;ctx.shadowColor=sel?'#3fb950':n.color;ctx.fill();ctx.shadowBlur=0;
+    ctx.globalAlpha=a;ctx.fillStyle=n.type==='root'?'#fff':n.color;ctx.beginPath();ctx.arc(n.px,n.py,rr,0,7);ctx.fill();
+    if(sel){ctx.strokeStyle='#3fb950';ctx.lineWidth=2;ctx.beginPath();ctx.arc(n.px,n.py,rr+6,0,7);ctx.stroke();ctx.strokeStyle='#e8ecf5';ctx.lineWidth=1;ctx.beginPath();ctx.arc(n.px,n.py,rr+10,0,7);ctx.stroke();}
+    else if(n.type==='leaf'&&n.project.git&&on){ctx.strokeStyle='#e8ecf5';ctx.globalAlpha=0.6*a;ctx.lineWidth=1;ctx.beginPath();ctx.arc(n.px,n.py,rr+2.5,0,7);ctx.stroke();}
+    const showLabel=n.type!=='leaf'||sel||hov||n===mapSelNode;
+    if(showLabel){ctx.globalAlpha=Math.min(1,a+0.35);ctx.fillStyle=n.type==='root'?'#fff':'#dfe5f2';ctx.font=(n.type==='root'?'700 15px ':n.type==='hub'?'600 12.5px ':'11px ')+'ui-monospace,"SF Mono",Menlo,monospace';ctx.textBaseline='middle';const raw=n.name,lbl=raw.length>26?raw.slice(0,25)+'…':raw;ctx.fillText(lbl,n.px+rr+7,n.py);}
+  }
+  ctx.globalAlpha=1;
+  requestAnimationFrame(drawMap);
+}
+function pickMapNode(mx,my){
+  let best=null,bestD=1e9;
+  for(const n of mapNodes){const d=Math.hypot(n.px-mx,n.py-my);const lim=Math.max(12,n.r*n.pp+10);if(d<lim&&d<bestD){best=n;bestD=d}}
+  return best;
+}
+function initMapCanvas(){
+  const c=el('mapCanvas');if(!c||c.dataset.bound)return;c.dataset.bound='1';
+  c.addEventListener('mousedown',e=>{mapDrag=true;mapLastX=e.clientX;mapLastY=e.clientY;mapMoved=0;c.style.cursor='grabbing'});
+  window.addEventListener('mousemove',e=>{
+    const c2=el('mapCanvas');if(!c2||!el('mindmap').classList.contains('on'))return;
+    const r=c2.getBoundingClientRect();const mx=e.clientX-r.left,my=e.clientY-r.top;
+    if(mapDrag){const dx=e.clientX-mapLastX,dy=e.clientY-mapLastY;mapLastX=e.clientX;mapLastY=e.clientY;mapMoved+=Math.abs(dx)+Math.abs(dy);mapRotY+=dx*0.006;mapRotX=Math.max(-1.3,Math.min(1.3,mapRotX+dy*0.004));}
+    else{const n=pickMapNode(mx,my);mapHover=n&&n.type==='leaf'?n:null;c2.style.cursor=n?'pointer':'grab';}
+  });
+  c.addEventListener('mouseup',e=>{
+    mapDrag=false;c.style.cursor='grab';
+    if(mapMoved>4)return;
+    const r=c.getBoundingClientRect();const n=pickMapNode(e.clientX-r.left,e.clientY-r.top);
+    if(n&&n.type==='leaf'){mapSelNode=n;showMapDetail(n)}
+  });
+  c.addEventListener('wheel',e=>{e.preventDefault();mapTargetZoom=Math.max(0.5,Math.min(2.6,mapTargetZoom*(e.deltaY>0?0.9:1.1)));},{passive:false});
+}
+function renderMapLegend(){
+  const box=el('mapLegend');if(!box||!mapData)return;
+  box.innerHTML='<div class="muted" style="margin-bottom:4px">Domains (click to dim)</div>'+(mapData.domains||[]).map(d=>`<div class="legrow ${mapDimmed[d.key]?'off':''}" onclick="toggleMapDomain('${escAttr(d.key)}')"><span class="dot" style="background:${escAttr(d.color)}"></span><span>${esc(d.label)}</span><span class="n">${d.count}</span></div>`).join('');
+}
+function toggleMapDomain(key){mapDimmed[key]=!mapDimmed[key];renderMapLegend()}
+function showMapDetail(n){
+  const p=n.project;const box=el('mapDetail');if(!box)return;
+  const sel=mapSelected.has(p.path);
+  const items=(p.contents||[]).slice(0,18).map(it=>`<div class="row"><span class="ic">${it.dir?'▸':'·'}</span><span class="nm">${esc(it.name)}</span><span class="sz">${it.dir?it.items+' items':fmtBytes(it.size)}</span></div>`).join('');
+  box.style.display='block';
+  box.innerHTML=`<div class="row" style="justify-content:space-between"><b>${esc(p.name)}</b><span class="badge" style="color:${escAttr(p.color)};border-color:${escAttr(p.color)}55">${esc(p.kind)}</span></div><div class="muted">${esc(p.domain_label)} · ${p.files} files · ${fmtBytes(p.bytes)} · ${p.age_days}d ago${p.git?' · git':''}</div><div class="sp"></div><code class="path">${esc(p.path)}</code><div class="sp"></div><div class="row"><button class="btn ${sel?'':'pri'}" onclick="toggleMapSelection('${escAttr(p.path)}',${!sel})">${sel?'Deselect from Orchestrator':'Select for Orchestrator'}</button></div><div class="sp"></div><div class="muted">Top contents</div>${items||'<span class="muted">(empty)</span>'}`;
+}
+function fmtBytes(b){if(b>=1073741824)return (b/1073741824).toFixed(1)+' GB';if(b>=1048576)return (b/1048576).toFixed(1)+' MB';if(b>=1024)return Math.round(b/1024)+' KB';return (b||0)+' B'}
+function renderMapSelected(){
+  const box=el('mapSelected'),cnt=el('mapSelCount');if(!box)return;
+  const arr=[...mapSelected];
+  if(cnt)cnt.textContent=String(arr.length);
+  if(!arr.length){box.innerHTML='<span class="muted">No targets selected — Orchestrator will design a greenfield project.</span>';return}
+  box.innerHTML=arr.map(p=>`<span class="badge blue">${esc(p.split('/').filter(Boolean).pop()||p)} <a href="#" onclick="toggleMapSelection('${escAttr(p)}',false);return false" style="color:inherit;text-decoration:none">✕</a></span>`).join(' ');
+  if(orchData&&orchData.state){orchData.state.selected=arr;renderOrchTargets(arr)}
+}
+async function toggleMapSelection(path,selected){
+  try{const r=await api('/api/mindmap/select',{method:'POST',body:{path,selected}});mapSelected=new Set(r.selected||[]);renderMapSelected();if(mapSelNode&&mapSelNode.project&&mapSelNode.project.path===path)showMapDetail(mapSelNode);toast(selected?'Selected for Orchestrator: '+(path.split('/').filter(Boolean).pop()||path):'Deselected');if(orchData&&orchData.state)orchData.state.selected=[...mapSelected];}
+  catch(e){toast(e.message)}
+}
+async function loadMindMap(refresh){
+  updateMapBadge(true,'Connecting map…');
+  try{
+    const d=await api('/api/mindmap'+(refresh?'?refresh=1':''));mapData=d.map;mapSelected=new Set(d.selected||[]);
+    buildMapGraph();renderMapLegend();renderMapSelected();
+    el('mapSummary').textContent=(mapData.projects||[]).length+' projects · '+(mapData.domains||[]).length+' domains · root '+mapData.root+' · updated '+mapData.generated_at;
+    updateMapBadge(d.orchestrator_connected!==false,'Connected to Orchestrator');
+    if(orchData&&orchData.state){orchData.state.selected=[...mapSelected];renderOrchTargets([...mapSelected])}
+    initMapCanvas();if(!mapLoopStarted){mapLoopStarted=true;requestAnimationFrame(drawMap)}
+    if(refresh)toast('Mind map refreshed');
+  }catch(e){updateMapBadge(false,'Map error');toast('Mind map: '+e.message)}
+}
+function resetMapView(){mapRotX=-0.35;mapRotY=0.4;mapTargetZoom=1;mapDimmed={};renderMapLegend();if(el('mapDetail'))el('mapDetail').style.display='none'}
+// ---------------- Sandbox panel ----------------
+let sandboxInfo=null;
+async function loadSandbox(){
+  try{
+    const d=await api('/api/sandbox');sandboxInfo=d;
+    const prof=el('sandboxProfileBadge');if(prof)prof.innerHTML=`<span class="dot ${d.profile==='developer'?'ok':(d.profile==='plan'?'warn':'')}"></span>${esc(d.profile)} · ${d.trusted?'trusted':'locked'}`;
+    const sb=d.config.sandbox||{};const eff=d.effective_config.sandbox||{};
+    if(el('sbMode'))el('sbMode').value=eff.mode||sb.mode||'auto';
+    if(el('sbNetwork'))el('sbNetwork').checked=!!(eff.network!==undefined?eff.network:sb.network);
+    if(el('sbBuildNetwork'))el('sbBuildNetwork').checked=!!(eff.build_network!==undefined?eff.build_network:sb.build_network);
+    if(el('sbWritable'))el('sbWritable').value=(sb.writable||['.']).join(',');
+    if(el('sbImage'))el('sbImage').value=sb.image||'ubuntu:24.04';
+    const be=el('sandboxBackend');if(be)be.innerHTML=`<div class="kv"><span>active</span><span>${esc((d.sandbox||{}).active||'unknown')}</span></div><div class="kv"><span>backend</span><span>${esc((d.sandbox||{}).backend||'')}</span></div><div class="kv"><span>availability</span><span>${esc(d.backend_status||'')}</span></div><div class="kv"><span>workspace</span><span><code class="path">${esc(d.workspace||'')}</code></span></div><div class="kv"><span>profile</span><span>${esc(d.profile)} · ${d.trusted?'trusted':'locked'}</span></div>`;
+    const [orch,caps,mcp,hooks]=await Promise.all([api('/api/orchestrator'),api('/api/capabilities'),api('/api/mcp'),api('/api/hooks')]);
+    const resources=el('sandboxResources');
+    if(resources){
+      const routeRow=(label,r)=>`<div class="kv"><span>${label}</span><span id="sbRes_${label.replace(/[^a-z]/gi,'')}">${r?`<span class="dot"></span> ${esc(r.provider)}:${esc(r.model)}`:'<span class="muted">not configured</span>'}</span></div>`;
+      resources.innerHTML=routeRow('Director model',orch.director)+routeRow('Worker model',orch.worker)+`<div class="kv"><span>Custom tools</span><span>${(caps.tools.custom||[]).length} configured</span></div><div class="kv"><span>Skills</span><span>${(caps.skills||[]).length} available</span></div><div class="kv"><span>MCP server surfaces</span><span>${esc(Object.keys(caps.mcp_server_surfaces||{}).join(', '))}</span></div><div class="kv"><span>API keys stored</span><span>${(await api('/api/keys')).keys.filter(k=>k.set).map(k=>k.provider).join(', ')||'none'}</span></div>`;
+    }
+    const mh=el('sandboxMcpHooks');
+    if(mh){
+      const servers=(mcp.raw&&mcp.raw.servers)||[];
+      const hlist=hooks.hooks||[];
+      mh.innerHTML='<b>MCP client servers</b>'+(servers.length?servers.map(s=>`<div class="kv"><span>${esc(s.name)} <span class="muted">${esc(s.command)}</span></span><button class="btn" onclick="sandboxToggleMcp('${escAttr(s.name)}',${s.enabled===false})">${s.enabled===false?'enable':'disable'}</button></div>`).join(''):'<div class="muted">none configured</div>')+'<div class="sp"></div><b>Hooks</b>'+(hlist.length?hlist.map((h,i)=>`<div class="kv"><span>${esc(h.event)} <span class="muted">${esc(h.command)}</span></span><button class="btn" onclick="sandboxToggleHook(${i},${!h.enabled})">${h.enabled?'disable':'enable'}</button></div>`).join(''):'<div class="muted">none configured</div>')+'<div class="muted">Hooks run only when the workspace is trusted (developer). MCP server enable/disable applies on next launch.</div>';
+    }
+    // probe routes in resource rows
+    const rr=(id,r)=>{if(!r)return;const t=el(id);if(!t)return;const key=r.provider+'|'+r.base_url;const go=async()=>{let res=null;try{res=await api('/api/models?provider='+encodeURIComponent(r.provider)+'&base_url='+encodeURIComponent(r.base_url))}catch(e){res={connected:false}};routeProbes[key]=null;t.innerHTML=routeDot(res)+` ${esc(r.provider)}:${esc(r.model)} <span class="muted">${res.connected?'connected · '+(res.count||0)+' models':'not connected'}</span>`};go()};
+    rr('sbRes_Directormodel',orch.director);rr('sbRes_Workermodel',orch.worker);
+  }catch(e){toast('Sandbox: '+e.message)}
+}
+async function saveSandboxPolicy(){
+  try{
+    const body={sandbox:{mode:el('sbMode').value,network:el('sbNetwork').checked,build_network:el('sbBuildNetwork').checked,writable:el('sbWritable').value.split(',').map(s=>s.trim()).filter(Boolean),image:el('sbImage').value}};
+    await api('/api/config',{method:'POST',body});el('sbSaveNote').textContent='Sandbox policy saved '+new Date().toLocaleTimeString();toast('Sandbox policy saved');loadSandbox();loadOverview();
+  }catch(e){toast('Save sandbox: '+e.message);loadSandbox()}
+}
+async function setSandboxPreset(mode){
+  try{const r=await api('/api/sandbox/preset',{method:'POST',body:{mode}});toast(mode==='safe'?'Safe testing enabled (plan/read-only, network off)':'Real work enabled (developer profile, trusted builds)');await loadSandbox();loadOverview();if(orchData)loadOrchestrator(true)}catch(e){toast(e.message)}
+}
+async function sandboxToggleMcp(name,enabled){try{await api('/api/mcp/toggle',{method:'POST',body:{name,enabled}});toast('MCP '+name+' '+(enabled?'enabled':'disabled'));loadSandbox()}catch(e){toast(e.message)}}
+async function sandboxToggleHook(i,enabled){try{await api('/api/hooks/toggle',{method:'POST',body:{index:i,enabled}});toast('Hook updated');loadSandbox()}catch(e){toast(e.message)}}
 setupNav();loadOverview();setInterval(()=>{if(el('overview').classList.contains('on'))loadOverview()},5000);
 </script></body></html>"##;
