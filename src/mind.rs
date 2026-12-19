@@ -19,6 +19,25 @@ use crate::util::{
 };
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Mind event name constants. Values used in v0.13 are marked; the rest are
+/// reserved for v0.14–16.
+pub mod events {
+    pub const MIND_GAP: &str = "mind_gap";
+    pub const MIND_INJECT: &str = "mind_inject";
+    pub const MIND_QUERY: &str = "mind_query";
+    pub const MIND_ERROR: &str = "mind_error";
+    // Reserved (v0.14–16): defined only.
+    pub const SCOUT_RUN: &str = "scout_run";
+    pub const CANDIDATE_ADDED: &str = "candidate_added";
+    pub const SHEET_ADDED: &str = "sheet_added";
+    pub const EDGE_PROPOSED: &str = "edge_proposed";
+    pub const PULL_SCORED: &str = "pull_scored";
+    pub const PROMOTION_PROPOSED: &str = "promotion_proposed";
+    pub const PROBATION_STARTED: &str = "probation_started";
+    pub const ADOPTED: &str = "adopted";
+    pub const RETIRED: &str = "retired";
+}
 pub const TITLE_LIMIT: usize = 200;
 pub const BODY_LIMIT: usize = 4000;
 pub const MAX_SESSIONS: usize = 50;

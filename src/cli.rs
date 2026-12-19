@@ -4323,6 +4323,15 @@ fn cmd_doctor(args: &[String]) -> i32 {
     for warning in &cfg_warnings {
         checks.push(check_value("config_policy", "warn", warning));
     }
+    for key in cfg.mind.reserved_enabled() {
+        checks.push(check_value(
+            "mind",
+            "warn",
+            &format!(
+                "warn: mind.{key} is reserved for a future release and has no effect in v0.13"
+            ),
+        ));
+    }
 
     let git_ok = Command::new("git")
         .arg("--version")

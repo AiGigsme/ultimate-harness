@@ -95,6 +95,112 @@ impl RoleConfig {
 /// Simple model hierarchy: a top-level `director` (hosted frontier model)
 /// directing `worker` agents (typically a local Ollama model) through
 /// `delegate` / `uh campaign`. Empty fields inherit normal routing.
+/// Mind graph configuration (v0.13). Scout/attractor/promotion are scaffolded
+/// for v0.14–16 and have no behavior in v0.13.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MindConfig {
+    pub enabled: bool,
+    pub inject: bool,
+    pub inject_max_chars: usize,
+    pub gap_capture: bool,
+    /// SCAFFOLD v0.14 (no behavior in v0.13).
+    pub scout: ScoutConfig,
+    /// SCAFFOLD v0.15 (no behavior in v0.13).
+    pub attractor: AttractorConfig,
+    /// SCAFFOLD v0.16 (no behavior in v0.13).
+    pub promotion: PromotionConfig,
+}
+
+impl Default for MindConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            inject: true,
+            inject_max_chars: 2500,
+            gap_capture: true,
+            scout: ScoutConfig::default(),
+            attractor: AttractorConfig::default(),
+            promotion: PromotionConfig::default(),
+        }
+    }
+}
+
+impl MindConfig {
+    /// Names of reserved flags that are enabled (for "reserved" warnings).
+    pub fn reserved_enabled(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.scout.enabled {
+            out.push("scout.enabled");
+        }
+        if self.attractor.enabled {
+            out.push("attractor.enabled");
+        }
+        if self.promotion.auto_promote {
+            out.push("promotion.auto_promote");
+        }
+        out
+    }
+}
+
+/// SCAFFOLD v0.14 (no behavior in v0.13).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ScoutConfig {
+    pub enabled: bool,
+    pub explore_ratio: f64,
+    pub license_allow: Vec<String>,
+}
+
+impl Default for ScoutConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            explore_ratio: 0.2,
+            license_allow: ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
+}
+
+/// SCAFFOLD v0.15 (no behavior in v0.13).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AttractorConfig {
+    pub enabled: bool,
+    pub threshold: f64,
+    pub half_life_days: f64,
+}
+
+impl Default for AttractorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: 3.0,
+            half_life_days: 14.0,
+        }
+    }
+}
+
+/// SCAFFOLD v0.16 (no behavior in v0.13).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PromotionConfig {
+    pub auto_promote: bool,
+    pub probation_sessions: u32,
+}
+
+impl Default for PromotionConfig {
+    fn default() -> Self {
+        Self {
+            auto_promote: false,
+            probation_sessions: 10,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct HierarchyConfig {
     #[serde(default)]
@@ -160,6 +266,9 @@ pub struct Config {
     pub hierarchy: HierarchyConfig,
     /// Automatically distill sessions with tool activity into a learned skill + memory fact.
     pub auto_learn: bool,
+    /// Persistent user-level Mind graph configuration (v0.13); trust-gated.
+    #[serde(default)]
+    pub mind: MindConfig,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -192,6 +301,7 @@ impl Default for Config {
             roles: HashMap::new(),
             hierarchy: HierarchyConfig::default(),
             auto_learn: true,
+            mind: MindConfig::default(),
         }
     }
 }
@@ -236,6 +346,7 @@ impl Config {
         self.temperature = self.temperature.clamp(0.0, 2.0);
         self.timeout_secs = self.timeout_secs.clamp(10, 1_800);
         self.retention_days = self.retention_days.clamp(0, 3_650);
+        self.mind.inject_max_chars = self.mind.inject_max_chars.clamp(500, 8_000);
         self
     }
 
@@ -304,6 +415,12 @@ impl Config {
                 "Ignoring untrusted project retention_days; using default 30 days.".to_string(),
             );
         }
+        let mind_default = MindConfig::default();
+        if cfg.mind != mind_default {
+            warnings.push(
+                "Ignoring untrusted project mind config; using default mind settings.".to_string(),
+            );
+        }
         let defaults = Config::default();
         cfg.provider.clear();
         cfg.model.clear();
@@ -321,6 +438,7 @@ impl Config {
         cfg.retention_days = defaults.retention_days;
         cfg.roles.clear();
         cfg.hierarchy = HierarchyConfig::default();
+        cfg.mind = mind_default;
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),
             "auto" | "yes" | "allow" | "yolo"
@@ -676,5 +794,77 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let root = ws.path().canonicalize().unwrap();
         is_trusted_at(other.path(), &root)
+    }
+}
+
+#[cfg(test)]
+mod mind_config_tests {
+    use super::*;
+
+    #[test]
+    fn default_mind_config_values_and_reserved_roundtrip() {
+        let m = MindConfig::default();
+        assert!(m.enabled);
+        assert!(m.inject);
+        assert_eq!(m.inject_max_chars, 2500);
+        assert!(m.gap_capture);
+        assert!(!m.scout.enabled);
+        assert!((m.scout.explore_ratio - 0.2).abs() < 1e-9);
+        assert_eq!(
+            m.scout.license_allow,
+            vec![
+                "MIT".to_string(),
+                "Apache-2.0".to_string(),
+                "BSD-2-Clause".to_string(),
+                "BSD-3-Clause".to_string()
+            ]
+        );
+        assert!(!m.attractor.enabled);
+        assert!((m.attractor.threshold - 3.0).abs() < 1e-9);
+        assert!((m.attractor.half_life_days - 14.0).abs() < 1e-9);
+        assert!(!m.promotion.auto_promote);
+        assert_eq!(m.promotion.probation_sessions, 10);
+        assert!(m.reserved_enabled().is_empty());
+
+        let reserved = MindConfig {
+            scout: ScoutConfig {
+                enabled: true,
+                explore_ratio: 0.35,
+                license_allow: vec!["MIT".into()],
+            },
+            attractor: AttractorConfig {
+                enabled: true,
+                threshold: 4.5,
+                half_life_days: 7.0,
+            },
+            promotion: PromotionConfig {
+                auto_promote: true,
+                probation_sessions: 3,
+            },
+            ..Default::default()
+        };
+        let cfg = Config {
+            mind: reserved.clone(),
+            ..Default::default()
+        };
+        let text = serde_json::to_string_pretty(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.mind, reserved);
+        assert_eq!(back.mind.reserved_enabled().len(), 3);
+        let (effective, warnings) = cfg.clone().effective_for_trust(false);
+        assert_eq!(effective.mind, MindConfig::default());
+        assert!(warnings.iter().any(|w| w.contains("mind")));
+        let (trusted_cfg, tw) = cfg.clone().effective_for_trust(true);
+        assert_eq!(trusted_cfg.mind, reserved);
+        assert!(tw.is_empty());
+        let clamped = Config {
+            mind: MindConfig {
+                inject_max_chars: 50,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(clamped.mind.inject_max_chars, 500);
     }
 }
