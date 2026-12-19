@@ -106,7 +106,7 @@ fn kill_group(child: &mut std::process::Child) {
     if let Some(pid) = Some(child.id()) {
         // Negative PID targets the whole process group (created via process_group(0)).
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -277,5 +277,13 @@ mod tests {
         let out = run_shell(tmp.path(), "sleep 5", 1, false);
         assert!(out.timed_out);
         assert!(out.duration_ms < 4500);
+    }
+
+    #[test]
+    fn timeout_kills_background_grandchildren() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_shell(tmp.path(), "sleep 30 & sleep 30", 1, false);
+        assert!(out.timed_out);
+        assert!(out.duration_ms < 4500, "took {}ms", out.duration_ms);
     }
 }
