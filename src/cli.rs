@@ -947,6 +947,21 @@ fn mind_info_line(info: &Value) -> String {
     )
 }
 
+fn nearest_existing_writable(path: &Path) -> bool {
+    let mut cur = path.to_path_buf();
+    loop {
+        if cur.exists() {
+            return fs::metadata(&cur)
+                .map(|m| !m.permissions().readonly())
+                .unwrap_or(false);
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent.to_path_buf(),
+            _ => return false,
+        }
+    }
+}
+
 fn mind_home_summary() -> Option<String> {
     match mind::Mind::load_at(&harness_home().join("mind")) {
         Ok(m) => {
@@ -5410,19 +5425,30 @@ fn cmd_doctor(args: &[String]) -> i32 {
         "pass",
         &format!("{facts} fact(s), {sessions} session(s) on disk"),
     ));
-    match mind::Mind::load_at(&harness_home().join("mind")) {
+    let mind_dir = harness_home().join("mind");
+    let mind_writable = nearest_existing_writable(&mind_dir);
+    let mind_writable_label = if mind_writable {
+        "writable"
+    } else {
+        "not writable"
+    };
+    match mind::Mind::load_at(&mind_dir) {
         Ok(m) => {
             let st = m.stats();
             let gaps = st.by_kind.get("gap").copied().unwrap_or(0);
+            let status = if mind_writable { "pass" } else { "warn" };
             if cfg.mind.enabled {
                 checks.push(check_value(
                     "mind",
-                    "pass",
+                    status,
                     &format!(
-                        "enabled: {} node(s), {} gap(s), {} edge(s); inject={} (max {} chars); gap_capture={}; last sync={}",
+                        "enabled: {} node(s), {} gap(s), {} edge(s), {} skipped line(s); dir {} ({}); inject={} (max {} chars); gap_capture={}; last sync={}",
                         st.nodes,
                         gaps,
                         st.edges,
+                        st.skipped_lines,
+                        mind_dir.display(),
+                        mind_writable_label,
                         cfg.mind.inject,
                         cfg.mind.inject_max_chars,
                         cfg.mind.gap_capture,
@@ -5436,10 +5462,13 @@ fn cmd_doctor(args: &[String]) -> i32 {
             } else {
                 checks.push(check_value(
                     "mind",
-                    "pass",
+                    status,
                     &format!(
-                        "disabled (mind.enabled=false); {} node(s) on disk",
-                        st.nodes
+                        "disabled (mind.enabled=false); {} node(s), {} skipped line(s) on disk; dir {} ({})",
+                        st.nodes,
+                        st.skipped_lines,
+                        mind_dir.display(),
+                        mind_writable_label
                     ),
                 ));
             }
