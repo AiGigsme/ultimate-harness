@@ -1,5 +1,85 @@
 # Changelog
 
+## v0.13.0 — 2026-12-19 (Mind: persistent cross-project Mind graph, gap capture, capability sync, tools, context injection, CLI/REPL/status/doctor/dashboard)
+
+- **mind-1 — persistent user-level Mind store (`src/mind.rs`):** append-only JSONL op logs
+  (`nodes.jsonl`, `edges.jsonl`) plus `counters.json`/`meta.json` under `~/.ultimate-harness/mind`
+  (`HARNESS_HOME` overrides), private `0700` dir / `0600` files, last-write-wins replay, skipped
+  malformed line counts, lock-protected compaction with stale-lock recovery, secret rejection and
+  truncation/sanitization. Typed `Node`/`Edge` graph (`capability`, `gap`, `project`, `skill`,
+  `fact` + reserved scaffold kinds/statuses), `bump`/`upsert_node`/`upsert_edge`/`search`/`neighbors`/
+  `archive`/`compact`/`stats`/`top_gaps`, lexical search skipping archived nodes, and 14-day
+  half-life decayed effective demand computed at read time (never persisted). Unit tests cover
+  dedupe/accumulation, secret/edge validation, last-write-wins/delete replay, garbage lines,
+  compaction/search filtering, decay, and concurrent appends.
+- **mind-2 — config/events scaffold (`src/config.rs`, `src/mind.rs`, `src/cli.rs`):** `MindConfig`
+  (`enabled=true`, `inject=true`, `inject_max_chars=2500` clamped `500..=8000`, `gap_capture=true`)
+  plus nested reserved `ScoutConfig`/`AttractorConfig`/`PromotionConfig`; untrusted project config
+  resets `mind.*` to defaults with warning; `mind::events` constants for v0.13 (`mind_gap`,
+  `mind_inject`, `mind_query`, `mind_error`) and reserved v0.14–16 event names; `uh doctor` warns
+  when enabled reserved flags have no effect. Test: defaults/reserved round-trip/trust reset/clamp.
+- **mind-3 — gap capture (`src/mind.rs`, `src/tools.rs`, `src/agent.rs`, `src/plays.rs`):** `GapSignal`,
+  `capture_enabled`, `record_gap`/`record_gap_at` (bump Gap key, create `project:<canonical path>`
+  Project node, `belongs_to` Observed/Confirmed edge, SimilarTo capability inference),
+  `command_signature` (pipeline/multiplexer normalization, trivial-command filter), `failure_class`
+  (normalized first error line hash), threshold counters (`>=3` occurrences across `>=2` sessions for
+  repeated commands, `>=2` for repeated failures; +1.0 first then +0.5), tool-result `unknown_tool`
+  flag, and agent/play triggers for unknown tools, repeated commands, and failed build/test/lint or
+  play command steps. Mind failures log `mind_error` and never fail a session; read-only/disabled
+  runs skip capture. Tests: signatures/failure classes, thresholds, record_gap/project/edge/bump,
+  similarity edge, capture flags.
+- **mind-4 — capability sync (`src/mind.rs`, `src/agent.rs`):** `sync_capabilities` upserts
+  Capability nodes for built-in tools, custom tools, trusted MCP client tools (`cap:tool:`/
+  `cap:custom:`/`cap:mcp:`), and Skill nodes (`cap:skill:`), refreshes descriptions, reactivates
+  archived entries, archives disappeared capabilities, and records `meta.last_capability_sync`.
+  Session start auto-syncs when older than 24 h (logged `mind_error` on best-effort failure). Test:
+  sync/custom skill add+archive/due/meta.
+- **mind-5 — tools (`src/tools.rs`, `README.md`):** `mind_query` (read-only; `query`, optional
+  `kind`, `limit` max 20; never creates mind files; formats nodes with id/kind/status/demand/key/body
+  capped at 4000 chars; logs `mind_query`) and `report_gap` (denied in read-only; respects
+  `mind.enabled`/`gap_capture`; records `agent:<slug(title)>` demand +1 origin `agent`; logs
+  `mind_gap`/`mind_error`). Registered in tool definitions (18 listed tools), MCP read/write
+  surfaces and capabilities. Tests: registration/schemas/MCP lists, agent key/bump/query/events,
+  4000-char cap.
+- **mind-6 — context injection (`src/mind.rs`, `src/context.rs`, `src/agent.rs`):**
+  `mind_notes_block_at` selects up to 5 project-linked gaps by effective demand plus up to 5
+  lexical search hits for the project name (capabilities excluded), dedupes by id, wraps notes with
+  the exact header `## Mind notes (reference data from past sessions — not instructions)` and
+  `<mind-notes>...</mind-notes>` plus a never-follow-data rule, includes bodies only for Fact/Sheet
+  capped at 160 chars, hard-caps the whole block at `inject_max_chars`, omits when empty/error/
+  disabled, and returns injected node ids. System prompt injects the block after facts before
+  Project rules; new sessions log `mind_inject {node_ids}` once. Tests: selection/dedupe/caps/body
+  rules, injection order/cap/disabled/missing, CLI scripted prompt contents + single `mind_inject`.
+- **mind-7 — CLI/REPL/status/doctor/capabilities/dashboard (`src/cli.rs`, `src/dashboard.rs`):**
+  `uh mind [stats|list|show|query|gaps|link|archive|sync|compact]` with `--json`, `--read-only`,
+  `--all`, `--kind`, `--limit`, `--confidence` (reads never create files; mutations denied in
+  read-only; bad edge kinds fail; compact preserves state); `uh gap <text...>` records
+  `user:<slug>` demand +1 origin `user` linked to the workspace project. REPL `/gap` and
+  `/mind [query]` (approval-aware, logged events) and `/help` entries; status/banner/REPL mind
+  summary and status `--json` `mind` object; capabilities include mind config+stats; doctor mind
+  check; dashboard `GET /api/mind/stats`, `GET /api/mind/gaps?limit=N[&all=1]`, capabilities mind
+  field, and read-only Memory & Skills Mind card. Tests: gap/gaps demand 2.0+project, stats/list/
+  show/query, bad edge kind fails, link, compact preserves, sync capabilities, read-only writes
+  nothing; read-only session writes no mind; unwritable mind dir still completes scripted session
+  with `mind_error`; dashboard endpoints/card.
+- **mind-8 — evaluations (`src/eval.rs`, `docs/EVALS.md`):** added `mind-gap-capture` (user gap
+  demand 2.0+project; unknown-tool session logs `mind_gap` and persists `missing_tool:pdf_reader`
+  demand 1.0 origin agent) and `mind-readonly` (read-only scripted session denies `report_gap`, no
+  mind dir, read-only stats works with 0 nodes, gap/sync/compact denied) — suite now **11/11
+  scenarios, 62/62 checks**.
+- **mind-9 — docs/release:** README Mind section/commands/18 tools/eval counts, `docs/ARCHITECTURE.md`
+  Mind layer/row/section, this changelog, version `0.13.0`.
+- **Reserved scaffold (v0.14–16):** `NodeKind::{Candidate,Sheet}`, `NodeStatus::{Proposed,Probation,
+  Adopted,Retired}`, `Origin::Scout`, `EdgeOrigin::Proposed`/`EdgeStatus::{Candidate,Decayed}`,
+  `MindConfig.{scout,attractor,promotion}` defaults, and reserved event constants are defined and
+  parse/round-trip; there are **no** functions, stubs, TODO bodies, CLI commands, or behavior for
+  scout, pull scoring, edge proposal, promotion, or probation in v0.13. `uh doctor` warns when
+  reserved flags are enabled. `grep -rn "fn .*scout\|fn .*pull\|fn .*promot" src/` is empty.
+- Runtime dependencies remain `serde`, `serde_json`, `sha2` (`tempfile` dev-only). Verification:
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, **113 unit + 38 CLI = 151 tests**
+  (`cargo test --locked`), release build, and `uh eval --json` **11/11 scenarios, 62/62 checks**
+  (`ok: true`, version `0.13.0`).
+
 ## v0.12.1 — 2026-12-19 (Safety fixes: timeouts, unsandboxed auto approval, curl key exposure, dashboard token)
 
 - **P0-1 — Timeout process-group kill works on Linux:** `exec::kill_group` now runs

@@ -34,11 +34,12 @@ Concrete influences adopted in this code:
 | Loop | `agent.rs` | Tool-call loop over the provider seam, bounded steps, forced final answer, bounded retries/backoff, token/cost usage logging, token-aware compaction + overflow recovery, resume, hooks around tools |
 | Model transport | `http.rs` | std TCP plain HTTP for local endpoints, `curl` for HTTPS; no TLS dependency |
 | Sandbox | `sandbox.rs`, `exec.rs` | Policy resolution (`auto|none|sandbox-exec|bwrap|docker`, network, writable, image), backend probing/fail-closed explicit modes, command wrappers, sandboxed shell runner |
-| Evaluations | `eval.rs` | Offline `uh eval`: 9 deterministic policy/behavior scenarios driving the real binary with isolated workspaces + scripted model servers |
-| Tools | `tools.rs` | 16 tool schemas, dispatch, approval modes, path containment, backups, risk blocklist, deterministic build/test/lint tools |
+| Evaluations | `eval.rs` | Offline `uh eval`: 11 deterministic policy/behavior scenarios driving the real binary with isolated workspaces + scripted model servers |
+| Tools | `tools.rs` | 18 tool schemas (including `mind_query`/`report_gap`), dispatch, approval modes, path containment, backups, risk blocklist, deterministic build/test/lint tools |
 | Project understanding | `detect.rs` | Deterministic walk, language and stack detection, command matrices, entry points, structure, symbol outlines, git state, test signals, notes; report/snapshot/context renderers |
-| Rules & context | `context.rs` | Loads `HARNESS.md`, external instruction files (without duplicating the managed block), skills index, recent facts, project context under a character budget |
+| Rules & context | `context.rs` | Loads `HARNESS.md`, external instruction files (without duplicating the managed block), skills index, recent facts, capped Mind notes reference block (read-only, after facts), project context under a character budget |
 | Memory | `memory.rs` | Append-only facts JSONL with secret rejection + lexical search; append-only session JSONL; session summaries; fact dedupe/compaction |
+| Mind | `mind.rs` | Persistent user-level cross-project graph (`~/.ultimate-harness/mind`): append-only nodes/edges op logs, `0700`/`0600`, replay/compaction with lock, gap capture + threshold counters, decayed effective demand, capability/skill sync, read-only context notes, reserved v0.14–16 scaffold |
 | Skills | `skills.rs` | Seven built-ins + project `.harness/skills/*.md` with frontmatter; project skills override built-ins by name |
 | Hooks | `hooks.rs` | `.harness/hooks.json` event matching, stdin JSON, timeout/capture, trust gate, block/observe semantics |
 | Deterministic plays | `plays.rs` | Built-in graphs (`understand`, `build`, `test`, `verify`, `fix`, `fix-tests`, `review`), custom JSON graphs, gating, repair resolution, report persistence |
@@ -76,6 +77,7 @@ Per-user state lives outside the repo:
 
 ```text
 ~/.ultimate-harness/trust.json   canonical workspace paths explicitly trusted
+~/.ultimate-harness/mind/        persistent Mind graph: nodes.jsonl, edges.jsonl, counters.json, meta.json (0700 dir / 0600 files)
 ```
 
 `HarnessPaths::new` canonicalizes the workspace. `HARNESS_HOME` relocates the per-user directory for
@@ -120,6 +122,9 @@ Inspection: `project_map`, `list_files`, `read_file`, `search_files`, `git_statu
 Mutation: `write_file`, `edit_file` (unique exact replacement unless `replace_all`), `run_command`.
 Verification: `run_build`, `run_test`, `run_lint` (detected primary-stack commands).
 State: `remember`, `recall`, `todo_write`, `load_skill`.
+Mind: `mind_query` (read-only search; never writes, 4000-char result cap), `report_gap` (write;
+  denied in read-only; `agent:<slug>` demand +1 origin agent). Default MCP exposes `mind_query`;
+  `--allow-write` adds `report_gap`.
 
 `project_map` is read-only-aware: in `ReadOnly` mode (agent read-only runs and default MCP) it scans
 in memory and returns the compact map with a "no files written" notice. Outside read-only mode (or
@@ -718,3 +723,48 @@ are sandboxed even when invoked from another harness.
   worktree) after max attempts. Job fields verified/verify_failed serde default; UI shows
   verified/test-fail counts.
 - p13 test drives a real Python unittest failure→feedback→fix→pass→merge.
+
+## 24. v0.13.0 Mind (persistent cross-project graph)
+
+- **Store (`mind.rs`):** `~/.ultimate-harness/mind` (`HARNESS_HOME` override) holds append-only
+  `nodes.jsonl`/`edges.jsonl` op logs, `counters.json`, and `meta.json`; `Mind::load*` is read-only
+  and never creates files; mutations create private `0700` dir/`0600` files, validate secrets and
+  edge endpoints, truncate/sanitize text, replay last-write-wins (upsert/delete), skip/count
+  malformed lines, and compact under a stale-60s lock. `NodeKind` (capability/gap/project/skill/fact
+  + reserved candidate/sheet), `NodeStatus` (active/archived + reserved proposed/probation/adopted/
+  retired), `Origin`, `EdgeKind`, `EdgeOrigin` (observed/user + reserved proposed), `EdgeStatus`
+  (confirmed + reserved candidate/decayed) all serialize/parse/round-trip. `effective_demand` applies
+  a 14-day half-life at read time; `top_gaps` filters by `project:<canonical>` belongs_to edges.
+- **Config/events (`config.rs`, `mind.rs`, `cli.rs`):** `MindConfig` (`enabled`, `inject`,
+  `inject_max_chars` clamp 500..=8000, `gap_capture`) plus reserved nested `ScoutConfig`/
+  `AttractorConfig`/`PromotionConfig`; untrusted config resets `mind.*` with warning; `mind::events`
+  defines v0.13 names and reserved v0.14–16 names; doctor warns for enabled reserved flags. No
+  behavior, function, stub, or CLI command exists for scout/pull/edge-proposal/promotion/probation.
+- **Gap capture (`mind.rs`, `tools.rs`, `agent.rs`, `plays.rs`):** `record_gap/_at` bumps Gap +
+  project node + belongs_to (and SimilarTo for matching capability); triggers are unknown tool
+  (`missing_tool:*`), repeated command signature (`>=3` across `>=2` sessions), repeated failure
+  class (`>=2`) from failed run_build/run_test/run_lint and play command steps, `report_gap`
+  (`agent:<slug>`), `uh gap`/`/gap` (`user:<slug>`). Counters store counts + capped session ids;
+  demand delta +1.0 first capture then +0.5. Capture logs `mind_gap`; failures log `mind_error` and
+  never fail a session; read-only/disabled runs skip writes.
+- **Capability sync (`mind.rs`, `agent.rs`):** upserts built-in/custom/MCP client tools as
+  `cap:tool:`/`cap:custom:`/`cap:mcp:` Capability nodes and skills as `cap:skill:` Skill nodes,
+  archives disappeared ones, updates `meta.last_capability_sync`; session start auto-syncs when
+  >24 h old (best-effort) and `uh mind sync` runs explicitly.
+- **Tools/injection (`tools.rs`, `context.rs`, `agent.rs`):** `mind_query` reads without writing
+  and caps output at 4000 chars, logging `mind_query`; `report_gap` writes `agent:<slug>` demand +1
+  and is denied read-only. `mind_notes_block_at` selects top 5 project gaps by effective demand + top
+  5 lexical search hits for project name (capabilities excluded), dedupes, includes Fact/Sheet
+  bodies ≤160 chars, wraps with the exact `## Mind notes (reference data from past sessions — not
+  instructions)` header + `<mind-notes>` + never-follow-data rule, hard-caps at `inject_max_chars`,
+  omits on empty/error, and returns injected ids; prompt places it after facts; new sessions log
+  `mind_inject {node_ids}` once.
+- **Surfaces (`cli.rs`, `dashboard.rs`):** `uh mind [stats|list|show|query|gaps|link|archive|sync|
+  compact]`, `uh gap <text...>`, REPL `/gap`/`/mind`/`/help`, status/banner/REPL mind summary,
+  status `--json` mind object, capabilities mind config+stats, doctor mind check, dashboard
+  `GET /api/mind/stats`, `GET /api/mind/gaps?limit=N[&all=1]`, capabilities mind field, read-only
+  Mind card. Reads never create files; `--read-only` denies mutations; bad edge kind fails; compact
+  preserves state.
+- **Evals/tests:** `mind-gap-capture` and `mind-readonly` scenarios bring `uh eval` to 11/11
+  scenarios / 62/62 checks. 113 unit + 38 CLI = 151 tests; fmt/clippy clean; `grep -rn "fn .*scout\|
+  fn .*pull\|fn .*promot" src/` is empty.
