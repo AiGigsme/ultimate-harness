@@ -266,7 +266,7 @@ Linux (Unix-like, `sh`-based); Windows is not supported.
 | **Memory** | `HARNESS.md` rules + searchable facts (`.harness/memory/facts.jsonl`) + session event logs + todo lists + auto-generated project understanding; secret-looking facts rejected |
 | **Rules** | Editable `HARNESS.md`, existing `AGENTS.md`/`CLAUDE.md`/`.cursorrules` preserved and loaded, built-in operating rules, approval gates |
 | **Context** | Compact project snapshot, skills index, recent facts, rules bundle, active todo state; budget-based compaction drops oldest whole turns and logs it |
-| **Tools & sandbox** | 16 tools: project map, list/read/search, write/edit with backups, shell command, build/test/lint, git status/diff, remember/recall, todo, skill loader. Paths contained; symlinks refused for writes; destructive patterns denied |
+| **Tools & sandbox** | 18 tools: project map, list/read/search, write/edit with backups, shell command, build/test/lint, git status/diff, remember/recall, todo, skill loader, mind query/report gap. Paths contained; symlinks refused for writes; destructive patterns denied |
 | **Skills** | Built-in procedures plus project `.harness/skills/*.md`; model loads only what it needs via `load_skill` |
 | **Hooks** | `.harness/hooks.json` for `session_start`, `session_end`, `pre_tool`, `post_tool`, `post_edit`, `pre_build`, `post_build`; stdin JSON + env vars; trusted workspaces only |
 | **Deterministic plays** | Step graphs with `command`, `agent`, `scan`, `note`; gating via `needs`, `when_failed`, `optional`; the model is skipped unless a check actually fails |

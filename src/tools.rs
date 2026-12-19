@@ -20,7 +20,7 @@ use crate::skills;
 use crate::ui;
 use crate::util::{
     head_tail_chars, rel_display, resolve_existing_dir, resolve_existing_file, resolve_for_write,
-    run_git, sha256_hex, tail_chars, truncate_chars, write_atomic,
+    run_git, sha256_hex, slugify, tail_chars, truncate_chars, write_atomic,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,6 +643,29 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
         ),
         def(
+            "mind_query",
+            "Search the persistent user-level Mind graph (capabilities, skills, gaps, project notes) for relevant nodes. Read-only: never writes to the Mind.",
+            obj(
+                json!({
+                    "query": {"type": "string", "description": "Search terms (empty returns highest-demand/recent nodes)"},
+                    "kind": {"type": "string", "enum": ["capability", "gap", "candidate", "sheet", "project", "skill", "fact"], "description": "Optional node kind filter"},
+                    "limit": {"type": "integer", "description": "Maximum nodes to return (default 8, max 20)"}
+                }),
+                &["query"],
+            ),
+        ),
+        def(
+            "report_gap",
+            "Record a missing capability, tool, or repeated workflow gap in the persistent user-level Mind graph. Denied in read-only mode.",
+            obj(
+                json!({
+                    "title": {"type": "string", "description": "Short description of the missing capability or workflow gap"},
+                    "body": {"type": "string", "description": "Optional details: what was tried and why it fell short"}
+                }),
+                &["title"],
+            ),
+        ),
+        def(
             "delegate",
             "Delegate a self-contained coding task to a child agent session in an isolated git worktree/branch. Uses the configured hierarchy worker model by default (if set), otherwise inherits the parent model. Returns evidence and changed files without modifying the parent workspace; merge later with `uh tasks merge <id>`.",
             obj(
@@ -668,11 +691,12 @@ pub fn mcp_read_tools() -> Vec<&'static str> {
         "git_diff",
         "recall",
         "load_skill",
+        "mind_query",
     ]
 }
 
 pub fn mcp_write_tools() -> Vec<&'static str> {
-    vec!["write_file", "edit_file", "remember"]
+    vec!["write_file", "edit_file", "remember", "report_gap"]
 }
 
 pub fn mcp_exec_tools() -> Vec<&'static str> {
@@ -1561,6 +1585,194 @@ fn handle_load_skill(ctx: &ToolContext, args: &Value) -> ToolResult {
     }
 }
 
+const MIND_QUERY_MAX_CHARS: usize = 4000;
+
+fn handle_mind_query(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let dir = crate::util::harness_home().join("mind");
+    handle_mind_query_in(ctx, args, &dir)
+}
+
+fn handle_mind_query_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResult {
+    let query = match require_str(args, "query") {
+        Ok(q) => q.trim(),
+        Err(e) => return ToolResult::err(e),
+    };
+    let kind = match opt_str(args, "kind")
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        Some(raw) => match crate::mind::NodeKind::parse(raw) {
+            Some(k) => Some(k),
+            None => {
+                return ToolResult::err(format!(
+                    "unknown mind node kind `{raw}` (expected capability, gap, project, skill, fact, candidate, or sheet)"
+                ));
+            }
+        },
+        None => None,
+    };
+    let limit = opt_usize(args, "limit").unwrap_or(8).clamp(1, 20);
+    let mind = match crate::mind::Mind::load_at(dir) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = memory::log_event(
+                &ctx.paths,
+                &ctx.session_id,
+                json!({
+                    "type": crate::mind::events::MIND_QUERY,
+                    "query": query,
+                    "error": e,
+                }),
+            );
+            let _ = memory::log_event(
+                &ctx.paths,
+                &ctx.session_id,
+                json!({
+                    "type": crate::mind::events::MIND_ERROR,
+                    "op": "mind_query",
+                    "error": e,
+                }),
+            );
+            return ToolResult::err(format!("mind_query failed: {e}"));
+        }
+    };
+    let nodes = mind.search(query, kind, limit);
+    let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let _ = memory::log_event(
+        &ctx.paths,
+        &ctx.session_id,
+        json!({
+            "type": crate::mind::events::MIND_QUERY,
+            "query": query,
+            "kind": kind.map(|k| k.label()),
+            "limit": limit,
+            "result_count": nodes.len(),
+            "node_ids": node_ids,
+        }),
+    );
+    if nodes.is_empty() {
+        let msg = if mind.all_nodes().is_empty() {
+            "Mind is empty: no capabilities, skills, or gaps recorded yet.".to_string()
+        } else if query.is_empty() {
+            "No mind nodes matched.".to_string()
+        } else {
+            format!("No matching mind nodes for `{query}`.")
+        };
+        return ToolResult::ok(cap_chars(&msg, MIND_QUERY_MAX_CHARS));
+    }
+    let now = crate::util::unix_millis();
+    let mut out = if query.is_empty() {
+        format!("Mind nodes ({} shown):\n", nodes.len())
+    } else {
+        format!("Mind query `{query}` ({} result(s)):\n", nodes.len())
+    };
+    for n in nodes {
+        let eff = crate::mind::effective_demand(n, now);
+        out.push_str(&format!(
+            "- [{}:{}] {} (id {}, demand {:.2})\n",
+            n.kind.label(),
+            n.status.label(),
+            truncate_chars(n.title.trim(), 160),
+            n.id,
+            eff
+        ));
+        if let Some(k) = &n.key {
+            out.push_str(&format!("  key: {k}\n"));
+        }
+        let body: String = n.body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !body.is_empty() {
+            out.push_str(&format!("  {}\n", truncate_chars(&body, 240)));
+        }
+    }
+    ToolResult::ok(cap_chars(&out, MIND_QUERY_MAX_CHARS))
+}
+
+fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn handle_report_gap(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let dir = crate::util::harness_home().join("mind");
+    handle_report_gap_in(ctx, args, &dir)
+}
+
+fn handle_report_gap_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResult {
+    if ctx.approval == ApprovalMode::ReadOnly {
+        return ToolResult::err("report_gap is disabled in read-only mode");
+    }
+    let trusted = crate::config::is_trusted(ctx.root());
+    let (cfg, _) = ctx.paths.load_config().effective_for_trust(trusted);
+    if !cfg.mind.enabled || !cfg.mind.gap_capture {
+        return ToolResult::err(
+            "Mind gap capture is disabled (mind.enabled or mind.gap_capture is false)",
+        );
+    }
+    let raw_title = match require_str(args, "title") {
+        Ok(t) => t.trim(),
+        Err(e) => return ToolResult::err(e),
+    };
+    if raw_title.is_empty() {
+        return ToolResult::err("`title` must not be empty");
+    }
+    let title = truncate_chars(raw_title, crate::mind::TITLE_LIMIT);
+    let body = opt_str(args, "body")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| truncate_chars(b, 2000))
+        .unwrap_or_else(|| format!("Reported by agent: {title}"));
+    let slug = slugify(&title);
+    let slug = if slug.is_empty() {
+        "gap".to_string()
+    } else {
+        slug
+    };
+    let key = format!("agent:{slug}");
+    let signal = crate::mind::GapSignal {
+        key: key.clone(),
+        title: format!("Gap: {title}"),
+        body,
+        demand: 1.0,
+        origin: crate::mind::Origin::Agent,
+    };
+    match crate::mind::record_gap_at(dir, signal, ctx.root(), Some(&ctx.session_id)) {
+        Ok(node) => {
+            let effective = crate::mind::effective_demand(&node, crate::util::unix_millis());
+            let _ = memory::log_event(
+                &ctx.paths,
+                &ctx.session_id,
+                json!({
+                    "type": crate::mind::events::MIND_GAP,
+                    "key": node.key,
+                    "node_id": node.id,
+                    "demand_delta": 1.0,
+                    "effective_demand": effective,
+                }),
+            );
+            ToolResult::ok(format!(
+                "Recorded gap `{title}` ({}) — key `{key}`, demand +1 (effective {:.2}).",
+                node.id, effective
+            ))
+        }
+        Err(e) => {
+            let _ = memory::log_event(
+                &ctx.paths,
+                &ctx.session_id,
+                json!({
+                    "type": crate::mind::events::MIND_ERROR,
+                    "op": "report_gap",
+                    "error": e,
+                }),
+            );
+            ToolResult::err(format!("report_gap failed: {e}"))
+        }
+    }
+}
+
 /// Execute one tool call. Never panics; all failures return a ToolResult error.
 pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
     let empty = json!({});
@@ -1600,6 +1812,8 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
         "recall" => handle_recall(ctx, args),
         "todo_write" => handle_todo_write(ctx, args),
         "load_skill" => handle_load_skill(ctx, args),
+        "mind_query" => handle_mind_query(ctx, args),
+        "report_gap" => handle_report_gap(ctx, args),
         other if other.starts_with("custom_") => handle_custom_tool(ctx, other, args),
         other => ToolResult::err(format!("Unknown tool `{other}`")).mark_unknown_tool(),
     }
@@ -2073,5 +2287,158 @@ mod approval_guard_tests {
         assert!(unattended_unsandboxed_error(SandboxMode::Auto, SandboxMode::Bwrap).is_ok());
         assert!(unattended_unsandboxed_error(SandboxMode::Auto, SandboxMode::SandboxExec).is_ok());
         assert!(unattended_unsandboxed_error(SandboxMode::None, SandboxMode::None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mind_tool_tests {
+    use super::*;
+    use crate::init;
+
+    fn setup(approval: ApprovalMode) -> (tempfile::TempDir, ToolContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        let ctx = ToolContext {
+            paths,
+            approval,
+            trusted: false,
+            session_id: "mind-tool-test".into(),
+            sandbox: ResolvedSandbox::unsandboxed(),
+        };
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn mind_tools_registered_schemas_and_mcp_lists() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 19);
+        assert!(defs.iter().any(|d| d.name == "mind_query"));
+        assert!(defs.iter().any(|d| d.name == "report_gap"));
+        assert!(mcp_read_tools().contains(&"mind_query"));
+        assert!(mcp_write_tools().contains(&"report_gap"));
+        assert!(!mcp_read_tools().contains(&"report_gap"));
+        let r = execute_tool(
+            &ToolContext {
+                paths: HarnessPaths::new(Path::new(".")),
+                approval: ApprovalMode::ReadOnly,
+                trusted: false,
+                session_id: "s".into(),
+                sandbox: ResolvedSandbox::unsandboxed(),
+            },
+            "report_gap",
+            &json!({"title": "x"}),
+        );
+        assert!(r.is_error);
+        assert!(r.content.contains("read-only"));
+    }
+
+    #[test]
+    fn report_gap_records_agent_key_and_query_reads_it() {
+        let (tmp, ctx) = setup(ApprovalMode::Auto);
+        let mind_home = tmp.path().join("mindtest");
+        let dir = mind_home.join("mind");
+        // read-only is denied and writes nothing
+        let ro = ToolContext {
+            approval: ApprovalMode::ReadOnly,
+            ..ctx.clone()
+        };
+        let r = handle_report_gap_in(
+            &ro,
+            &json!({"title": "Need a PDF reader", "body": "No tool can parse PDFs"}),
+            &dir,
+        );
+        assert!(r.is_error);
+        assert!(r.content.contains("read-only"));
+        assert!(!dir.exists());
+
+        let r = handle_report_gap_in(
+            &ctx,
+            &json!({"title": "Need a PDF reader", "body": "No tool can parse PDFs"}),
+            &dir,
+        );
+        assert!(!r.is_error, "{}", r.content);
+        let r2 = handle_report_gap_in(&ctx, &json!({"title": "Need a PDF reader"}), &dir);
+        assert!(!r2.is_error, "{}", r2.content);
+        let mind = crate::mind::Mind::load_at(&dir).unwrap();
+        let node = mind
+            .find_by_key(crate::mind::NodeKind::Gap, "agent:need-a-pdf-reader")
+            .unwrap();
+        assert_eq!(node.demand, 2.0);
+        assert_eq!(node.occurrences, 2);
+        assert_eq!(node.source.origin, crate::mind::Origin::Agent);
+
+        // query works in read-only mode and writes nothing to the mind
+        let r = handle_mind_query_in(&ro, &json!({"query": "PDF"}), &dir);
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("Need a PDF reader"));
+        assert!(r.content.contains(&node.id));
+        assert!(r.content.chars().count() <= 4000);
+        let r = handle_mind_query_in(&ro, &json!({"query": "pdf", "kind": "bogus"}), &dir);
+        assert!(r.is_error);
+        let empty_dir = tmp.path().join("no-mind");
+        let r = handle_mind_query_in(&ro, &json!({"query": "pdf"}), &empty_dir);
+        assert!(!r.is_error);
+        assert!(r.content.contains("empty"));
+        assert!(!empty_dir.exists());
+
+        // session log records mind_query + mind_gap events
+        let events = memory::read_session_events(&ctx.paths, &ctx.session_id);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.get("type").and_then(|v| v.as_str()) == Some("mind_query"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.get("type").and_then(|v| v.as_str()) == Some("mind_gap"))
+        );
+    }
+
+    #[test]
+    fn mind_query_output_is_capped_at_4000_chars() {
+        let (tmp, ctx) = setup(ApprovalMode::ReadOnly);
+        let dir = tmp.path().join("capmind");
+        for i in 0..12 {
+            let r = handle_report_gap_in(
+                &ctx,
+                &json!({
+                    "title": format!("Huge gap number {i}"),
+                    "body": "lorem ipsum ".repeat(400)
+                }),
+                &dir,
+            );
+            // context is read-only, so report_gap must fail; seed directly instead.
+            assert!(r.is_error);
+        }
+        let mut mind = crate::mind::Mind::load_at(&dir).unwrap();
+        for i in 0..12 {
+            let now = crate::util::utc_now_iso();
+            let node = crate::mind::Node {
+                id: String::new(),
+                kind: crate::mind::NodeKind::Gap,
+                key: Some(format!("agent:bulk-{i}")),
+                title: format!("Bulk gap {i}"),
+                body: "word ".repeat(500),
+                tags: vec![],
+                source: crate::mind::Source::default(),
+                status: crate::mind::NodeStatus::Active,
+                demand: 1.0,
+                pull: 0.0,
+                license: None,
+                url: None,
+                occurrences: 1,
+                sessions: vec![],
+                created: now.clone(),
+                updated: now.clone(),
+                last_reinforced: now,
+            };
+            mind.upsert_node(node).unwrap();
+        }
+        let r = handle_mind_query_in(&ctx, &json!({"query": "bulk", "limit": 20}), &dir);
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.chars().count() <= 4000);
     }
 }
