@@ -463,14 +463,20 @@ uh dashboard
   targets. Chat with the director model or click **Analyze & Design Plan** to produce a structured
   JSON plan (`project_name`, summary, stack, tasks) using selected targets as context. **New plan /
   clear** resets conversation/plan/job while keeping selections.
-- **Constructor:** shows the plan tasks with live statuses and destination (default
+- **Constructor (Manager loop):** shows the plan tasks with live statuses and destination (default
   `~/uh-constructs/<project_name>`; existing non-empty paths are refused). **Start Construction**
-  creates a fresh git repo, runs plan tasks through the **worker** model in `campaign` worktrees
-  (concurrency 2, auto-init/commit), auto-merges clean branches with the merge gate, and streams
-  log/progress. Plans/results live in `~/.ultimate-harness/orchestrator.json` (never project files).
-  The director/worker hierarchy only applies when the dashboard workspace is trusted
-  (`uh trust` / developer profile); in a locked workspace both routes fall back to your saved user
-  model selection. If a worker merge conflicts, its worktree is kept and logged for review.
+  creates a fresh git repo and runs a **Manager** that executes plan tasks **one at a time**:
+  before each task the Manager asks the **director** model for a short direction from the
+  Orchestrator plan, completed task summaries, existing project files and previous failure feedback;
+  the **worker** model executes that single task in an isolated worktree; Manager verifies the task
+  actually committed files, merges clean work into the project before moving to the next task, and
+  retries no-change/failed tasks once with corrective feedback (max 2 attempts). Still-empty tasks
+  are marked `no_changes`; failed ones `failed`; job ends `done`, `partial`, or `failed` honestly.
+  Progress (`step X/Y (current task)`, Manager direction/retry/merged log) streams live. Plans/results
+  live in `~/.ultimate-harness/orchestrator.json` (never project files). The director/worker
+  hierarchy only applies when the dashboard workspace is trusted (`uh trust` / developer profile);
+  in a locked workspace both routes fall back to your saved user model selection. Merge conflicts
+  keep the worktree and are logged for review.
 - **Sandbox:** shows active backend/availability/workspace plus resource cards (director/worker model
   connection dots, custom tools, skills, MCP servers, hooks, stored key providers). Controls:
   **Safe testing** (plan/read-only, no sandbox network, no build network) and **Real work**
@@ -481,7 +487,7 @@ uh dashboard
   `POST /api/orchestrator/chat`, `POST /api/orchestrator/plan`, `POST /api/orchestrator/reset`,
   `POST /api/constructor/start`, `GET /api/sandbox`, `POST /api/sandbox/preset`.
 
-## Sandboxed command execution## Sandboxed command execution
+## Sandboxed command execution
 
 ```json
 "sandbox": { "mode": "auto", "network": false, "writable": ["."], "image": "ubuntu:24.04" }
@@ -741,6 +747,10 @@ Evaluations and benchmark adapter notes are in [`docs/EVALS.md`](docs/EVALS.md).
 action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
+
+v0.11.0 adds a Constructor **Manager** that executes plan tasks one at a time (director gives
+direction per step from the plan/context, worker executes, Manager verifies commits and merges,
+retries no-change/failed tasks with feedback) instead of batching all tasks at workers at once.
 
 Published at `https://github.com/AiGigsme/ultimate-harness` with CI run 50447326646 green on
 Ubuntu + macOS and release `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.10.0`

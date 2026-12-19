@@ -88,6 +88,12 @@ pub struct ConstructorJob {
     pub failed: usize,
     #[serde(default)]
     pub empty: usize,
+    #[serde(default)]
+    pub step: usize,
+    #[serde(default)]
+    pub total_tasks: usize,
+    #[serde(default)]
+    pub current_task: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -601,175 +607,391 @@ fn log_job(state: &Arc<Mutex<ControlState>>, line: impl Into<String>) {
     }
 }
 
-fn run_constructor_job(state: Arc<Mutex<ControlState>>, dest: PathBuf, plan: Plan, route: Route) {
-    let task_texts: Vec<String> = plan
-        .tasks
-        .iter()
-        .map(|t| {
-            format!(
-                "Task: {}\n{}\nYou must actually create or edit the required files in this workspace using the write_file/edit_file tools, run relevant checks when possible, and finish with a concise summary of the files changed. Do not only describe a plan.",
-                t.title, t.description
-            )
+fn project_snapshot(dest: &Path) -> String {
+    let mut names: Vec<String> = fs::read_dir(dest)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if n == ".git" || n == ".harness" || n == "AGENTS.md" || n == "HARNESS.md" {
+                        None
+                    } else {
+                        Some(n)
+                    }
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
+    names.sort();
+    names.truncate(40);
+    if names.is_empty() {
+        "(no project files yet)".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn parse_manager_instruction(text: &str) -> Option<String> {
+    let cleaned = text
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    if let (Some(a), Some(b)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if b >= a {
+            if let Ok(v) = serde_json::from_str::<Value>(&cleaned[a..=b]) {
+                if let Some(ins) = v.get("instruction").and_then(|x| x.as_str()) {
+                    let ins = ins.trim();
+                    if !ins.is_empty() {
+                        return Some(truncate_chars(ins, 700));
+                    }
+                }
+            }
+        }
+    }
+    if cleaned.is_empty() || cleaned.starts_with("```") {
+        None
+    } else {
+        Some(truncate_chars(cleaned, 700))
+    }
+}
+
+fn manager_direction(
+    director: Option<&Route>,
+    dest: &Path,
+    plan: &Plan,
+    completed: &[String],
+    task_index: usize,
+    attempt: usize,
+    last_feedback: Option<&str>,
+) -> Option<String> {
+    let route = director?;
+    let task = plan.tasks.get(task_index)?;
+    let system = "You are the Constructor Manager inside Ultimate Harness. A director created a plan; a worker model executes ONE task at a time. Give short, concrete direction for the worker for the current task, using the plan, existing project files, previous completed tasks, and any failure feedback. Return ONLY JSON: {\"instruction\":\"...\"}. Keep it under 120 words and require real file creation/editing via write_file/edit_file.";
+    let user = format!(
+        "Plan: {}\nGoal: {}\nSummary: {}\nStack: {}\n\nCurrent task {}/{}: {}\nDescription: {}\n\nExisting project files: {}\n\nCompleted tasks:\n{}\n\nAttempt: {}\nPrevious feedback: {}\nReturn JSON with instruction for this attempt.",
+        plan.project_name,
+        plan.goal,
+        plan.summary,
+        plan.stack.join(", "),
+        task_index + 1,
+        plan.tasks.len(),
+        task.title,
+        task.description,
+        project_snapshot(dest),
+        if completed.is_empty() {
+            "(none yet)".to_string()
+        } else {
+            completed.join("\n")
+        },
+        attempt,
+        last_feedback.unwrap_or("(none)")
+    );
+    match simple_complete(route, system, &[], &user, 500) {
+        Ok(comp) => parse_manager_instruction(&comp.text),
+        Err(_) => None,
+    }
+}
+
+fn set_constructor_progress(
+    state: &Arc<Mutex<ControlState>>,
+    step: usize,
+    total: usize,
+    current: &str,
+) {
+    if let Ok(mut st) = state.lock() {
+        if let Some(job) = st.constructor.as_mut() {
+            job.step = step;
+            job.total_tasks = total;
+            job.current_task = current.to_string();
+            job.updated_at = utc_now_iso();
+        }
+        persist_locked(&st);
+    }
+}
+
+fn set_plan_task(
+    state: &Arc<Mutex<ControlState>>,
+    index: usize,
+    status: &str,
+    note: &str,
+    campaign_task_id: &str,
+) {
+    if let Ok(mut st) = state.lock() {
+        if let Some(p) = st.plan.as_mut() {
+            if let Some(pt) = p.tasks.get_mut(index) {
+                pt.status = status.to_string();
+                pt.note = note.to_string();
+                if !campaign_task_id.is_empty() {
+                    pt.campaign_task_id = campaign_task_id.to_string();
+                }
+            }
+        }
+        persist_locked(&st);
+    }
+}
+
+fn run_constructor_job(
+    state: Arc<Mutex<ControlState>>,
+    dest: PathBuf,
+    plan: Plan,
+    route: Route,
+    director: Option<Route>,
+) {
+    let total = plan.tasks.len();
     log_job(
         &state,
         format!(
-            "Starting {} task(s) with {} in {}",
-            task_texts.len(),
+            "Manager starting {total} task(s) sequentially with worker {} (director: {}) in {}",
             route.info.label,
+            director
+                .as_ref()
+                .map(|r| r.info.label.as_str())
+                .unwrap_or("none"),
             dest.display()
         ),
     );
+    set_constructor_progress(&state, 0, total, "");
+    let paths = HarnessPaths::new(&dest);
     let cfg = Config::default();
-    let opts = CampaignOptions {
-        model: Some(route.info.model.clone()),
-        provider: Some(route.info.provider.clone()),
-        role: None,
-        base_url: Some(route.info.base_url.clone()),
-        max_steps: 8,
-        concurrency: 2,
-        sandbox_mode: None,
-        sandbox_network: None,
-    };
-    let outcome = campaign::run_campaign(&dest, &cfg, &task_texts, &opts);
-    match outcome {
-        Err(e) => {
-            log_job(&state, format!("Constructor failed: {e}"));
-            if let Ok(mut st) = state.lock() {
-                if let Some(job) = st.constructor.as_mut() {
-                    job.status = "failed".to_string();
-                    job.updated_at = utc_now_iso();
+    let mut merged = 0usize;
+    let mut failed = 0usize;
+    let mut empty = 0usize;
+    let mut completed: Vec<String> = Vec::new();
+
+    for (i, task) in plan.tasks.iter().enumerate() {
+        set_constructor_progress(&state, i + 1, total, &task.title);
+        set_plan_task(&state, i, "running", "", "");
+        let mut final_status = "failed".to_string();
+        let mut final_note = String::new();
+        let mut campaign_task_id = String::new();
+        let mut last_feedback: Option<String> = None;
+        let mut attempts = 0usize;
+        let max_attempts = 2usize;
+
+        while attempts < max_attempts {
+            attempts += 1;
+            let direction = manager_direction(
+                director.as_ref(),
+                &dest,
+                &plan,
+                &completed,
+                i,
+                attempts,
+                last_feedback.as_deref(),
+            )
+            .unwrap_or_default();
+            if !direction.is_empty() {
+                log_job(
+                    &state,
+                    format!(
+                        "Manager [task {}/{} attempt {}] {}: {}",
+                        i + 1,
+                        total,
+                        attempts,
+                        task.title,
+                        truncate_chars(direction.replace('\n', " ").as_str(), 220)
+                    ),
+                );
+            } else {
+                log_job(
+                    &state,
+                    format!(
+                        "Manager [task {}/{} attempt {}] {}: running worker with plan direction",
+                        i + 1,
+                        total,
+                        attempts,
+                        task.title
+                    ),
+                );
+            }
+            let brief = format!(
+                "Task: {}\n{}\n\nPlan: {} — {}\nGoal: {}\nStack: {}\nExisting project files: {}\nCompleted tasks so far:\n{}\nManager direction: {}\nFeedback from previous attempt: {}\n\nYou must actually create or edit the required files in this workspace using the write_file/edit_file tools, run relevant checks when possible, and finish with a concise summary of the files changed. Do not only describe a plan.",
+                task.title,
+                task.description,
+                plan.project_name,
+                plan.summary,
+                plan.goal,
+                plan.stack.join(", "),
+                project_snapshot(&dest),
+                if completed.is_empty() {
+                    "(none yet)".to_string()
+                } else {
+                    completed.join("\n")
+                },
+                if direction.is_empty() {
+                    "(none — follow the plan task)"
+                } else {
+                    direction.as_str()
+                },
+                last_feedback.as_deref().unwrap_or("(none)")
+            );
+            let opts = CampaignOptions {
+                model: Some(route.info.model.clone()),
+                provider: Some(route.info.provider.clone()),
+                role: None,
+                base_url: Some(route.info.base_url.clone()),
+                max_steps: 10,
+                concurrency: 1,
+                sandbox_mode: None,
+                sandbox_network: None,
+            };
+            let outcome = campaign::run_campaign(&dest, &cfg, &[brief], &opts);
+            match outcome {
+                Err(e) => {
+                    let msg = format!("Attempt {attempts} failed to run: {e}");
+                    log_job(&state, msg.clone());
+                    last_feedback = Some(msg.clone());
+                    final_status = "failed".to_string();
+                    final_note = msg;
                 }
-                if let Some(p) = st.plan.as_mut() {
-                    for t in p.tasks.iter_mut() {
-                        if t.status != "done" {
-                            t.status = "failed".to_string();
-                            if t.note.is_empty() {
-                                t.note = format!("constructor failed: {e}");
+                Ok(out) => {
+                    let Some(ct) = out.tasks.first() else {
+                        last_feedback = Some("worker produced no task record".to_string());
+                        continue;
+                    };
+                    campaign_task_id = ct.id.clone();
+                    let summary = truncate_chars(ct.result.trim(), 500);
+                    if ct.status == "done" {
+                        let ahead = tasks::git(
+                            &dest,
+                            &["rev-list", "--count", &format!("HEAD..{}", ct.branch)],
+                        )
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                        if ahead == 0 {
+                            // Worker finished but committed nothing: clean up and retry.
+                            if !ct.worktree.is_empty() {
+                                let _ = tasks::git(
+                                    &dest,
+                                    &["worktree", "remove", "--force", &ct.worktree],
+                                );
+                                let _ = tasks::git(&dest, &["worktree", "prune"]);
+                            }
+                            if !ct.branch.is_empty() {
+                                let _ = tasks::git(&dest, &["branch", "-D", &ct.branch]);
+                            }
+                            let feedback = format!(
+                                "Attempt {attempts} made NO committed file changes. Do not only describe or plan; use write_file/edit_file to create the files now."
+                            );
+                            log_job(
+                                &state,
+                                format!(
+                                    "No changes from {} (attempt {attempts}) — {}",
+                                    ct.id, feedback
+                                ),
+                            );
+                            last_feedback = Some(feedback);
+                            if attempts >= max_attempts {
+                                final_status = "no_changes".to_string();
+                                final_note = format!(
+                                    "worker produced no committed file changes after {attempts} attempt(s) — needs follow-up. {}",
+                                    summary
+                                );
+                                empty += 1;
+                            }
+                        } else {
+                            match tasks::merge_task(&dest, &paths, &ct.id) {
+                                Ok(_) => {
+                                    merged += 1;
+                                    final_status = "done".to_string();
+                                    final_note = format!(
+                                        "merged into {} project; {}",
+                                        dest.display(),
+                                        summary
+                                    );
+                                    completed
+                                        .push(format!("- {} → {} (merged)", task.title, summary));
+                                    log_job(
+                                        &state,
+                                        format!(
+                                            "Merged task {}: {} (step {}/{})",
+                                            ct.id,
+                                            task.title,
+                                            i + 1,
+                                            total
+                                        ),
+                                    );
+                                    break;
+                                }
+                                Err(e) => {
+                                    let msg = format!("merge failed for {}: {e}", ct.id);
+                                    log_job(&state, msg.clone());
+                                    final_status = "failed".to_string();
+                                    final_note = format!("{summary} | {msg}");
+                                    failed += 1;
+                                    break;
+                                }
                             }
                         }
-                    }
-                }
-                persist_locked(&st);
-            }
-        }
-        Ok(out) => {
-            let paths = HarnessPaths::new(&dest);
-            let mut merged = 0usize;
-            let mut failed = 0usize;
-            let mut empty = 0usize;
-            for (i, task) in out.tasks.iter().enumerate() {
-                let mut final_status = task.status.clone();
-                let mut final_note = if task.result.trim().is_empty() {
-                    task.note.clone()
-                } else {
-                    truncate_chars(task.result.trim(), 600)
-                };
-                let campaign_task_id = task.id.clone();
-                if task.status == "done" {
-                    let ahead = tasks::git(
-                        &dest,
-                        &["rev-list", "--count", &format!("HEAD..{}", task.branch)],
-                    )
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                    if ahead == 0 {
-                        // Worker finished but committed nothing: do not pretend this merged.
-                        empty += 1;
-                        final_status = "no_changes".to_string();
-                        final_note = format!(
-                            "worker produced no committed file changes — needs retry/follow-up. {}",
-                            final_note
-                        );
-                        let msg = format!(
-                            "No changes from {} ({}); worktree/branch cleaned up",
-                            task.id, task.title
-                        );
-                        if !task.worktree.is_empty() {
-                            let _ = tasks::git(
-                                &dest,
-                                &["worktree", "remove", "--force", &task.worktree],
-                            );
+                    } else {
+                        // Worker failed: clean its worktree/branch before retry.
+                        if !ct.worktree.is_empty() && Path::new(&ct.worktree).is_dir() {
+                            let _ =
+                                tasks::git(&dest, &["worktree", "remove", "--force", &ct.worktree]);
                             let _ = tasks::git(&dest, &["worktree", "prune"]);
                         }
-                        if !task.branch.is_empty() {
-                            let _ = tasks::git(&dest, &["branch", "-D", &task.branch]);
+                        if !ct.branch.is_empty() {
+                            let _ = tasks::git(&dest, &["branch", "-D", &ct.branch]);
                         }
-                        log_job(&state, msg);
-                    } else {
-                        match tasks::merge_task(&dest, &paths, &task.id) {
-                            Ok(_) => {
-                                merged += 1;
-                                final_note = format!(
-                                    "merged into {} project; {}",
-                                    dest.display(),
-                                    final_note
-                                );
-                                log_job(&state, format!("Merged task {}: {}", task.id, task.title));
-                            }
-                            Err(e) => {
-                                let msg = format!("merge failed for {}: {e}", task.id);
-                                failed += 1;
-                                log_job(&state, msg.clone());
-                                final_note = format!("{final_note} | {msg}");
-                            }
+                        let feedback = format!(
+                            "Attempt {attempts} failed ({}): {}. Fix the issue and complete the task files.",
+                            ct.status, ct.note
+                        );
+                        log_job(&state, feedback.clone());
+                        last_feedback = Some(feedback);
+                        if attempts >= max_attempts {
+                            final_status = "failed".to_string();
+                            final_note =
+                                format!("worker failed after {attempts} attempt(s): {}", summary);
+                            failed += 1;
                         }
                     }
-                } else {
-                    failed += 1;
-                    log_job(
-                        &state,
-                        format!("Worker task {} {}: {}", task.id, task.status, task.note),
-                    );
                 }
-                if let Ok(mut st) = state.lock() {
-                    if let Some(job) = st.constructor.as_mut() {
-                        job.merged = merged;
-                        job.failed = failed;
-                        job.empty = empty;
-                        job.updated_at = utc_now_iso();
-                    }
-                    if let Some(p) = st.plan.as_mut() {
-                        if let Some(pt) = p.tasks.get_mut(i) {
-                            pt.status = final_status;
-                            pt.note = final_note;
-                            pt.campaign_task_id = campaign_task_id;
-                        }
-                    }
-                    persist_locked(&st);
-                }
-            }
-            let status = if failed == 0 && empty == 0 {
-                "done"
-            } else if merged > 0 || empty > 0 {
-                "partial"
-            } else {
-                "failed"
-            };
-            log_job(
-                &state,
-                format!(
-                    "Construction {} — {} merged, {} failed, {} no-change. Project: {}",
-                    status,
-                    merged,
-                    failed,
-                    empty,
-                    dest.display()
-                ),
-            );
-            if let Ok(mut st) = state.lock() {
-                if let Some(job) = st.constructor.as_mut() {
-                    job.status = status.to_string();
-                    job.merged = merged;
-                    job.failed = failed;
-                    job.empty = empty;
-                    job.updated_at = utc_now_iso();
-                }
-                persist_locked(&st);
             }
         }
+        set_plan_task(&state, i, &final_status, &final_note, &campaign_task_id);
+        if let Ok(mut st) = state.lock() {
+            if let Some(job) = st.constructor.as_mut() {
+                job.merged = merged;
+                job.failed = failed;
+                job.empty = empty;
+                job.updated_at = utc_now_iso();
+            }
+            persist_locked(&st);
+        }
+    }
+    let status = if failed == 0 && empty == 0 {
+        "done"
+    } else if merged > 0 || empty > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    log_job(
+        &state,
+        format!(
+            "Construction {} — {} merged, {} failed, {} no-change. Project: {}",
+            status,
+            merged,
+            failed,
+            empty,
+            dest.display()
+        ),
+    );
+    if let Ok(mut st) = state.lock() {
+        if let Some(job) = st.constructor.as_mut() {
+            job.status = status.to_string();
+            job.merged = merged;
+            job.failed = failed;
+            job.empty = empty;
+            job.current_task.clear();
+            job.step = total;
+            job.updated_at = utc_now_iso();
+        }
+        persist_locked(&st);
     }
 }
 
@@ -795,6 +1017,7 @@ pub fn start_constructor(
         plan
     };
     let route = resolve_route(root, Some("worker"), &["director"])?;
+    let director = resolve_route(root, Some("director"), &[]).ok();
     let dest = expand_destination(destination)?;
     if dest.exists() {
         let non_empty = fs::read_dir(&dest)
@@ -862,6 +1085,9 @@ pub fn start_constructor(
         merged: 0,
         failed: 0,
         empty: 0,
+        step: 0,
+        total_tasks: plan.tasks.len(),
+        current_task: String::new(),
     };
     {
         let mut st = state
@@ -870,7 +1096,7 @@ pub fn start_constructor(
         st.constructor = Some(job.clone());
         if let Some(p) = st.plan.as_mut() {
             for t in p.tasks.iter_mut() {
-                t.status = "running".to_string();
+                t.status = "pending".to_string();
                 t.note.clear();
             }
         }
@@ -879,6 +1105,6 @@ pub fn start_constructor(
     let state2 = Arc::clone(&state);
     let dest2 = dest.clone();
     let plan2 = plan.clone();
-    thread::spawn(move || run_constructor_job(state2, dest2, plan2, route));
+    thread::spawn(move || run_constructor_job(state2, dest2, plan2, route, director));
     Ok(job)
 }

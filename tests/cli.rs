@@ -3421,8 +3421,15 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
     let (planner_base, planner_rx) = scripted_server(vec![
         final_msg("Let us design a tiny project."),
         final_msg(&plan_json),
+        final_msg(
+            r#"{"instruction":"Create hello.txt with the required content using write_file."}"#,
+        ),
+        final_msg(
+            r#"{"instruction":"Previous attempt only planned; call write_file now to create hello.txt."}"#,
+        ),
     ]);
     let (builder_base, builder_rx) = scripted_server(vec![
+        final_msg("I only planned but made no changes"),
         tool_call(
             "b1",
             "write_file",
@@ -3618,10 +3625,26 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
     assert_eq!(status, 200, "{body}");
     let started: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(started["job"]["status"], "running");
+    let mgr1 = planner_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        mgr1.contains("planner-model") && mgr1.contains("Constructor Manager"),
+        "manager should consult director model for direction: {}",
+        &mgr1[..mgr1.len().min(300)]
+    );
     let first_builder_req = builder_rx.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(
         first_builder_req.contains("builder-model"),
         "constructor worker should use builder model"
+    );
+    assert!(
+        first_builder_req.contains("Create hello.txt with the required content"),
+        "worker brief should include manager direction"
+    );
+    let mgr2 = planner_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        mgr2.contains("NO committed file changes") || mgr2.contains("Previous feedback"),
+        "retry manager request should include failure feedback: {}",
+        &mgr2[..mgr2.len().min(300)]
     );
     let mut final_state = Value::Null;
     for _ in 0..200 {
@@ -3642,19 +3665,28 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
     assert_eq!(final_state["state"]["constructor"]["merged"], 1);
     assert_eq!(final_state["state"]["constructor"]["empty"], 0);
     assert_eq!(final_state["state"]["plan"]["tasks"][0]["status"], "done");
+    let log_text = final_state["state"]["constructor"]["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        final_state["state"]["constructor"]["log"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l.as_str().unwrap_or("").contains("Merged"))
+        log_text.contains("Manager"),
+        "log missing manager: {log_text}"
     );
+    assert!(
+        log_text.contains("No changes from"),
+        "log missing retry: {log_text}"
+    );
+    assert!(log_text.contains("Merged"), "log missing merge: {log_text}");
     assert_eq!(
         fs::read_to_string(dest.join("hello.txt")).unwrap(),
         "built by constructor\n"
     );
     assert!(dest.join(".git").is_dir());
-    let _second_worker = builder_rx.recv_timeout(Duration::from_secs(3)).ok();
+    let _ = builder_rx.recv_timeout(Duration::from_secs(3)).ok();
 
     // Unified Live Trace view includes Orchestrator chat/plan + Constructor log.
     let (status, body) = http_request(port, "GET", "/api/live", Some(token), None);

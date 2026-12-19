@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.11.0 — 2026-12-19 (Constructor Manager: one task at a time, directed + verified + retried)
+
+- **Constructor Manager loop:** instead of throwing all plan tasks at workers at once, Constructor
+  now splits the plan into sequential steps, one task at a time (`concurrency 1`, max_steps 10):
+  1. For each task, the **Manager** consults the **director** model with the Orchestrator plan
+     (name, goal, summary, stack), current task description, existing project files, completed-task
+     summaries, attempt number, and any previous failure feedback; the director returns a concise
+     `{"instruction":"..."}` direction (falls back to a deterministic plan-following brief if the
+     director call fails/unavailable).
+  2. The worker executes one task with a brief containing the plan + Manager direction + existing
+     files + previous feedback and an explicit requirement to actually create/edit files with
+     `write_file`/`edit_file`.
+  3. After the worker finishes, Manager verifies real commits via `rev-list HEAD..branch`, merges
+     clean work into the parent project immediately before starting the next task, and records each
+     completed task summary for the next Manager/worker context.
+  4. If a task made **no committed changes** or failed, Manager cleans its worktree/branch and
+     retries once with corrective director/manager feedback (max 2 attempts). Still-empty tasks are
+     marked `no_changes`, failed tasks `failed`, and job becomes `partial`/`failed` honestly; merge
+     conflicts keep the worktree and mark failed.
+- **Live progress:** plan tasks now start `pending`, flip `running` just before their turn, and
+  update to `done`/`no_changes`/`failed` immediately after each step; `ConstructorJob` gains
+  `step`, `total_tasks`, `current_task`; Constructor UI shows `step X/Y (current task)` plus
+  `Manager` direction / `No changes` / retry / `Merged` log lines as they happen.
+- **Tests:** p12 now simulates a first-attempt worker that only plans (no commits), asserts Manager
+  consults the director again with failure feedback, retries, writes `hello.txt`, merges, and ends
+  `done` with `merged 1 · empty 0`; asserts manager/direction/retry/merge log lines. 85 unit + 32 CLI
+  = 117 tests; eval 9/9 52/52; fmt/clippy clean.
+
 ## v0.10.2 — 2026-12-19 (Live Trace unified + auto-refreshing)
 
 - **Fix/feature:** Live Trace previously only showed durable sessions in the dashboard workspace, so it
