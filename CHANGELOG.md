@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.10.2 — 2026-12-19 (Live Trace unified + auto-refreshing)
+
+- **Fix/feature:** Live Trace previously only showed durable sessions in the dashboard workspace, so it
+  stayed empty while Orchestrator chat/plan calls (direct HTTP) and Constructor workers (sessions
+  inside constructed-project `.harness/worktrees/*/.harness/sessions`) were active. New
+  `GET /api/live?limit=N` builds a unified timeline from:
+  - Orchestrator conversation messages + plan creation,
+  - Constructor job log lines (timestamps parsed from `[ts] ...`),
+  - live worker sessions scanned from the current constructor project's worktrees,
+  - recent durable workspace sessions (`uh launch`/REPL).
+  Events carry `ts`, `source` (`orchestrator`/`constructor`/`worker`/`workspace`), `type`,
+  `session`/`task`/`workspace`, sorted chronologically.
+- **UI:** Live Trace panel now has a source filter (All / Orchestrator / Constructor / Worker /
+  Workspace), a live status badge, metadata (event count, active worker sessions, constructor
+  status), an auto-refreshing event stream every 1.5s while the tab is open, and keeps the raw
+  workspace session inspector below.
+- **Tests:** p12 asserts `/api/live` contains orchestrator chat + plan + constructor `Merged task`
+  log events and active constructor status; 85 unit + 32 CLI = 117; eval 9/9 52/52; fmt/clippy clean.
+
 ## v0.10.1 — 2026-12-19 (Constructor honesty: no-change tasks are not merged)
 
 - **Fix:** Constructor previously counted every `done` campaign task as `merged` even when the worker

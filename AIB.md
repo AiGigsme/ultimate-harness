@@ -730,3 +730,10 @@ runs, UI/TUI editor surface.
   only 2 real task branches (`demo_runner_cli.py`, `SKILL_MAPPING.md`); 4 tasks had `committed: no
   changes` yet old constructor reported merged 6. v0.10.1 fixes accounting + worker prompt.
 - Live update installed 0.10.0 → 0.10.1 SHA-256 verified; installed eval 9/9 52/52.
+
+### Post-AIB v0.10.2 Live Trace unified
+
+- `/api/live` + Live Trace UI now auto-refresh unified events from Orchestrator chat/plan,
+  Constructor log, live worker sessions in constructed project `.harness/worktrees/*/.harness/sessions`,
+  and recent workspace sessions, with source filter/live badge/status metadata. p12 verifies live
+  view includes orchestrator chat/plan + constructor Merged task events.

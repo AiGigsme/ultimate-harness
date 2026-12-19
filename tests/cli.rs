@@ -3656,6 +3656,27 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
     assert!(dest.join(".git").is_dir());
     let _second_worker = builder_rx.recv_timeout(Duration::from_secs(3)).ok();
 
+    // Unified Live Trace view includes Orchestrator chat/plan + Constructor log.
+    let (status, body) = http_request(port, "GET", "/api/live", Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    let live: Value = serde_json::from_str(&body).unwrap();
+    let events = live["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| {
+        e["source"] == "orchestrator"
+            && e["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Let us design a tiny project")
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["source"] == "orchestrator" && e["type"] == "plan")
+    );
+    assert!(events.iter().any(|e| e["source"] == "constructor"
+        && e["content"].as_str().unwrap_or("").contains("Merged task")));
+    assert_eq!(live["active"]["constructor_status"], "done");
+
     // Presets refused while job is not running? Reset clears plan/conversation but keeps targets.
     let (status, body) = http_request(
         port,

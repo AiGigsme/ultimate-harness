@@ -241,6 +241,170 @@ impl Ctx {
     }
 }
 
+fn read_jsonl_events(path: &std::path::Path, max: usize) -> Vec<Value> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    if out.len() > max {
+        let drop = out.len() - max;
+        out.drain(0..drop);
+    }
+    out
+}
+
+fn session_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let mt = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            files.push((mt, p));
+        }
+    }
+    files.sort_by_key(|a| a.0);
+    files.into_iter().map(|(_, p)| p).collect()
+}
+
+fn build_live_view(ctx: &Ctx, limit: usize) -> Value {
+    let state = ctx
+        .control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut events: Vec<Value> = Vec::new();
+    let mut session_info: Vec<Value> = Vec::new();
+    // Orchestrator conversation + plan + constructor log.
+    for m in &state.conversation {
+        events.push(json!({
+            "ts": m.at, "source": "orchestrator", "type": "chat", "role": m.role,
+            "content": truncate_chars_local(&m.content, 2000), "session": "orchestrator",
+        }));
+    }
+    if let Some(plan) = &state.plan {
+        events.push(json!({
+            "ts": plan.created_at, "source": "orchestrator", "type": "plan",
+            "content": format!("Plan `{}` — {} task(s), model {}", plan.project_name, plan.tasks.len(), plan.model),
+            "session": plan.id,
+        }));
+    }
+    if let Some(job) = &state.constructor {
+        session_info.push(json!({
+            "kind": "constructor", "id": job.id, "status": job.status,
+            "project": job.project_dir, "merged": job.merged, "failed": job.failed, "empty": job.empty,
+        }));
+        for line in &job.log {
+            let (ts, msg) = if let Some(rest) = line.strip_prefix('[') {
+                match rest.split_once("] ") {
+                    Some((t, m)) => (t.to_string(), m.to_string()),
+                    None => (job.updated_at.clone(), line.clone()),
+                }
+            } else {
+                (job.started_at.clone(), line.clone())
+            };
+            events.push(json!({
+                "ts": ts, "source": "constructor", "type": "constructor",
+                "content": truncate_chars_local(&msg, 2000), "session": job.id,
+            }));
+        }
+        // Live worker sessions inside constructor worktrees (if job still running).
+        let pd = std::path::Path::new(&job.project_dir);
+        let worktrees_dir = pd.join(".harness/worktrees");
+        if let Ok(rd) = fs::read_dir(&worktrees_dir) {
+            let mut wts: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            wts.sort();
+            for wt in wts {
+                let sess_dir = wt.join(".harness/sessions");
+                for f in session_files(&sess_dir) {
+                    let sid = f
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let task = wt
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let evs = read_jsonl_events(&f, 80);
+                    session_info.push(json!({
+                        "kind": "worker", "id": sid, "task": task,
+                        "project": wt.to_string_lossy(), "events": evs.len(),
+                    }));
+                    for mut ev in evs {
+                        if let Some(obj) = ev.as_object_mut() {
+                            obj.insert("source".into(), json!("worker"));
+                            obj.insert("session".into(), json!(sid));
+                            obj.insert("workspace".into(), json!(wt.to_string_lossy()));
+                            obj.insert("task".into(), json!(task));
+                        }
+                        events.push(ev);
+                    }
+                }
+            }
+        }
+    }
+    // Workspace durable sessions (uh launch / REPL in this dashboard workspace).
+    for f in session_files(&ctx.paths.sessions).into_iter().rev().take(3) {
+        let sid = f
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let evs = read_jsonl_events(&f, 80);
+        session_info.push(json!({
+            "kind": "workspace", "id": sid, "workspace": ctx.paths.root.to_string_lossy(), "events": evs.len(),
+        }));
+        for mut ev in evs {
+            if let Some(obj) = ev.as_object_mut() {
+                obj.insert("source".into(), json!("workspace"));
+                obj.insert("session".into(), json!(sid));
+                obj.insert("workspace".into(), json!(ctx.paths.root.to_string_lossy()));
+            }
+            events.push(ev);
+        }
+    }
+    events.sort_by(|a, b| {
+        let ta = a.get("ts").and_then(|v| v.as_str()).unwrap_or("");
+        let tb = b.get("ts").and_then(|v| v.as_str()).unwrap_or("");
+        ta.cmp(tb)
+    });
+    if events.len() > limit {
+        let drop = events.len() - limit;
+        events.drain(0..drop);
+    }
+    let running = state
+        .constructor
+        .as_ref()
+        .map(|j| j.status == "running")
+        .unwrap_or(false);
+    json!({
+        "ok": true,
+        "generated_at": crate::util::utc_now_iso(),
+        "workspace": ctx.paths.root,
+        "events": events,
+        "sessions": session_info,
+        "active": {
+            "constructor_running": running,
+            "constructor_status": state.constructor.as_ref().map(|j| j.status.clone()),
+        },
+    })
+}
+
+fn truncate_chars_local(s: &str, max: usize) -> String {
+    crate::util::truncate_chars(s, max)
+}
+
 fn map_root(ctx: &Ctx) -> PathBuf {
     std::env::var("HARNESS_MINDMAP_ROOT")
         .ok()
@@ -453,6 +617,14 @@ fn api(
     match (method, path) {
         ("GET", "/api/overview") => json_ok(ctx.overview()),
         ("GET", "/api/capabilities") => json_ok(ctx.capabilities()),
+        ("GET", "/api/live") => {
+            let limit = query
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(150)
+                .clamp(10, 500);
+            json_ok(build_live_view(ctx, limit))
+        }
         ("GET", "/api/trace") => json_ok(ctx.trace(query)),
         ("GET", "/api/providers") => json_ok(ctx.providers()),
         ("GET", "/api/models") => {
@@ -1445,7 +1617,10 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
  <div class="card"><h3>Connected resources</h3><div id="sandboxResources"><span class="muted">Loading…</span></div><div class="sp"></div><div id="sandboxMcpHooks"></div></div>
 </div>
 </section>
-<section id="trace"><h2>Live Activity / Trace</h2><div class="row"><select id="trSession"></select><button class="btn" onclick="loadTrace()">Refresh</button></div><div class="sp"></div><pre id="trEvents"></pre></section>
+<section id="trace"><h2>Live Activity / Trace <span id="traceLiveBadge" class="badge"><span class="dot"></span>idle</span> <span class="muted" style="font-weight:400;font-size:12px">auto-refreshing unified stream: Orchestrator, Constructor, worker sessions, workspace sessions</span></h2>
+<div class="row"><select id="trSource" onchange="renderLiveEvents()"><option value="">All sources</option><option value="orchestrator">Orchestrator</option><option value="constructor">Constructor</option><option value="worker">Worker sessions</option><option value="workspace">Workspace sessions</option></select><button class="btn" onclick="loadLiveTrace()">Refresh now</button><span class="muted" id="trMeta"></span></div><div class="sp"></div>
+<div class="card"><h3>Unified event stream</h3><div id="liveEvents" class="chatlog" style="max-height:520px"><span class="muted">No activity yet. Run uh launch here, chat/plan in Orchestrator, or start a Constructor job.</span></div></div><div class="sp"></div>
+<div class="card"><h3>Raw workspace session trace</h3><div class="row"><select id="trSession"></select><button class="btn" onclick="loadTrace()">Inspect session</button></div><div class="sp"></div><pre id="trEvents"></pre></div></section>
 <section id="controls"><h2>Switches &amp; Knobs</h2><div class="card"><h3>Autonomy profile — one consent boundary</h3><div class="row"><button class="btn" onclick="setProfile('plan')">plan (read-only)</button><button class="btn" onclick="setProfile('developer')">developer (trust + auto inside sandbox)</button><button class="btn" onclick="setProfile('locked')">locked / untrusted</button></div><p class="muted" id="profNote"></p></div><div class="sp"></div>
 <div class="card"><h3>Connection status</h3><div class="row" id="statusChips"><span class="muted">Checking providers and Ollama…</span></div><div class="sp"></div><div class="row"><button class="btn" onclick="refreshStatuses()">Test connections / refresh models</button><span class="muted">Green dot = live connection succeeded (key accepted / Ollama running). Click a status chip to choose that provider.</span></div></div><div class="sp"></div>
 <div class="cards"><div class="card"><h3>API keys / secrets — stored outside the project</h3><div id="keyRows"></div><div class="sp"></div><div class="row"><select id="keyProvider"></select><input id="keyValue" type="password" placeholder="paste API key" autocomplete="off"><button class="btn pri" onclick="saveKey()">Save key</button><button class="btn" onclick="probeKeyProvider()">Test connection</button><button class="btn" onclick="removeKey()">Remove stored</button></div><p class="muted" id="keyNote"></p></div>
@@ -1470,7 +1645,7 @@ function kv(k,v,cls){return `<div class="kv"><span>${k}</span><span class="${cls
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button data-tab="${id}" class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
 function openTab(id){const b=document.querySelector('#nav button[data-tab="'+id+'"]');if(b)showTab(id,b);}
-function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace')loadTrace();if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
+function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
 async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
@@ -1876,5 +2051,50 @@ async function setSandboxPreset(mode){
 }
 async function sandboxToggleMcp(name,enabled){try{await api('/api/mcp/toggle',{method:'POST',body:{name,enabled}});toast('MCP '+name+' '+(enabled?'enabled':'disabled'));loadSandbox()}catch(e){toast(e.message)}}
 async function sandboxToggleHook(i,enabled){try{await api('/api/hooks/toggle',{method:'POST',body:{index:i,enabled}});toast('Hook updated');loadSandbox()}catch(e){toast(e.message)}}
+
+let liveData=null,tracePollId=null;
+function escAttr2(s){return escAttr(s)}
+function liveSummary(e){
+  if(e.content!==undefined&&e.content!==null){
+    const c=typeof e.content==='string'?e.content:JSON.stringify(e.content);
+    return c.replace(/\s+/g,' ').slice(0,320);
+  }
+  if(e.type==='model_call')return `model_call ${e.model||''} · ${e.total_tokens||0} tokens · ${e.finish_reason||''}`;
+  if(e.type==='session_start')return `session started · model ${e.model||''} · provider ${e.provider||''}`;
+  if(e.type==='session_end')return `session ended · ${e.reason||''}`;
+  return JSON.stringify(e).slice(0,300);
+}
+function liveSourceLabel(s){return s==='worker'?'worker':s}
+function renderLiveEvents(){
+  const box=el('liveEvents');if(!box)return;
+  if(!liveData){box.innerHTML='<span class="muted">No activity yet.</span>';return}
+  const filt=el('trSource')?el('trSource').value:'';
+  const evs=(liveData.events||[]).filter(e=>!filt||e.source===filt);
+  if(!evs.length){box.innerHTML='<span class="muted">No events for this filter yet.</span>';return}
+  const badgeClass=e=>e.source==='orchestrator'?'blue':(e.source==='constructor'?'warn':(e.source==='worker'?'ok':''));
+  box.innerHTML=evs.map(e=>{
+    const ts=String(e.ts||'').replace('T',' ').replace('Z','');
+    const who=e.source==='orchestrator'?(e.role||'chat'):(e.source==='worker'?(e.task||e.session||'worker'):(e.session||e.type||''));
+    return `<div class="msg"><div class="who"><span class="badge ${badgeClass(e)}">${esc(liveSourceLabel(e.source||'event'))}</span> ${esc(e.type||'')} ${e.role?('· '+esc(e.role)):''} <span class="muted">· ${esc(who)} · ${esc(ts)}</span></div><div>${esc(liveSummary(e))}</div></div>`;
+  }).join('');
+  box.scrollTop=box.scrollHeight;
+}
+async function loadLiveTrace(){
+  try{
+    const d=await api('/api/live?limit=160');liveData=d;
+    const b=el('traceLiveBadge');
+    if(b){b.className='badge ok';b.innerHTML=`<span class="dot ok"></span>live · ${new Date().toLocaleTimeString()}`}
+    const meta=el('trMeta');
+    if(meta){const n=(d.events||[]).length;const ws=(d.sessions||[]).filter(x=>x.kind==='worker').length;const st=d.active&&d.active.constructor_status;meta.textContent=`${n} event(s) · ${ws} worker session(s)${st?' · constructor '+st:''} · ${d.generated_at||''}`}
+    renderLiveEvents();
+  }catch(e){
+    const b=el('traceLiveBadge');if(b){b.className='badge bad';b.innerHTML='<span class="dot bad"></span>trace error'}
+    if(el('liveEvents'))el('liveEvents').innerHTML='<span class="muted">Trace error: '+esc(e.message)+'</span>';
+  }
+}
+function ensureTracePoll(){
+  if(tracePollId)return;
+  tracePollId=setInterval(()=>{if(el('trace')&&el('trace').classList.contains('on'))loadLiveTrace()},1500);
+}
 setupNav();loadOverview();setInterval(()=>{if(el('overview').classList.contains('on'))loadOverview()},5000);
 </script></body></html>"##;
