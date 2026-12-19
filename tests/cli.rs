@@ -1573,7 +1573,7 @@ fn eval_suite_runs_offline_and_saves_report() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("eval JSON");
     assert_eq!(report["ok"], true, "{}", report);
     assert_eq!(report["failed"], 0);
-    assert_eq!(report["total"], 9);
+    assert_eq!(report["total"], 11);
     assert_eq!(report["checks_passed"], report["checks_total"]);
     let scenarios = report["scenarios"].as_array().unwrap();
     let names: Vec<&str> = scenarios
@@ -1590,6 +1590,8 @@ fn eval_suite_runs_offline_and_saves_report() {
         "compaction-on-resume",
         "tool-budget-final",
         "repair-play",
+        "mind-gap-capture",
+        "mind-readonly",
     ] {
         assert!(
             names.contains(&expected),

@@ -26,6 +26,8 @@ uh eval --suite core          # suite selection (core is the default/current sui
 | `compaction-on-resume` | Over-budget context on resume drops the old long turn from the outgoing request and logs a `compaction` event |
 | `tool-budget-final` | `--max-steps 1` with a tool call triggers a no-tools final-answer request with a budget note and returns the forced final answer |
 | `repair-play` | A failing command check triggers an agent step (`when_failed`), the agent writes the file, verification passes, and the play report shows `check=fail → fix=pass` with overall success |
+| `mind-gap-capture` | `uh gap` twice bumps the same user gap to demand 2.0 and links it to the workspace project; an unknown tool request in a scripted session logs `mind_gap {key: missing_tool:pdf_reader, demand_delta: 1.0}` and persists the gap with origin `agent` |
+| `mind-readonly` | A `--read-only` scripted session calling `report_gap` (denied) creates no mind directory; `uh mind stats --read-only` still reads (0 nodes); `uh gap/sync/compact --read-only` fail with a read-only message and write nothing |
 
 ## JSON report schema
 
@@ -35,11 +37,11 @@ uh eval --suite core          # suite selection (core is the default/current sui
   "suite": "core",
   "generated_at": "2026-12-18T...Z",
   "ok": true,
-  "passed": 9,
+  "passed": 11,
   "failed": 0,
-  "total": 9,
-  "checks_passed": 52,
-  "checks_total": 52,
+  "total": 11,
+  "checks_passed": 62,
+  "checks_total": 62,
   "scenarios": [
     {
       "name": "read-only",
@@ -61,7 +63,7 @@ release build on macOS and Linux and asserts `ok`.
 
 ## Baseline
 
-- Local baseline (release binary built from the tagged source): **9/9 scenarios, 52/52 checks**.
+- Local baseline (release binary built from the tagged source): **11/11 scenarios, 62/62 checks**.
 - The suite runs fully offline in a few seconds on macOS and Linux.
 
 ## External benchmarks (`τ²-bench`, Terminal-Bench/Harbor)

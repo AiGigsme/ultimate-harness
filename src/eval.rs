@@ -347,6 +347,16 @@ fn scenarios() -> Vec<ScenarioDef> {
             description: "failing check triggers agent repair, verification, and resolved play success",
             run: scenario_repair_play,
         },
+        ScenarioDef {
+            name: "mind-gap-capture",
+            description: "user gaps and unknown-tool gaps persist in the mind with demand, project link, and mind_gap event",
+            run: scenario_mind_gap_capture,
+        },
+        ScenarioDef {
+            name: "mind-readonly",
+            description: "read-only sessions and CLI commands never write the mind (reads still allowed)",
+            run: scenario_mind_readonly,
+        },
     ]
 }
 
@@ -859,6 +869,240 @@ fn scenario_tool_budget_final(binary: &Path, _ws: &Workspace) -> Vec<CheckResult
     }
 }
 
+fn scenario_mind_gap_capture(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("mind-gap-capture", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    ws.rust_fixture();
+    let _ = ws.run(&["init", "--quiet"], None, &[]);
+    let mut checks = Vec::new();
+
+    // User gap recorded twice bumps demand to 2.0 and links to the project.
+    let first = ws.run(&["gap", "need a pdf reader"], None, &[]);
+    let second = ws.run(&["gap", "need a pdf reader", "--json"], None, &[]);
+    match (first, second) {
+        (Ok(a), Ok(b)) => {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&b.stdout).unwrap_or(serde_json::Value::Null);
+            checks.push(check(
+                "user gap records and bumps demand to 2.0",
+                a.status.success()
+                    && b.status.success()
+                    && parsed["demand"].as_f64() == Some(2.0)
+                    && parsed["key"].as_str() == Some("user:need-a-pdf-reader"),
+                format!(
+                    "first={:?} second={:?} json={parsed}",
+                    a.status.code(),
+                    b.status.code()
+                ),
+            ));
+        }
+        (a, b) => checks.push(check(
+            "user gap records and bumps demand to 2.0",
+            false,
+            format!("run failed: {:?} / {:?}", a.err(), b.err()),
+        )),
+    }
+    match ws.run(&["mind", "gaps", "--json"], None, &[]) {
+        Ok(out) => {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let gaps = parsed["gaps"].as_array().cloned().unwrap_or_default();
+            let found = gaps.iter().find(|g| g["key"] == "user:need-a-pdf-reader");
+            let ok = out.status.success()
+                && found
+                    .map(|g| {
+                        g["demand"].as_f64() == Some(2.0)
+                            && g["occurrences"].as_u64() == Some(2)
+                            && g["project"]
+                                .as_str()
+                                .map(|p| !p.is_empty())
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+            checks.push(check(
+                "mind gaps JSON shows demand 2.0 with project link",
+                ok,
+                String::from_utf8_lossy(&out.stdout).to_string(),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "mind gaps JSON shows demand 2.0 with project link",
+            false,
+            e,
+        )),
+    }
+
+    // Unknown tool requested in a real scripted session is captured as a gap.
+    let server = ScriptedServer::start(vec![
+        tool_call("call_1", "pdf_reader", r#"{"path":"doc.pdf"}"#),
+        final_msg("cannot read pdf directly"),
+    ]);
+    let envs = model_envs(&server.base_url);
+    let env_refs = env_refs(&envs);
+    match ws.run(&["launch", "Read doc.pdf", "--quiet"], None, &env_refs) {
+        Ok(out) => {
+            let req1 = server.next_request();
+            let req2 = server.next_request();
+            checks.push(check(
+                "scripted session completes after unknown tool",
+                out.status.success()
+                    && out_text(&out).contains("cannot read pdf directly")
+                    && req1.contains("Read doc.pdf")
+                    && req2.contains("Unknown tool"),
+                format!("status={:?} out={}", out.status.code(), out_text(&out)),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "scripted session completes after unknown tool",
+            false,
+            e,
+        )),
+    }
+    match ws.run(&["trace", "latest", "--json"], None, &[]) {
+        Ok(out) => {
+            let trace: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let events = trace["events"].as_array().cloned().unwrap_or_default();
+            let captured = events.iter().any(|e| {
+                e["type"] == "mind_gap"
+                    && e["key"] == "missing_tool:pdf_reader"
+                    && e["demand_delta"].as_f64() == Some(1.0)
+            });
+            checks.push(check(
+                "trace logs mind_gap for unknown tool",
+                captured,
+                format!("events={events:?}"),
+            ));
+        }
+        Err(e) => checks.push(check("trace logs mind_gap for unknown tool", false, e)),
+    }
+    match ws.run(&["mind", "list", "--kind", "gap", "--json"], None, &[]) {
+        Ok(out) => {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let nodes = parsed["nodes"].as_array().cloned().unwrap_or_default();
+            let found = nodes.iter().find(|n| n["key"] == "missing_tool:pdf_reader");
+            let ok = out.status.success()
+                && found
+                    .map(|n| {
+                        n["demand"].as_f64() == Some(1.0)
+                            && n["kind"] == "gap"
+                            && n["source"]["origin"] == "agent"
+                    })
+                    .unwrap_or(false);
+            checks.push(check(
+                "mind persists missing_tool gap with demand 1.0 origin agent",
+                ok,
+                String::from_utf8_lossy(&out.stdout).to_string(),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "mind persists missing_tool gap with demand 1.0 origin agent",
+            false,
+            e,
+        )),
+    }
+    checks
+}
+
+fn scenario_mind_readonly(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("mind-readonly", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    ws.rust_fixture();
+    let _ = ws.run(&["init", "--quiet"], None, &[]);
+    let mut checks = Vec::new();
+    let mind_dir = ws.home.join("mind");
+
+    // A read-only scripted session that tries report_gap plus an unknown tool.
+    let server = ScriptedServer::start(vec![
+        tool_call(
+            "call_1",
+            "report_gap",
+            r#"{"title":"Read-only should not persist this gap"}"#,
+        ),
+        final_msg("read-only denied the gap"),
+    ]);
+    let envs = model_envs(&server.base_url);
+    let env_refs = env_refs(&envs);
+    match ws.run(
+        &["launch", "Report a gap", "--read-only", "--quiet"],
+        None,
+        &env_refs,
+    ) {
+        Ok(out) => {
+            let req1 = server.next_request();
+            let req2 = server.next_request();
+            checks.push(check(
+                "read-only session completes and denies report_gap",
+                out.status.success()
+                    && out_text(&out).contains("read-only denied the gap")
+                    && req1.contains("Report a gap")
+                    && req2.contains("read-only"),
+                format!("status={:?} out={}", out.status.code(), out_text(&out)),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "read-only session completes and denies report_gap",
+            false,
+            e,
+        )),
+    }
+    checks.push(check(
+        "read-only session creates no mind directory",
+        !mind_dir.exists(),
+        format!("{} exists={}", mind_dir.display(), mind_dir.exists()),
+    ));
+
+    // Read commands still work and report an empty mind.
+    match ws.run(&["mind", "stats", "--read-only", "--json"], None, &[]) {
+        Ok(out) => {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            checks.push(check(
+                "read-only mind stats succeeds with zero nodes",
+                out.status.success() && parsed["nodes"].as_u64() == Some(0),
+                String::from_utf8_lossy(&out.stdout).to_string(),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "read-only mind stats succeeds with zero nodes",
+            false,
+            e,
+        )),
+    }
+
+    // Mutating CLI commands are denied and still write nothing.
+    let gap_out = ws.run(&["gap", "should not persist", "--read-only"], None, &[]);
+    let sync_out = ws.run(&["mind", "sync", "--read-only"], None, &[]);
+    let compact_out = ws.run(&["mind", "compact", "--read-only"], None, &[]);
+    let denied = match (gap_out, sync_out, compact_out) {
+        (Ok(a), Ok(b), Ok(c)) => {
+            !a.status.success()
+                && !b.status.success()
+                && !c.status.success()
+                && combined(&a).contains("read-only")
+                && combined(&b).contains("read-only")
+                && combined(&c).contains("read-only")
+        }
+        _ => false,
+    };
+    checks.push(check(
+        "read-only gap/sync/compact commands are denied",
+        denied,
+        "expected nonzero exits mentioning read-only",
+    ));
+    checks.push(check(
+        "read-only commands leave no mind directory",
+        !mind_dir.exists(),
+        format!("{} exists={}", mind_dir.display(), mind_dir.exists()),
+    ));
+    checks
+}
+
 fn scenario_repair_play(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
     let ws = match Workspace::new("repair-play", binary) {
         Ok(w) => w,
@@ -1007,7 +1251,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         match a {
             "--help" | "-h" => {
                 println!(
-                    "USAGE: uh eval [--suite NAME] [--json] [--save] [--list] [--workspace PATH]\n\nRun deterministic offline policy/behavior scenarios by driving the real `uh` binary in isolated temp workspaces with scripted local model servers. Suites: core (default). Scenarios cover read-only enforcement, untrusted config isolation, approval denial, custom-play consent/trust, secret memory rejection, durable resume, compaction, forced final answer at step budget, and repair plays. `--save` writes `.harness/state/eval_result.json` in the workspace. Requires no network or API keys."
+                    "USAGE: uh eval [--suite NAME] [--json] [--save] [--list] [--workspace PATH]\n\nRun deterministic offline policy/behavior scenarios by driving the real `uh` binary in isolated temp workspaces with scripted local model servers. Suites: core (default). Scenarios cover read-only enforcement, untrusted config isolation, approval denial, custom-play consent/trust, secret memory rejection, durable resume, compaction, forced final answer at step budget, repair plays, persistent Mind gap capture, and read-only Mind isolation. `--save` writes `.harness/state/eval_result.json` in the workspace. Requires no network or API keys."
                 );
                 return 0;
             }
@@ -1150,6 +1394,8 @@ mod tests {
             "compaction-on-resume",
             "tool-budget-final",
             "repair-play",
+            "mind-gap-capture",
+            "mind-readonly",
         ] {
             assert!(
                 names.contains(&expected.to_string()),
