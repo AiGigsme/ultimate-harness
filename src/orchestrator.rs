@@ -766,6 +766,14 @@ pub fn start_constructor(
     if !tasks::is_git_repo(&dest) {
         tasks::git(&dest, &["init", "-q", "-b", "main"])?;
     }
+    // Worktree task commits need a configured identity even on fresh machines /
+    // CI runners with no global git user; keep it repo-local.
+    if tasks::git(&dest, &["config", "user.name"]).is_err() {
+        let _ = tasks::git(&dest, &["config", "user.name", "Ultimate Harness"]);
+    }
+    if tasks::git(&dest, &["config", "user.email"]).is_err() {
+        let _ = tasks::git(&dest, &["config", "user.email", "uh@localhost"]);
+    }
     tasks::git(&dest, &["add", "-A"])?;
     // New repos have no HEAD yet; provide a local fallback identity if needed.
     if tasks::git(&dest, &["rev-parse", "--verify", "HEAD"]).is_err() {
