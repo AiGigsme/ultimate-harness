@@ -633,6 +633,19 @@ impl AgentSession {
                 }),
             );
         }
+        if config.mind.enabled && approval != ApprovalMode::ReadOnly {
+            if let Err(e) = crate::mind::sync_capabilities_if_due(&paths) {
+                let _ = memory::log_event(
+                    &paths,
+                    &session_id,
+                    json!({
+                        "type": crate::mind::events::MIND_ERROR,
+                        "op": "capability_sync",
+                        "error": e,
+                    }),
+                );
+            }
+        }
         let forced_final = config.forced_final;
         let temperature = config.temperature;
         let mut session = Self {

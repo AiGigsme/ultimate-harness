@@ -871,6 +871,188 @@ impl Mind {
     }
 }
 
+/// Sync built-in tools, custom tools, MCP client tools (trusted workspaces), and
+/// skills into the Mind as Capability/Skill nodes; disappeared capabilities are
+/// archived, never deleted.
+pub fn sync_capabilities(paths: &crate::config::HarnessPaths) -> Result<usize, String> {
+    sync_capabilities_at(&harness_home().join("mind"), paths)
+}
+
+pub fn sync_capabilities_at(
+    dir: &Path,
+    paths: &crate::config::HarnessPaths,
+) -> Result<usize, String> {
+    let mut mind = Mind::load_at(dir)?;
+    let mut wanted: Vec<(NodeKind, String, String)> = Vec::new(); // kind, key, title/body desc
+    for def in crate::tools::tool_definitions() {
+        wanted.push((
+            NodeKind::Capability,
+            format!("cap:tool:{}", def.name),
+            def.description.clone(),
+        ));
+    }
+    let all_defs = crate::tools::tool_definitions_for(paths)?;
+    for def in &all_defs {
+        if def.name.starts_with("custom_") {
+            wanted.push((
+                NodeKind::Capability,
+                format!("cap:custom:{}", def.name),
+                def.description.clone(),
+            ));
+        }
+    }
+    // MCP client tools only exist after starting trusted configured servers.
+    if crate::config::is_trusted(&paths.root)
+        && !crate::mcp_client::load_server_configs(paths)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        if let Ok(registry) = crate::mcp_client::start_registry(paths) {
+            for def in registry.definitions {
+                if def.name.starts_with("mcp_") {
+                    wanted.push((
+                        NodeKind::Capability,
+                        format!("cap:mcp:{}", def.name),
+                        def.description,
+                    ));
+                }
+            }
+        }
+    }
+    for skill in crate::skills::list_skills(paths) {
+        wanted.push((
+            NodeKind::Skill,
+            format!("cap:skill:{}", skill.name),
+            format!("{} — {}", skill.name, skill.description),
+        ));
+    }
+    wanted.sort_by(|a, b| a.1.cmp(&b.1));
+    wanted.dedup_by(|a, b| a.1 == b.1);
+    let mut expected: HashSet<String> = HashSet::new();
+    let now = utc_now_iso();
+    for (kind, key, title) in &wanted {
+        expected.insert(key.clone());
+        let body = truncate_chars(title, 600);
+        if let Some(existing) = mind.find_by_key(*kind, key).cloned() {
+            let mut updated = existing.clone();
+            let mut changed = false;
+            let title_name = key
+                .rsplit_once(':')
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_else(|| title.clone());
+            if updated.title != title_name {
+                updated.title = title_name;
+                changed = true;
+            }
+            if updated.body != body {
+                updated.body = body;
+                changed = true;
+            }
+            if updated.status == NodeStatus::Archived {
+                updated.status = NodeStatus::Active;
+                changed = true;
+            }
+            if changed {
+                updated.updated = now.clone();
+                mind.upsert_node(updated)?;
+            }
+        } else {
+            let title_name = key
+                .rsplit_once(':')
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_else(|| title.clone());
+            let node = Node {
+                id: String::new(),
+                kind: *kind,
+                key: Some(key.clone()),
+                title: title_name,
+                body,
+                tags: Vec::new(),
+                source: Source {
+                    origin: Origin::Sync,
+                    reference: None,
+                },
+                status: NodeStatus::Active,
+                demand: 0.0,
+                pull: 0.0,
+                license: None,
+                url: None,
+                occurrences: 1,
+                sessions: Vec::new(),
+                created: now.clone(),
+                updated: now.clone(),
+                last_reinforced: now.clone(),
+            };
+            mind.upsert_node(node)?;
+        }
+    }
+    // Archive capabilities/skills that disappeared from the current environment.
+    let missing: Vec<String> = mind
+        .all_nodes()
+        .into_iter()
+        .filter(|n| {
+            matches!(n.kind, NodeKind::Capability | NodeKind::Skill)
+                && n.status != NodeStatus::Archived
+                && n.key
+                    .as_deref()
+                    .map(|k| k.starts_with("cap:"))
+                    .unwrap_or(false)
+                && !n
+                    .key
+                    .as_deref()
+                    .map(|k| expected.contains(k))
+                    .unwrap_or(false)
+        })
+        .map(|n| n.id.clone())
+        .collect();
+    for id in missing {
+        mind.archive(&id)?;
+    }
+    if mind.meta.created.is_empty() {
+        mind.meta.created = now.clone();
+    }
+    mind.meta.schema_version = SCHEMA_VERSION;
+    mind.meta.last_capability_sync = now;
+    ensure_private_dir(&mind.dir)?;
+    let meta_text = serde_json::to_string_pretty(&mind.meta).map_err(|e| e.to_string())?;
+    write_private_file(
+        &mind.dir.join("meta.json"),
+        format!("{meta_text}\n").as_bytes(),
+    )?;
+    Ok(expected.len())
+}
+
+/// True when last capability sync is missing or older than 24 hours.
+pub fn capability_sync_due_at(dir: &Path) -> bool {
+    let meta = fs::read_to_string(dir.join("meta.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Meta>(&t).ok());
+    let Some(meta) = meta else {
+        return true;
+    };
+    let Some(last) = parse_iso_secs(&meta.last_capability_sync) else {
+        return true;
+    };
+    let now = utc_now_iso();
+    let Some(now_secs) = parse_iso_secs(&now) else {
+        return false;
+    };
+    now_secs.saturating_sub(last) >= 86_400
+}
+
+/// Automatic session-start sync: runs only when due and returns the synced
+/// capability count when it ran.
+pub fn sync_capabilities_if_due(
+    paths: &crate::config::HarnessPaths,
+) -> Result<Option<usize>, String> {
+    let dir = harness_home().join("mind");
+    if !capability_sync_due_at(&dir) {
+        return Ok(None);
+    }
+    let count = sync_capabilities_at(&dir, paths)?;
+    Ok(Some(count))
+}
+
 fn sanitize_text(s: &str, max: usize) -> String {
     let cleaned: String = s
         .chars()
@@ -2085,5 +2267,76 @@ mod gap_tests {
         cfg.mind.enabled = true;
         cfg.mind.gap_capture = false;
         assert!(!capture_enabled(&cfg, false));
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use crate::config::HarnessPaths;
+    use crate::init;
+
+    #[test]
+    fn sync_capabilities_upserts_and_archives_disappeared() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("mind");
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        let count1 = sync_capabilities_at(&dir, &paths).unwrap();
+        let mind = Mind::load_at(&dir).unwrap();
+        let tool_nodes = mind
+            .all_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.kind == NodeKind::Capability
+                    && n.key.as_deref().unwrap_or("").starts_with("cap:tool:")
+            })
+            .count();
+        assert!(tool_nodes >= 15, "built-in tools synced: {tool_nodes}");
+        assert_eq!(
+            count1,
+            mind.all_nodes()
+                .iter()
+                .filter(|n| n
+                    .key
+                    .as_deref()
+                    .map(|k| k.starts_with("cap:"))
+                    .unwrap_or(false))
+                .count()
+        );
+        assert!(
+            mind.all_nodes()
+                .iter()
+                .any(|n| n.kind == NodeKind::Skill && n.key.as_deref() == Some("cap:skill:plan"))
+        );
+        let meta_dbg = fs::read_to_string(dir.join("meta.json")).unwrap_or_default();
+        assert!(
+            !mind.stats().last_capability_sync.is_empty(),
+            "meta={meta_dbg}"
+        );
+        // Add a custom skill, sync sees it; remove it, sync archives it.
+        fs::write(
+            paths.skills.join("custom-sync-test.md"),
+            "---\nname: custom-sync-test\ndescription: temp skill\n---\nbody\n",
+        )
+        .unwrap();
+        let count2 = sync_capabilities_at(&dir, &paths).unwrap();
+        assert_eq!(count2, count1 + 1);
+        let mind = Mind::load_at(&dir).unwrap();
+        let custom = mind
+            .find_by_key(NodeKind::Skill, "cap:skill:custom-sync-test")
+            .unwrap();
+        assert_eq!(custom.status, NodeStatus::Active);
+        let custom_id = custom.id.clone();
+        fs::remove_file(paths.skills.join("custom-sync-test.md")).unwrap();
+        let _ = sync_capabilities_at(&dir, &paths).unwrap();
+        let mind = Mind::load_at(&dir).unwrap();
+        assert_eq!(mind.get(&custom_id).unwrap().status, NodeStatus::Archived);
+        // Meta sync timestamp makes due check false; missing meta is due.
+        assert!(!capability_sync_due_at(&dir));
+        let other = tempfile::tempdir().unwrap();
+        assert!(capability_sync_due_at(other.path()));
     }
 }
