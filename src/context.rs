@@ -119,6 +119,16 @@ pub fn recent_facts_block(paths: &HarnessPaths, max_items: usize, max_chars: usi
     truncate_chars(out.trim_end(), max_chars)
 }
 
+fn default_mind_dir() -> Option<std::path::PathBuf> {
+    // Unit tests must never read the real user-level mind store; integration
+    // and production binaries have cfg!(test) == false and use HARNESS_HOME.
+    if cfg!(test) {
+        None
+    } else {
+        Some(crate::util::harness_home().join("mind"))
+    }
+}
+
 /// Build the full system prompt for a coding session.
 pub fn build_system_prompt(
     paths: &HarnessPaths,
@@ -127,6 +137,38 @@ pub fn build_system_prompt(
     approval_label: &str,
     trusted: bool,
 ) -> String {
+    build_system_prompt_tracked(paths, config, project, approval_label, trusted).0
+}
+
+/// Build the system prompt and return the Mind node IDs injected as notes.
+pub fn build_system_prompt_tracked(
+    paths: &HarnessPaths,
+    config: &Config,
+    project: &ProjectInfo,
+    approval_label: &str,
+    trusted: bool,
+) -> (String, Vec<String>) {
+    let mind_dir = default_mind_dir();
+    build_system_prompt_with_mind(
+        paths,
+        config,
+        project,
+        approval_label,
+        trusted,
+        mind_dir.as_deref(),
+    )
+}
+
+/// Build the system prompt with an explicit Mind directory (None disables
+/// injection). Returns `(prompt, injected_node_ids)`.
+pub fn build_system_prompt_with_mind(
+    paths: &HarnessPaths,
+    config: &Config,
+    project: &ProjectInfo,
+    approval_label: &str,
+    trusted: bool,
+    mind_dir: Option<&Path>,
+) -> (String, Vec<String>) {
     let budget = config.max_context_chars.max(8_000);
     let project_ctx = detect::render_context(project);
     let rules = load_rules_bundle(&paths.root, paths, (budget / 3).clamp(2_500, 14_000));
@@ -138,6 +180,23 @@ pub fn build_system_prompt(
         .filter(|t| !t.is_empty())
         .map(|t| format!("\n\n## Custom system instructions (.harness/prompts/system.md)\n\n{t}"))
         .unwrap_or_default();
+    let mut mind_section = String::new();
+    let mut mind_ids = Vec::new();
+    if config.mind.enabled && config.mind.inject {
+        if let Some(dir) = mind_dir {
+            if let Ok((block, ids)) = crate::mind::mind_notes_block_at(
+                dir,
+                &paths.root,
+                &project.name,
+                config.mind.inject_max_chars,
+            ) {
+                if !block.is_empty() {
+                    mind_section = format!("\n\n{block}");
+                    mind_ids = ids;
+                }
+            }
+        }
+    }
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -168,14 +227,14 @@ You are the body around the model: you turn goals into verified, workspace-conta
 - When done, your final message must be readable without tool output: what changed, how it was verified, and any remaining issues.\n\n\
 ## Project snapshot\n\n{project_ctx}\n\n\
 ## Skills index\n\n{skills_idx}\n\n\
-## Relevant memory (latest saved facts)\n\n{facts}\n\n\
+## Relevant memory (latest saved facts)\n\n{facts}{mind_section}\n\n\
 ## Project rules\n\n{rules}{custom_prompt}\n",
         root = paths.root.display(),
         today = today_utc(),
         approval = approval_label,
         trusted = if trusted { "yes" } else { "no (untrusted: hooks are skipped)" },
     ));
-    out
+    (out, mind_ids)
 }
 
 #[cfg(test)]
@@ -247,5 +306,123 @@ mod tests {
         assert!(prompt.contains("widget lives in src/widget.rs"));
         assert!(prompt.contains("plan [builtin]"));
         assert!(prompt.contains("Approval mode: ask"));
+    }
+
+    #[test]
+    fn mind_notes_injected_after_facts_with_cap_and_disabled_omits() {
+        use crate::mind::{
+            GapSignal, Mind, Node, NodeKind, NodeStatus, Origin, Source, record_gap_at,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let paths = HarnessPaths::new(&root);
+        fs::create_dir_all(paths.dir.join("prompts")).unwrap();
+        let mind_home = tempfile::tempdir().unwrap();
+        let mind_dir = mind_home.path().join("mind");
+        let project = detect::scan_project(&root).unwrap();
+        let project_name = project.name.clone();
+        record_gap_at(
+            &mind_dir,
+            GapSignal {
+                key: "missing_tool:pdf".into(),
+                title: "Missing PDF tool".into(),
+                body: "gap secret body".into(),
+                demand: 2.0,
+                origin: Origin::Agent,
+            },
+            &root,
+            Some("s1"),
+        )
+        .unwrap();
+        {
+            let mut mind = Mind::load_at(&mind_dir).unwrap();
+            let now = crate::util::utc_now_iso();
+            let fact = Node {
+                id: String::new(),
+                kind: NodeKind::Fact,
+                key: Some("fact:notes".into()),
+                title: format!("{project_name} fact"),
+                body: "FACT_BODY_SHORT".into(),
+                tags: vec![],
+                source: Source::default(),
+                status: NodeStatus::Active,
+                demand: 0.0,
+                pull: 0.0,
+                license: None,
+                url: None,
+                occurrences: 1,
+                sessions: vec![],
+                created: now.clone(),
+                updated: now.clone(),
+                last_reinforced: now,
+            };
+            mind.upsert_node(fact).unwrap();
+        }
+        let traced = build_system_prompt_with_mind(
+            &paths,
+            &Config::default(),
+            &project,
+            "read-only",
+            false,
+            Some(&mind_dir),
+        );
+        let (prompt, ids) = traced;
+        assert!(!ids.is_empty());
+        assert!(prompt.contains(crate::mind::MIND_NOTES_HEADER));
+        assert!(prompt.contains("<mind-notes>"));
+        assert!(prompt.contains("</mind-notes>"));
+        assert!(prompt.contains(crate::mind::MIND_NOTES_RULE));
+        assert!(prompt.contains("Missing PDF tool"));
+        assert!(prompt.contains("FACT_BODY_SHORT"));
+        assert!(!prompt.contains("gap secret body"));
+        let facts_pos = prompt
+            .find("## Relevant memory (latest saved facts)")
+            .unwrap();
+        let mind_pos = prompt.find(crate::mind::MIND_NOTES_HEADER).unwrap();
+        let rules_pos = prompt.find("## Project rules").unwrap();
+        assert!(facts_pos < mind_pos && mind_pos < rules_pos);
+        // Disabled inject omits the block; missing dir omits too.
+        let mut disabled = Config::default();
+        disabled.mind.inject = false;
+        let (p2, ids2) = build_system_prompt_with_mind(
+            &paths,
+            &disabled,
+            &project,
+            "read-only",
+            false,
+            Some(&mind_dir),
+        );
+        assert!(ids2.is_empty());
+        assert!(!p2.contains(crate::mind::MIND_NOTES_HEADER));
+        let missing = mind_home.path().join("missing-mind");
+        let (p3, ids3) = build_system_prompt_with_mind(
+            &paths,
+            &Config::default(),
+            &project,
+            "read-only",
+            false,
+            Some(&missing),
+        );
+        assert!(ids3.is_empty());
+        assert!(!p3.contains(crate::mind::MIND_NOTES_HEADER));
+        // Hard inject_max_chars cap on the block.
+        let mut capped = Config::default();
+        capped.mind.inject_max_chars = 500;
+        let (p4, _ids4) = build_system_prompt_with_mind(
+            &paths,
+            &capped,
+            &project,
+            "read-only",
+            false,
+            Some(&mind_dir),
+        );
+        let start = p4.find(crate::mind::MIND_NOTES_HEADER).unwrap();
+        let end = p4[start..].find("</mind-notes>").unwrap() + "</mind-notes>".len();
+        let block = &p4[start..start + end];
+        assert!(
+            block.chars().count() <= 500,
+            "block len {}",
+            block.chars().count()
+        );
     }
 }

@@ -567,8 +567,6 @@ impl AgentSession {
             .project
             .clone()
             .unwrap_or_else(|| context::load_context_project(&paths));
-        let system_prompt =
-            context::build_system_prompt(&paths, &config, &project, approval.label(), trusted);
 
         let existing: Option<String> = if options.resume {
             match &options.session_id {
@@ -633,7 +631,7 @@ impl AgentSession {
                 }),
             );
         }
-        if config.mind.enabled && approval != ApprovalMode::ReadOnly {
+        if !cfg!(test) && config.mind.enabled && approval != ApprovalMode::ReadOnly {
             if let Err(e) = crate::mind::sync_capabilities_if_due(&paths) {
                 let _ = memory::log_event(
                     &paths,
@@ -645,6 +643,23 @@ impl AgentSession {
                     }),
                 );
             }
+        }
+        let (system_prompt, mind_node_ids) = context::build_system_prompt_tracked(
+            &paths,
+            &config,
+            &project,
+            approval.label(),
+            trusted,
+        );
+        if !resumed && !mind_node_ids.is_empty() {
+            let _ = memory::log_event(
+                &paths,
+                &session_id,
+                json!({
+                    "type": crate::mind::events::MIND_INJECT,
+                    "node_ids": mind_node_ids,
+                }),
+            );
         }
         let forced_final = config.forced_final;
         let temperature = config.temperature;
