@@ -95,26 +95,34 @@ fn keychain_get(env_key: &str) -> Option<String> {
 }
 
 fn keychain_set(env_key: &str, value: &str) -> Result<(), String> {
+    // Use `security -i` (interactive command mode over stdin) with `-X <hex>`
+    // instead of `add-generic-password -w`: `-w` prompts on /dev/tty when the
+    // harness has a controlling terminal (e.g. dashboard launched from a
+    // terminal), which hangs forever because stdin is a pipe. `security -i`
+    // reads the command from the pipe, never prompts on /dev/tty, and keeps the
+    // secret out of process argv (hex is sent over stdin).
+    let hex: String = value
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let command = format!(
+        "add-generic-password -a {env_key} -s {} -U -X {hex}\n",
+        keychain_service()
+    );
     let mut child = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-a",
-            env_key,
-            "-s",
-            &keychain_service(),
-            "-U",
-            "-w",
-        ])
+        .arg("-i")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("start `security` for Keychain: {e}"))?;
+        .map_err(|e| format!("start `security -i` for Keychain write: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        // `security add-generic-password -w` prompts twice on stdin; feed both
-        // lines over the pipe so the secret never appears in process argv.
-        let _ = stdin.write_all(format!("{value}\n{value}\n").as_bytes());
+        stdin
+            .write_all(command.as_bytes())
+            .map_err(|e| format!("write Keychain command: {e}"))?;
         let _ = stdin.flush();
+        // Dropping stdin closes the pipe; security -i exits on EOF.
     }
     let out = child
         .wait_with_output()

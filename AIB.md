@@ -616,3 +616,12 @@ runs, UI/TUI editor surface.
   `Connected — 2 models available at http://127.0.0.1:11434/v1`, no browser console errors.
   `uh models --provider ollama --json` returns connected true count 2. Actual user key store was
   empty at diagnosis (`keys list` set: []) — user needs to click Save key after restart.
+
+### Post-AIB v0.9.1 Keychain hang fix
+
+- Root cause of user's stuck "Saving key…": dashboard launched from Terminal gives `/usr/bin/security
+  add-generic-password -w` a controlling tty; its password prompt reads `/dev/tty` (ignoring our
+  stdin pipe), leaving orphan security processes waiting. Fixed in `credentials.rs::keychain_set` by
+  calling `security -i` and sending `add-generic-password ... -U -X <hex>` over stdin (no tty
+  prompt, no secret in argv, exits on EOF). Verified via real pty-forked dashboard with temp
+  HARNESS_HOME: POST /api/keys returned in 0.049s, source stored, key not echoed, remove=true.

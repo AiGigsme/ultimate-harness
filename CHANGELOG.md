@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.1 — 2026-12-18 (fix hanging "Saving key…" on macOS Keychain)
+
+- **Fix:** `security add-generic-password -w` prompts on `/dev/tty` when `uh` has a controlling
+  terminal (the normal case for a dashboard started from Terminal). Because the key was fed over a
+  pipe, `security` sat waiting forever and the dashboard stayed on "Saving key…". Keychain writes now
+  use `security -i` (interactive command mode over stdin) with `-X <hex>`, which never prompts on
+  `/dev/tty`, exits on EOF, supports arbitrary password characters, and keeps the secret out of
+  process argv. Verified in a real pseudo-terminal dashboard: `POST /api/keys` for `grok` returns in
+  ~0.05s, stores in macOS Keychain (`source: stored`), never echoes the key, and remove deletes it.
+- **Tests:** 84 unit + 30 CLI = 114 tests unchanged (integration tests use `HARNESS_SECRETS_BACKEND=file`);
+  local Keychain path verified with a forced-pty dashboard smoke.
+
 ## v0.9.0 — 2026-12-18 (connected status + available models for hosted/local providers)
 
 - **Live connection status with green dots:** new `GET /api/models?provider=ID[&base_url=URL]` probes
