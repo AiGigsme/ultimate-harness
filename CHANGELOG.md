@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.9.2 — 2026-12-18 (model dropdowns for connected providers and hierarchy)
+
+- **Model / provider card:** Model is now a real **dropdown** (`<select>`) populated from the
+  connected provider's available models (e.g. all 12 Grok models from xAI `/models`, or the running
+  Ollama models). Selecting a model fills the hidden value used by **Save user model**; saved values
+  not currently listed are preserved as `(saved)` options. Provider dropdown change probes and
+  repopulates the model dropdown; quick-pick chips remain.
+- **Model hierarchy card:** Director and worker **model** fields are now dropdowns populated from
+  each provider's connected model list (e.g. Grok 12 models for director, Ollama models for worker);
+  saved values not currently listed are preserved as `(saved)` options; changing a hierarchy
+  provider reprobes its models. Hidden input keeps save behavior/API unchanged.
+- **Selected model reflects in hierarchy:** saving a user model in the Model/provider card
+  automatically updates the matching hierarchy side — hosted providers (Grok/Claude/Gemini/ChatGPT/…)
+  update **director**, local providers (Ollama/LM Studio/llama.cpp) update **worker** — while
+  preserving the other side; toast reports which role was updated and the hierarchy dropdowns
+  refresh. When hierarchy is empty, the card prefills the appropriate side from the current saved
+  selection (e.g. Ollama `gpt-oss:20b` → worker) and notes "click Save hierarchy to apply".
+- **Tests:** 84 unit + 30 CLI = 114 tests; eval 9/9 52/52; fmt/clippy clean. Dashboard JS syntax
+  checked; live browser smoke on installed build confirms 12 model options in the dropdown.
+
 ## v0.9.1 — 2026-12-18 (fix hanging "Saving key…" on macOS Keychain)
 
 - **Fix:** `security add-generic-password -w` prompts on `/dev/tty` when `uh` has a controlling

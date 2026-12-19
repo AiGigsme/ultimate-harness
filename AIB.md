@@ -637,3 +637,12 @@ runs, UI/TUI editor surface.
   eval 9/9 52/52. Pseudo-terminal dashboard + macOS Keychain temp-home smoke: POST /api/keys 0.049s,
   source stored, no secret echo, remove true. Killed two orphaned `security add-generic-password -w`
   processes from the user's stuck 0.9.0 dashboard; user restarts dashboard to pick up 0.9.1.
+
+### Post-AIB v0.9.2 model dropdowns
+
+- Dashboard Model/provider card Model field changed to `<select id="mModelSelect">` populated on
+  provider probe with available models (12 xAI Grok models / running Ollama models), synced to
+  hidden `mModel` for save; saved values not in the list kept as `(saved)` options. Hierarchy
+  Director/Worker model fields are dropdowns (`hDirModelSelect`, `hWorkerModelSelect`) probed from
+  their providers, synced to hidden inputs; provider change reprobes models. Tested JS syntax and
+  live browser smoke with real xAI key (12 options) and Ollama.

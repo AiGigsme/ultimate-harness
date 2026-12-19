@@ -389,9 +389,10 @@ uh doctor
 The dashboard **Controls** tab has a **Connection status** card with green/yellow/red dots for every
 keyed provider plus local Ollama (green = connected + model count, yellow = needs key, red = not
 connected), an **API keys / secrets** card (pick provider, paste key, Save key → immediately tests the
-connection), a **Model / provider** card that lists available models as clickable chips/datalist
-(for hosted providers with a valid key and for local Ollama when it is running), and a **Model
-hierarchy** card. `uh models --provider <id>` does the same from the CLI.
+connection), a **Model / provider** card with a **model dropdown** populated from the connected
+provider's available models (plus quick-pick chips; works for hosted providers with a valid key and
+for local Ollama when it is running), and a **Model hierarchy** card whose director/worker model
+fields are also dropdowns populated from each connected provider's models. `uh models --provider <id>` does the same from the CLI.
 
 Where secrets live:
 - **macOS (default):** login **Keychain**, OS-encrypted at rest, under a service scoped to the
