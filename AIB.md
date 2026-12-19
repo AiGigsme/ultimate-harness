@@ -748,3 +748,13 @@ runs, UI/TUI editor surface.
 - Live update installed 0.10.1 → 0.10.2 SHA-256 verified; installed eval 9/9 52/52. User's running
   dashboard job (v2 with qwen3.6:35b) was not restarted; note to let constructor finish before
   restarting dashboard to load unified Live Trace.
+
+### Post-AIB v0.11.0 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50452354677` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.11.0` (`uh-macos-aarch64` signed
+  sha256 `3952bbbf1b8ca6b384e5cf2cc21c8fcc1c9c2e850b810497ffab56d2cd11924c`, `uh-linux-x86_64` sha256
+  `15acc5e64a171d2428fef32a4c1c6fffd62ee81194bb8e8cd8234c74aec66ab5`, `SHA256SUMS`).
+- Live update installed 0.10.2 → 0.11.0 SHA-256 verified; installed eval 9/9 52/52. User's v2
+  qwen3.6 construction ended partial 4 merged / 2 no_changes; Manager loop released for next run.

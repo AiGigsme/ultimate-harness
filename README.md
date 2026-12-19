@@ -748,7 +748,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-v0.11.0 adds a Constructor **Manager** that executes plan tasks one at a time (director gives
+Published `v0.11.0` (CI run 50452354677 green Ubuntu + macOS; release
+`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.11.0`, signed macOS asset
+`3952bbbf…`, live `uh update --apply --json` 0.10.2 → 0.11.0 verified). v0.11.0 adds a Constructor **Manager** that executes plan tasks one at a time (director gives
 direction per step from the plan/context, worker executes, Manager verifies commits and merges,
 retries no-change/failed tasks with feedback) instead of batching all tasks at workers at once.
 
