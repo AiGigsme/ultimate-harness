@@ -711,7 +711,12 @@ with Rust 1.100.1: 84 unit + 30 end-to-end CLI tests (114 total) passing, Clippy
 `cargo fmt --check` clean, offline `uh eval` 9 scenarios / 52 checks. v0.9.0 adds live provider
 connection status with green dots + available model discovery (`GET /api/models`, `uh models`,
 dashboard Connection status card and model chips) for hosted keys and running local Ollama. Previous
-v0.8.0 release: CI run 50410641545 green on Ubuntu + macOS and release
+v0.9.0 release: CI run 50416880213 green on Ubuntu + macOS and release
+`https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.0` (`uh-macos-aarch64` signed
+sha256 `a5061ee0…`, `uh-linux-x86_64`, `SHA256SUMS`); live `uh update --apply --json` upgraded
+0.8.0 → 0.9.0 with SHA-256 verification, and installed dashboard live-smoked against running Ollama
+(green `Ollama connected · 2 models`, chips `gpt-oss:20b` and `qwen3.6:35b-a3b-64k`, no console
+errors). v0.8.0 release: CI run 50410641545 green on Ubuntu + macOS and release
 `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.8.0` (`uh-macos-aarch64` signed
 sha256 `7710afe1…`, `uh-linux-x86_64`, `SHA256SUMS`); live `uh update --apply --json` upgraded
 0.7.2 → 0.8.0 with SHA-256 verification, installed eval 9/9 52/52, and installed keys/dashboard

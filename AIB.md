@@ -602,3 +602,17 @@ runs, UI/TUI editor surface.
   chips for keyed providers and Ollama, auto-probe on open/save, model datalist + clickable chips,
   and immediate save-key connection test. Tests covered in p7 (/api/models success + failure) and
   p9 (`uh models` stored-key + Ollama + remove guidance); 84 unit + 30 CLI = 114.
+
+### Post-AIB v0.9.0 release evidence
+
+- CI run `https://github.com/AiGigsme/ultimate-harness/actions/runs/50416880213` green on
+  `ubuntu-latest` + `macos-latest`; release
+  `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.9.0` (`uh-macos-aarch64` signed
+  sha256 `a5061ee030ac7b5a3ebf98504ba1648e64cc87a22193c93e5edd548991d9f3ba`, `uh-linux-x86_64` sha256
+  `28f2e121590ec18360014ee7e8e67075dedbd0e11236e97719343b02d90887f9`, `SHA256SUMS`).
+- Live `uh update --apply --json` upgraded installed 0.8.0 → 0.9.0 (SHA-256 verified); installed
+  eval 9/9 52/52. Live dashboard smoke (installed 0.9.0, real background Ollama): Controls status
+  chip `Ollama connected · 2 models`, model chips `gpt-oss:20b` / `qwen3.6:35b-a3b-64k`, status
+  `Connected — 2 models available at http://127.0.0.1:11434/v1`, no browser console errors.
+  `uh models --provider ollama --json` returns connected true count 2. Actual user key store was
+  empty at diagnosis (`keys list` set: []) — user needs to click Save key after restart.
