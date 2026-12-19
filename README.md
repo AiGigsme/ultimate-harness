@@ -469,10 +469,13 @@ uh dashboard
   before each task the Manager asks the **director** model for a short direction from the
   Orchestrator plan, completed task summaries, existing project files and previous failure feedback;
   the **worker** model executes that single task in an isolated worktree; Manager verifies the task
-  actually committed files, merges clean work into the project before moving to the next task, and
-  retries no-change/failed tasks once with corrective feedback (max 2 attempts). Still-empty tasks
-  are marked `no_changes`; failed ones `failed`; job ends `done`, `partial`, or `failed` honestly.
-  Progress (`step X/Y (current task)`, Manager direction/retry/merged log) streams live. Plans/results
+  actually committed files **and runs the detected test command in the sandboxed worktree**; only
+  passing work is merged before moving to the next task. No-change/failed/test-failing tasks are
+  retried once with corrective feedback (max 2 attempts); a still-failing verification is not merged
+  and keeps its worktree for review. Still-empty tasks are marked `no_changes`; failed ones `failed`;
+  job ends `done`, `partial`, or `failed` honestly. Progress (`step X/Y (current task)`, Manager
+  direction / verification passed/failed / retry / merged log, `verified N · test-fail N`) streams
+  live. Plans/results
   live in `~/.ultimate-harness/orchestrator.json` (never project files). The director/worker
   hierarchy only applies when the dashboard workspace is trusted (`uh trust` / developer profile);
   in a locked workspace both routes fall back to your saved user model selection. Merge conflicts
@@ -750,7 +753,12 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 Published `v0.11.0` (CI run 50452354677 green Ubuntu + macOS; release
 `https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.11.0`, signed macOS asset
-`3952bbbf…`, live `uh update --apply --json` 0.10.2 → 0.11.0 verified). v0.11.0 adds a Constructor **Manager** that executes plan tasks one at a time (director gives
+`3952bbbf…`, live `uh update --apply --json` 0.10.2 → 0.11.0 verified). v0.12.0 adds the Manager **verification gate**: each task's worktree is scanned for its stack test
+command and run under the sandbox before merge; failing tests feed their output back to the Director
+Manager + worker for a retry, and nothing failing is merged (worktree kept for review if retry still
+fails).
+
+v0.11.0 adds a Constructor **Manager** that executes plan tasks one at a time (director gives
 direction per step from the plan/context, worker executes, Manager verifies commits and merges,
 retries no-change/failed tasks with feedback) instead of batching all tasks at workers at once.
 

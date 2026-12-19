@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.12.0 — 2026-12-19 (Manager verification gate: tests must pass before merge)
+
+- **Manager test verification gate:** after a worker task commits changes in its worktree and before
+  merging, the Constructor Manager now detects the worktree's stack/test command
+  (`detect::scan_project` primary stack `.test`, e.g. `python3 -m unittest discover -v`,
+  `python3 -m pytest -q`, `cargo test`, …) and runs it in the sandboxed worktree (default sandbox
+  policy, 180s timeout, `PYTHONDONTWRITEBYTECODE=1`).
+  - **Passed:** logs `Verification passed for <task>: \`<cmd>\``, merges, increments
+    `ConstructorJob.verified`, adds `verified \`cmd\`` to the plan task note.
+  - **Skipped:** no test command detected — logs `Verification skipped for <task> (no test command
+    detected)` and merges based on the commit check as before.
+  - **Failed:** logs `Verification failed (... attempt N): \`cmd\` — <output tail>`, increments
+    `verify_failed`, discards that attempt's worktree/branch, and retries (max 2 attempts) with the
+    test command + failure output fed back to the Director Manager and worker as corrective
+    direction. If the retry still fails verification, the task is marked `failed`, is **not merged**,
+    the worktree is kept for review, and job ends `partial`/`failed`. Nothing failing reaches `main`.
+- **State/UI:** `ConstructorJob.verified` / `verify_failed` (serde default); Constructor status shows
+  `verified N · test-fail N`; Constructor description/README explain the test gate.
+- **Tests:** new `p13_manager_verification_gate_retries_failing_tests` drives a real Python project:
+  attempt 1 commits `gate.py` returning 1 + a failing `unittest`; sandboxed verification fails;
+  Manager retries with failure feedback; attempt 2 fixes `gate.py` to return 2; verification passes
+  and merges (`done`, merged 1, verified 1, verify_failed 1, failed 0, empty 0 — `main` only receives
+  passing code). p12 still covers no-test-command skip path. 85 unit + 33 CLI = 118 tests; eval 9/9
+  52/52; fmt/clippy clean.
+
 ## v0.11.0 — 2026-12-19 (Constructor Manager: one task at a time, directed + verified + retried)
 
 - **Constructor Manager loop:** instead of throwing all plan tasks at workers at once, Constructor

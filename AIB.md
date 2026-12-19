@@ -758,3 +758,10 @@ runs, UI/TUI editor surface.
   `15acc5e64a171d2428fef32a4c1c6fffd62ee81194bb8e8cd8234c74aec66ab5`, `SHA256SUMS`).
 - Live update installed 0.10.2 → 0.11.0 SHA-256 verified; installed eval 9/9 52/52. User's v2
   qwen3.6 construction ended partial 4 merged / 2 no_changes; Manager loop released for next run.
+
+### Post-AIB v0.12.0 Manager verification gate
+
+- Manager now runs detected test command in sandboxed worktree before merging; failing tests become
+  Manager/worker retry feedback; non-passing work is never merged (worktree kept after final failure);
+  job tracks verified/verify_failed and UI shows them. p13 test validates failing attempt retry and
+  passing merge; 118 tests.

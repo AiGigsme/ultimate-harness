@@ -3731,3 +3731,168 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn p13_manager_verification_gate_retries_failing_tests() {
+    use std::io::{BufRead, BufReader};
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let plan_json = serde_json::json!({
+        "project_name": "gate-demo",
+        "summary": "Tiny project to test Manager verification gate.",
+        "stack": ["python"],
+        "tasks": [{"title": "Create gate module", "description": "Create gate.py returning 2 and test_gate.py."}]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create pyproject.toml, gate.py and test_gate.py."}"#),
+        final_msg(r#"{"instruction":"Fix gate.py so tests pass."}"#),
+    ]);
+    let pyproject = "[project]\nname = \"gate-demo\"\nversion = \"0.1.0\"\n";
+    let test_src = "import unittest\nfrom gate import value\n\nclass GateTest(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(value(), 2)\n";
+    let failing_gate = "def value():\n    return 1\n";
+    let passing_gate = "def value():\n    return 2\n";
+    let mut builder_responses = Vec::new();
+    for (label, gate_src) in [("a1", failing_gate), ("a2", passing_gate)] {
+        builder_responses.push(tool_call(
+            &format!("w1-{label}"),
+            "write_file",
+            &serde_json::json!({"path":"pyproject.toml","content":pyproject}).to_string(),
+        ));
+        builder_responses.push(tool_call(
+            &format!("w2-{label}"),
+            "write_file",
+            &serde_json::json!({"path":"test_gate.py","content":test_src}).to_string(),
+        ));
+        builder_responses.push(tool_call(
+            &format!("w3-{label}"),
+            "write_file",
+            &serde_json::json!({"path":"gate.py","content":gate_src}).to_string(),
+        ));
+        builder_responses.push(final_msg("files written"));
+    }
+    let (builder_base, _builder_rx) = scripted_server(builder_responses);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let mut child = env
+        .cmd(&["dashboard", "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Dashboard: ") {
+            url = rest.to_string();
+            break;
+        }
+    }
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "no dashboard url: {url}"
+    );
+    let (host_port, token) = url
+        .trim_start_matches("http://")
+        .split_once("/?token=")
+        .unwrap();
+    let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
+
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(token),
+        Some(&serde_json::json!({"goal":"Build a tiny passing python project"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _plan_req = planner_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let dest = env.root.join("built-gated");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(token),
+        Some(&serde_json::json!({"path": dest.to_string_lossy()})),
+    );
+    assert_eq!(status, 200, "{body}");
+    // Consume the two Manager direction requests (attempt 1 then retry after test failure).
+    let mgr1 = planner_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(mgr1.contains("planner-model") && mgr1.contains("Constructor Manager"));
+    let mgr2 = planner_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(
+        mgr2.contains("verification failed") || mgr2.contains("Output:"),
+        "retry manager request should include verification failure feedback: {}",
+        &mgr2[..mgr2.len().min(500)]
+    );
+    let mut final_state = Value::Null;
+    for _ in 0..300 {
+        let (_, body) = http_request(port, "GET", "/api/orchestrator", Some(token), None);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let status_field = v["state"]["constructor"]["status"].as_str().unwrap_or("");
+        if status_field != "running" && !status_field.is_empty() {
+            final_state = v;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !final_state.is_null(),
+        "verification gate job did not finish"
+    );
+    assert_eq!(
+        final_state["state"]["constructor"]["status"], "done",
+        "{}",
+        final_state["state"]["constructor"]
+    );
+    assert_eq!(final_state["state"]["constructor"]["merged"], 1);
+    assert_eq!(final_state["state"]["constructor"]["verified"], 1);
+    assert_eq!(final_state["state"]["constructor"]["verify_failed"], 1);
+    assert_eq!(final_state["state"]["constructor"]["failed"], 0);
+    assert_eq!(final_state["state"]["constructor"]["empty"], 0);
+    let log_text = final_state["state"]["constructor"]["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(log_text.contains("Verification failed"), "log: {log_text}");
+    assert!(log_text.contains("Verification passed"), "log: {log_text}");
+    assert!(log_text.contains("Merged task"), "log: {log_text}");
+    assert!(
+        log_text.contains("verified"),
+        "plan final note should mention verification"
+    );
+    assert_eq!(
+        fs::read_to_string(dest.join("gate.py")).unwrap(),
+        passing_gate
+    );
+    assert!(dest.join("test_gate.py").is_file());
+    assert_eq!(final_state["state"]["plan"]["tasks"][0]["status"], "done");
+    assert!(
+        final_state["state"]["plan"]["tasks"][0]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("verified")
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}

@@ -1588,7 +1588,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 </div><div class="sp"></div>
 <div class="card"><h3>Destination &amp; execution</h3>
  <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
- <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes, retries no-change/failed tasks with manager feedback, and merges clean worktrees before moving on. Conflicts keep their worktree for review.</p>
+ <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes <b>and passes the detected test command</b> (in the sandboxed worktree), retries no-change/failed/test-failing tasks with manager feedback, and merges verified work before moving on. Conflicts or failed verification after retry keep their worktree for review.</p>
  <div id="constructStatus" class="muted"></div><div class="sp"></div><div id="constructTasks"></div><div class="sp"></div><pre id="constructLog" style="max-height:260px">No job yet.</pre>
 </div>
 </section>
@@ -1841,7 +1841,7 @@ function renderOrchState(d){
   const status=el('constructStatus'),log=el('constructLog'),btn=el('constructStartBtn');
   if(status){
     if(!job){status.innerHTML=st.plan?'<span class="muted">Ready to start.</span>':'<span class="muted">No constructor job yet.</span>'}
-    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}merged ${job.merged||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>`}
+    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}merged ${job.merged||0} · verified ${job.verified||0} · test-fail ${job.verify_failed||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>`}
   }
   if(log&&job)log.textContent=(job.log||[]).join('\n')||'(no log yet)';
   if(btn)btn.disabled=!st.plan||(job&&job.status==='running');

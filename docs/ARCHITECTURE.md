@@ -703,3 +703,18 @@ are sandboxed even when invoked from another harness.
   `/api/sandbox/preset`. Frontend uses embedded canvas 3D projection for the mind map (drag/zoom/
   click select, domain dimming, detail card), chat renderer, plan/task cards with polling while
   constructor runs, route connection probes via `/api/models`, and sandbox resource/switch controls.
+
+## 23. v0.12.0 Manager verification gate
+
+- `orchestrator::verify_worktree` scans the worker worktree with `detect::scan_project`, selects the
+  primary stack test command (fallback first stack test), resolves default sandbox policy over the
+  worktree (unsandboxed fallback only if resolution fails), and runs
+  `exec::run_shell_sandboxed` (180s timeout, `PYTHONDONTWRITEBYTECODE=1`). Outcome: Passed{cmd},
+  Skipped, Failed{cmd, detail=head_tail_chars(output)}.
+- `run_constructor_job` calls it after commit detection (`HEAD..branch` commits > 0) before
+  `merge_task`: Passed increments job.verified and appends `verified <cmd>` note then merges; Skipped
+  logs skip and merges; Failed increments verify_failed and either discards worktree/branch + retries
+  (attempt < 2) with test output in manager/worker feedback, or marks task failed (not merged, keeps
+  worktree) after max attempts. Job fields verified/verify_failed serde default; UI shows
+  verified/test-fail counts.
+- p13 test drives a real Python unittest failure→feedback→fix→pass→merge.

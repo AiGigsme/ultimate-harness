@@ -20,9 +20,12 @@ use crate::agent::{Message, resolve_model_for_target};
 use crate::campaign::{self, CampaignOptions};
 use crate::config::{self, Config, HarnessPaths};
 use crate::credentials;
+use crate::detect;
+use crate::exec;
 use crate::http;
 use crate::init;
 use crate::provider::{self, ApiKind, TargetRequest, provider_for};
+use crate::sandbox::ResolvedSandbox;
 use crate::tasks;
 use crate::util::{harness_home, slugify, truncate_chars, unix_millis, utc_now_iso, write_atomic};
 
@@ -94,6 +97,10 @@ pub struct ConstructorJob {
     pub total_tasks: usize,
     #[serde(default)]
     pub current_task: String,
+    #[serde(default)]
+    pub verified: usize,
+    #[serde(default)]
+    pub verify_failed: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -732,6 +739,48 @@ fn set_plan_task(
     }
 }
 
+enum VerifyOutcome {
+    Passed { cmd: String },
+    Skipped,
+    Failed { cmd: String, detail: String },
+}
+
+fn verify_worktree(wt: &Path) -> VerifyOutcome {
+    let info = match detect::scan_project(wt) {
+        Ok(i) => i,
+        Err(_) => return VerifyOutcome::Skipped,
+    };
+    let cmd = info
+        .primary()
+        .and_then(|s| s.test.clone())
+        .or_else(|| info.stacks.iter().find_map(|s| s.test.clone()));
+    let Some(cmd) = cmd else {
+        return VerifyOutcome::Skipped;
+    };
+    let policy = Config::default().sandbox;
+    let sandbox = ResolvedSandbox::resolve(&policy, None, None, wt)
+        .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
+    let out = exec::run_shell_sandboxed(
+        wt,
+        &cmd,
+        180,
+        false,
+        None,
+        &[("PYTHONDONTWRITEBYTECODE", "1")],
+        &sandbox,
+    );
+    if out.success() {
+        VerifyOutcome::Passed { cmd }
+    } else {
+        let detail = format!(
+            "{} — {}",
+            out.summary_line(),
+            crate::util::head_tail_chars(out.combined().trim(), 1000, 1600)
+        );
+        VerifyOutcome::Failed { cmd, detail }
+    }
+}
+
 fn run_constructor_job(
     state: Arc<Mutex<ControlState>>,
     dest: PathBuf,
@@ -758,6 +807,8 @@ fn run_constructor_job(
     let mut merged = 0usize;
     let mut failed = 0usize;
     let mut empty = 0usize;
+    let mut verified = 0usize;
+    let mut verify_failed = 0usize;
     let mut completed: Vec<String> = Vec::new();
 
     for (i, task) in plan.tasks.iter().enumerate() {
@@ -893,36 +944,150 @@ fn run_constructor_job(
                                 empty += 1;
                             }
                         } else {
-                            match tasks::merge_task(&dest, &paths, &ct.id) {
-                                Ok(_) => {
-                                    merged += 1;
-                                    final_status = "done".to_string();
-                                    final_note = format!(
-                                        "merged into {} project; {}",
-                                        dest.display(),
-                                        summary
-                                    );
-                                    completed
-                                        .push(format!("- {} → {} (merged)", task.title, summary));
+                            let wt_path = PathBuf::from(&ct.worktree);
+                            match verify_worktree(&wt_path) {
+                                VerifyOutcome::Failed { cmd, detail } => {
+                                    verify_failed += 1;
                                     log_job(
                                         &state,
                                         format!(
-                                            "Merged task {}: {} (step {}/{})",
-                                            ct.id,
+                                            "Verification failed ({} attempt {attempts}): `{}` — {}",
                                             task.title,
-                                            i + 1,
-                                            total
+                                            cmd,
+                                            truncate_chars(detail.replace('\n', " ").as_str(), 320)
                                         ),
                                     );
-                                    break;
+                                    if let Ok(mut st) = state.lock() {
+                                        if let Some(job) = st.constructor.as_mut() {
+                                            job.verify_failed = verify_failed;
+                                            job.updated_at = utc_now_iso();
+                                        }
+                                        persist_locked(&st);
+                                    }
+                                    if attempts >= max_attempts {
+                                        final_status = "failed".to_string();
+                                        final_note = format!(
+                                            "verification failed after {attempts} attempt(s) (`{cmd}`): {detail}"
+                                        );
+                                        failed += 1;
+                                        // Keep the worktree for review.
+                                    } else {
+                                        // Discard this failed attempt and retry with test feedback.
+                                        if !ct.worktree.is_empty() && wt_path.is_dir() {
+                                            let _ = tasks::git(
+                                                &dest,
+                                                &["worktree", "remove", "--force", &ct.worktree],
+                                            );
+                                            let _ = tasks::git(&dest, &["worktree", "prune"]);
+                                        }
+                                        if !ct.branch.is_empty() {
+                                            let _ =
+                                                tasks::git(&dest, &["branch", "-D", &ct.branch]);
+                                        }
+                                        last_feedback = Some(format!(
+                                            "Attempt {attempts} committed changes but verification failed. Command: `{cmd}`. Output: {detail}. Fix the failing code/tests so the verification command passes."
+                                        ));
+                                        final_status = "failed".to_string();
+                                        final_note = format!(
+                                            "verification failed (attempt {attempts}): {detail}"
+                                        );
+                                    }
                                 }
-                                Err(e) => {
-                                    let msg = format!("merge failed for {}: {e}", ct.id);
-                                    log_job(&state, msg.clone());
-                                    final_status = "failed".to_string();
-                                    final_note = format!("{summary} | {msg}");
-                                    failed += 1;
-                                    break;
+                                VerifyOutcome::Skipped => {
+                                    log_job(
+                                        &state,
+                                        format!(
+                                            "Verification skipped for {} (no test command detected)",
+                                            task.title
+                                        ),
+                                    );
+                                    match tasks::merge_task(&dest, &paths, &ct.id) {
+                                        Ok(_) => {
+                                            merged += 1;
+                                            final_status = "done".to_string();
+                                            final_note = format!(
+                                                "merged into {} project; {}",
+                                                dest.display(),
+                                                summary
+                                            );
+                                            completed.push(format!(
+                                                "- {} → {} (merged)",
+                                                task.title, summary
+                                            ));
+                                            log_job(
+                                                &state,
+                                                format!(
+                                                    "Merged task {}: {} (step {}/{})",
+                                                    ct.id,
+                                                    task.title,
+                                                    i + 1,
+                                                    total
+                                                ),
+                                            );
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            let msg = format!("merge failed for {}: {e}", ct.id);
+                                            log_job(&state, msg.clone());
+                                            final_status = "failed".to_string();
+                                            final_note = format!("{summary} | {msg}");
+                                            failed += 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                                VerifyOutcome::Passed { cmd } => {
+                                    log_job(
+                                        &state,
+                                        format!(
+                                            "Verification passed for {}: `{}`",
+                                            task.title, cmd
+                                        ),
+                                    );
+                                    match tasks::merge_task(&dest, &paths, &ct.id) {
+                                        Ok(_) => {
+                                            merged += 1;
+                                            verified += 1;
+                                            final_status = "done".to_string();
+                                            final_note = format!(
+                                                "merged into {} project; verified `{}`; {}",
+                                                dest.display(),
+                                                cmd,
+                                                summary
+                                            );
+                                            completed.push(format!(
+                                                "- {} → {} (merged, verified)",
+                                                task.title, summary
+                                            ));
+                                            if let Ok(mut st) = state.lock() {
+                                                if let Some(job) = st.constructor.as_mut() {
+                                                    job.verified = verified;
+                                                    job.verify_failed = verify_failed;
+                                                    job.updated_at = utc_now_iso();
+                                                }
+                                                persist_locked(&st);
+                                            }
+                                            log_job(
+                                                &state,
+                                                format!(
+                                                    "Merged task {}: {} (step {}/{})",
+                                                    ct.id,
+                                                    task.title,
+                                                    i + 1,
+                                                    total
+                                                ),
+                                            );
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            let msg = format!("merge failed for {}: {e}", ct.id);
+                                            log_job(&state, msg.clone());
+                                            final_status = "failed".to_string();
+                                            final_note = format!("{summary} | {msg}");
+                                            failed += 1;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -958,6 +1123,8 @@ fn run_constructor_job(
                 job.merged = merged;
                 job.failed = failed;
                 job.empty = empty;
+                job.verified = verified;
+                job.verify_failed = verify_failed;
                 job.updated_at = utc_now_iso();
             }
             persist_locked(&st);
@@ -973,9 +1140,11 @@ fn run_constructor_job(
     log_job(
         &state,
         format!(
-            "Construction {} — {} merged, {} failed, {} no-change. Project: {}",
+            "Construction {} — {} merged, {} verified, {} verification-failures, {} failed, {} no-change. Project: {}",
             status,
             merged,
+            verified,
+            verify_failed,
             failed,
             empty,
             dest.display()
@@ -987,6 +1156,8 @@ fn run_constructor_job(
             job.merged = merged;
             job.failed = failed;
             job.empty = empty;
+            job.verified = verified;
+            job.verify_failed = verify_failed;
             job.current_task.clear();
             job.step = total;
             job.updated_at = utc_now_iso();
@@ -1088,6 +1259,8 @@ pub fn start_constructor(
         step: 0,
         total_tasks: plan.tasks.len(),
         current_task: String::new(),
+        verified: 0,
+        verify_failed: 0,
     };
     {
         let mut st = state
