@@ -1052,6 +1052,7 @@ pub fn planned_path_conflict(worktree: &Path, plan: &Plan) -> Option<String> {
     None
 }
 
+#[derive(Clone, Debug)]
 enum VerifyOutcome {
     Passed {
         cmd: String,
@@ -1062,7 +1063,28 @@ enum VerifyOutcome {
         cmd: String,
         detail: String,
         run_id: String,
+        tail: String,
     },
+}
+
+fn verify_outcome_run_id(outcome: &VerifyOutcome) -> Option<&str> {
+    match outcome {
+        VerifyOutcome::Passed { run_id, .. } | VerifyOutcome::Failed { run_id, .. } => {
+            if run_id.is_empty() {
+                None
+            } else {
+                Some(run_id.as_str())
+            }
+        }
+        VerifyOutcome::Skipped => None,
+    }
+}
+
+fn read_tail_lines(path: &Path, max_lines: usize) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
 }
 
 fn detect_test_command(root: &Path) -> Option<String> {
@@ -1091,33 +1113,35 @@ fn sanitize_run_part(s: &str) -> String {
     }
 }
 
-/// Run the resolved verify chain for one task through the bench runner inside
-/// the task worktree. Produces Workbench run `job-<job-id>-t<task-index>` and a
-/// Failed detail naming the failing step. Network steps are refused.
+/// Run the resolved verify chain through the bench runner inside `dir`.
+/// Produces Workbench run `run_id` and a Failed detail naming the failing step
+/// plus the last 30 lines of its output. Network steps are refused.
 #[allow(clippy::too_many_arguments)]
-fn verify_worktree_at(
+fn verify_dir_at(
     home: &Path,
-    wt: &Path,
+    dir: &Path,
     sandbox_mode: Option<SandboxMode>,
     job_id: &str,
     task_index: usize,
     plan: &Plan,
     project_verify: Option<&[VerifyStep]>,
     bench_cfg: &crate::config::BenchConfig,
+    run_id: &str,
+    pack_id: &str,
+    enforce_manifest: bool,
 ) -> VerifyOutcome {
     use crate::bench::risk::effective_class;
-    let mut chain = resolve_verify_chain(plan, project_verify, wt);
+    let mut chain = resolve_verify_chain(plan, project_verify, dir);
     // Origin plans append `uh adopted check-manifest .` to their verify chain,
     // but the uh-tool.json manifest is normally created by a later task. Keep
-    // the manifest gate on the final task (task_index == plan.tasks.len()),
-    // not on intermediate tasks that cannot have the manifest yet.
-    if plan.origin.is_some() && task_index < plan.tasks.len() {
+    // the manifest gate on the final task, not on intermediate tasks that
+    // cannot have the manifest yet.
+    if plan.origin.is_some() && !enforce_manifest {
         chain.retain(|s| s.command.trim() != "uh adopted check-manifest .");
     }
     if chain.is_empty() {
         return VerifyOutcome::Skipped;
     }
-    let run_id = format!("job-{}-t{}", sanitize_run_part(job_id), task_index);
     let chain_cmd = chain
         .iter()
         .map(|s| s.command.as_str())
@@ -1155,7 +1179,7 @@ fn verify_worktree_at(
             id,
             title: step.name.clone(),
             why: "Constructor verify chain step".to_string(),
-            cwd: wt.to_string_lossy().to_string(),
+            cwd: dir.to_string_lossy().to_string(),
             command: step.command.clone(),
             risk: step.risk.clone(),
             timeout_secs: 900,
@@ -1164,13 +1188,13 @@ fn verify_worktree_at(
     }
     let pack = crate::bench::BenchPack {
         bench_version: 1,
-        id: format!("verify-{}", sanitize_run_part(job_id)),
+        id: pack_id.to_string(),
         title: format!("Constructor verify chain for job {job_id} task {task_index}"),
         source: "uh".to_string(),
         items,
     };
     let policy = Config::default().sandbox;
-    let sandbox = ResolvedSandbox::resolve(&policy, sandbox_mode, None, wt)
+    let sandbox = ResolvedSandbox::resolve(&policy, sandbox_mode, None, dir)
         .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
     let requested = sandbox_mode.unwrap_or(policy.mode);
     let mut internal_bench = bench_cfg.clone();
@@ -1179,7 +1203,7 @@ fn verify_worktree_at(
     internal_bench.max_repairs = 0;
     let opts = crate::bench::run::RunOptions {
         home: home.to_path_buf(),
-        workspace_root: wt.to_path_buf(),
+        workspace_root: dir.to_path_buf(),
         bench: internal_bench,
         sandbox,
         sandbox_requested: requested,
@@ -1190,7 +1214,7 @@ fn verify_worktree_at(
         repair: crate::bench::repair::RepairHooks::default(),
         batch_approve_safe_attempted: false,
     };
-    match crate::bench::run::run_items_named(&pack, &[], &approvals, opts, Some(&run_id)) {
+    match crate::bench::run::run_items_named(&pack, &[], &approvals, opts, Some(run_id)) {
         Ok(handle) => match handle.wait() {
             Ok(run) => {
                 if let Some(item) = run.items.iter().find(|i| i.status != "passed") {
@@ -1203,35 +1227,245 @@ fn verify_worktree_at(
                             .unwrap_or_else(|| "refused".to_string()),
                         item.reasons.join("; ")
                     );
+                    let log_path = home
+                        .join("bench/runs")
+                        .join(run_id)
+                        .join(format!("{}.log", item.id));
+                    let tail = read_tail_lines(&log_path, 30);
                     VerifyOutcome::Failed {
                         cmd: item.command.clone(),
                         detail,
-                        run_id,
+                        run_id: run_id.to_string(),
+                        tail,
                     }
                 } else if run.status == "passed" {
                     VerifyOutcome::Passed {
                         cmd: chain_cmd,
-                        run_id,
+                        run_id: run_id.to_string(),
                     }
                 } else {
                     VerifyOutcome::Failed {
                         cmd: chain_cmd,
                         detail: format!("verify chain ended with status {}", run.status),
-                        run_id,
+                        run_id: run_id.to_string(),
+                        tail: String::new(),
                     }
                 }
             }
             Err(e) => VerifyOutcome::Failed {
                 cmd: chain_cmd,
                 detail: format!("verify run failed: {e}"),
-                run_id,
+                run_id: run_id.to_string(),
+                tail: String::new(),
             },
         },
         Err(e) => VerifyOutcome::Failed {
             cmd: chain_cmd,
             detail: format!("verify runner refused to start: {e}"),
-            run_id,
+            run_id: run_id.to_string(),
+            tail: String::new(),
         },
+    }
+}
+
+/// Run the resolved verify chain for one task inside the task worktree.
+#[allow(clippy::too_many_arguments)]
+fn verify_worktree_at(
+    home: &Path,
+    wt: &Path,
+    sandbox_mode: Option<SandboxMode>,
+    job_id: &str,
+    task_index: usize,
+    plan: &Plan,
+    project_verify: Option<&[VerifyStep]>,
+    bench_cfg: &crate::config::BenchConfig,
+) -> VerifyOutcome {
+    let run_id = format!("job-{}-t{}", sanitize_run_part(job_id), task_index);
+    let pack_id = format!("verify-{}", sanitize_run_part(job_id));
+    let enforce_manifest = plan.origin.is_none() || task_index >= plan.tasks.len();
+    verify_dir_at(
+        home,
+        wt,
+        sandbox_mode,
+        job_id,
+        task_index,
+        plan,
+        project_verify,
+        bench_cfg,
+        &run_id,
+        &pack_id,
+        enforce_manifest,
+    )
+}
+
+/// Verify destination's current HEAD through the cache (one run per HEAD).
+#[allow(clippy::too_many_arguments)]
+fn verify_base_cached(
+    home: &Path,
+    dest: &Path,
+    sandbox_mode: Option<SandboxMode>,
+    job_id: &str,
+    plan: &Plan,
+    project_verify: Option<&[VerifyStep]>,
+    bench_cfg: &crate::config::BenchConfig,
+    enforce_manifest: bool,
+    cache: &mut std::collections::HashMap<(String, bool), VerifyOutcome>,
+) -> VerifyOutcome {
+    let head = tasks::git(dest, &["rev-parse", "HEAD"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if head.is_empty() {
+        return VerifyOutcome::Failed {
+            cmd: "git rev-parse HEAD".to_string(),
+            detail: "destination has no HEAD commit".to_string(),
+            run_id: String::new(),
+            tail: String::new(),
+        };
+    }
+    let key = (head.clone(), enforce_manifest);
+    if let Some(outcome) = cache.get(&key) {
+        return outcome.clone();
+    }
+    let short = &head[..12.min(head.len())];
+    let run_id = format!("base-{}-{}", sanitize_run_part(job_id), short);
+    let pack_id = format!("verify-{}", sanitize_run_part(job_id));
+    let outcome = verify_dir_at(
+        home,
+        dest,
+        sandbox_mode,
+        job_id,
+        0,
+        plan,
+        project_verify,
+        bench_cfg,
+        &run_id,
+        &pack_id,
+        enforce_manifest,
+    );
+    cache.insert(key, outcome.clone());
+    outcome
+}
+
+#[derive(Clone, Copy, Default)]
+struct JobCounts {
+    merged: usize,
+    merged_unverified: usize,
+    failed: usize,
+    empty: usize,
+    verified: usize,
+    verify_failed: usize,
+}
+
+/// Verify destination HEAD after a merge; if it turned the base red, revert the
+/// merge commit (best-effort reset fallback) so the base stays green.
+#[allow(clippy::too_many_arguments)]
+fn verify_after_merge(
+    home: &Path,
+    dest: &Path,
+    sandbox_mode: Option<SandboxMode>,
+    job_id: &str,
+    plan: &Plan,
+    project_verify: Option<&[VerifyStep]>,
+    bench_cfg: &crate::config::BenchConfig,
+    merged_task_index: usize,
+    total_tasks: usize,
+    cache: &mut std::collections::HashMap<(String, bool), VerifyOutcome>,
+) -> VerifyOutcome {
+    let enforce_manifest = plan.origin.is_none() || merged_task_index + 1 >= total_tasks;
+    let outcome = verify_base_cached(
+        home,
+        dest,
+        sandbox_mode,
+        job_id,
+        plan,
+        project_verify,
+        bench_cfg,
+        enforce_manifest,
+        cache,
+    );
+    if matches!(outcome, VerifyOutcome::Failed { .. })
+        && tasks::git(dest, &["revert", "--no-edit", "-m", "1", "HEAD"]).is_err()
+    {
+        let _ = tasks::git(dest, &["reset", "--hard", "HEAD~1"]);
+    }
+    outcome
+}
+
+/// Stop the job because the destination base is red; skip remaining tasks
+/// without spending worker attempts and record the failing step + last 30 lines.
+#[allow(clippy::too_many_arguments)]
+fn stop_base_failing(
+    state: &Arc<Mutex<ControlState>>,
+    dest: &Path,
+    plan: &Plan,
+    first_remaining_index: usize,
+    last_merged_task: &str,
+    outcome: &VerifyOutcome,
+    counts: JobCounts,
+    job_id: &str,
+) {
+    let (cmd, detail, tail) = match outcome {
+        VerifyOutcome::Failed {
+            cmd, detail, tail, ..
+        } => (cmd.as_str(), detail.as_str(), tail.as_str()),
+        VerifyOutcome::Passed { .. } => return,
+        VerifyOutcome::Skipped => return,
+    };
+    let head = tasks::git(dest, &["rev-parse", "HEAD"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let short = &head[..12.min(head.len())];
+    let note = format!(
+        "base_failing at HEAD {short} after last merged task `{last_merged_task}`: failing step `{cmd}` — {detail}. Last 30 lines:\n{tail}"
+    );
+    log_job(state, format!("Stopping job: {note}"));
+    if let Ok(mut st) = state.lock() {
+        if let Some(p) = st.plan.as_mut() {
+            for j in first_remaining_index..p.tasks.len() {
+                p.tasks[j].status = "skipped".to_string();
+                p.tasks[j].note = "skipped (base failing)".to_string();
+            }
+        }
+        if let Some(job) = st.constructor.as_mut() {
+            job.status = "base_failing".to_string();
+            job.note = note.clone();
+            job.merged = counts.merged;
+            job.merged_unverified = counts.merged_unverified;
+            job.failed = counts.failed;
+            job.empty = counts.empty;
+            job.verified = counts.verified;
+            job.verify_failed = counts.verify_failed;
+            job.current_task.clear();
+            job.updated_at = utc_now_iso();
+        }
+        persist_locked(&st);
+    }
+    if let Some(origin) = &plan.origin {
+        let promo_status =
+            if counts.merged > 0 || counts.merged_unverified > 0 || counts.verified > 0 {
+                "partial"
+            } else {
+                "failed"
+            };
+        let mind_dir = harness_home().join("mind");
+        let _ = crate::mind::with_mind_lock(&mind_dir, |m| {
+            if let Some(mut node) = m.get(&origin.candidate_id).cloned() {
+                let mut pm = node
+                    .meta
+                    .get("promotion")
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                pm.insert("status".into(), serde_json::json!(promo_status));
+                pm.insert("job_id".into(), serde_json::json!(job_id));
+                pm.insert("updated_at".into(), serde_json::json!(utc_now_iso()));
+                node.meta
+                    .insert("promotion".into(), serde_json::Value::Object(pm));
+                m.upsert_node(node)?;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -1613,6 +1847,9 @@ fn run_constructor_job(
     let mut verified = 0usize;
     let mut verify_failed = 0usize;
     let mut completed: Vec<String> = Vec::new();
+    let mut last_merged_task: Option<String> = None;
+    let mut base_cache: std::collections::HashMap<(String, bool), VerifyOutcome> =
+        std::collections::HashMap::new();
 
     for (i, task) in plan.tasks.iter().enumerate() {
         if require_tests && i > 0 && detect_test_command(&dest).is_none() {
@@ -1634,6 +1871,50 @@ fn run_constructor_job(
                 persist_locked(&st);
             }
             return;
+        }
+        // X-2: before each task after task 1 verify destination HEAD; stop
+        // without spending worker attempts if the base is red.
+        if i > 0 {
+            let final_task_completed = plan
+                .tasks
+                .last()
+                .map(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
+                .unwrap_or(false);
+            let enforce_manifest = plan.origin.is_some() && final_task_completed;
+            let base_outcome = verify_base_cached(
+                &harness_home(),
+                &dest,
+                sandbox_mode,
+                &job_id,
+                &plan,
+                project_verify.as_deref(),
+                &root_cfg.bench,
+                enforce_manifest,
+                &mut base_cache,
+            );
+            if let Some(rid) = verify_outcome_run_id(&base_outcome) {
+                record_verify_run(&state, rid);
+            }
+            if let VerifyOutcome::Failed { .. } = &base_outcome {
+                stop_base_failing(
+                    &state,
+                    &dest,
+                    &plan,
+                    i,
+                    last_merged_task.as_deref().unwrap_or("initial HEAD"),
+                    &base_outcome,
+                    JobCounts {
+                        merged,
+                        merged_unverified,
+                        failed,
+                        empty,
+                        verified,
+                        verify_failed,
+                    },
+                    &job_id,
+                );
+                return;
+            }
         }
         let effective_steps = task.max_steps.unwrap_or(worker_max_steps).clamp(5, 100);
         log_job(
@@ -1658,6 +1939,8 @@ fn run_constructor_job(
         let mut last_feedback: Option<String> = pending_install_feedback.take();
         let mut attempts = 0usize;
         let max_attempts = 2usize;
+        let mut last_attempt_broke_base = false;
+        let mut broke_base_outcome: Option<VerifyOutcome> = None;
 
         while attempts < max_attempts {
             attempts += 1;
@@ -1846,6 +2129,7 @@ fn run_constructor_job(
                                     cmd,
                                     detail,
                                     run_id,
+                                    tail,
                                 } => {
                                     record_verify_run(&state, &run_id);
                                     verify_failed += 1;
@@ -1886,7 +2170,12 @@ fn run_constructor_job(
                                                 tasks::git(&dest, &["branch", "-D", &ct.branch]);
                                         }
                                         last_feedback = Some(format!(
-                                            "Attempt {attempts} committed changes but verification failed. Command: `{cmd}`. Output: {detail}. Fix the failing code/tests so the verification command passes."
+                                            "Attempt {attempts} committed changes but verification failed. Command: `{cmd}`. Output: {detail}. Fix the failing code/tests so the verification command passes.{}",
+                                            if tail.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" Last 30 lines:\n{tail}")
+                                            }
                                         ));
                                         final_status = "failed".to_string();
                                         final_note = format!(
@@ -1935,8 +2224,69 @@ fn run_constructor_job(
                                     }
                                     match tasks::merge_task(&dest, &paths, &ct.id) {
                                         Ok(_) => {
+                                            let base_after = verify_after_merge(
+                                                &harness_home(),
+                                                &dest,
+                                                sandbox_mode,
+                                                &job_id,
+                                                &plan,
+                                                project_verify.as_deref(),
+                                                &root_cfg.bench,
+                                                i,
+                                                total,
+                                                &mut base_cache,
+                                            );
+                                            if let Some(rid) = verify_outcome_run_id(&base_after) {
+                                                record_verify_run(&state, rid);
+                                            }
+                                            if let VerifyOutcome::Failed {
+                                                cmd, detail, tail, ..
+                                            } = base_after.clone()
+                                            {
+                                                verify_failed += 1;
+                                                let _ = tasks::update_task(
+                                                    &paths,
+                                                    &ct.id,
+                                                    Some("failed"),
+                                                    None,
+                                                    Some(&format!("failed (broke base): {detail}")),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                );
+                                                log_job(
+                                                    &state,
+                                                    format!(
+                                                        "Base verification failed after merging `{}`: `{}` — {}; merge reverted",
+                                                        task.title, cmd, detail
+                                                    ),
+                                                );
+                                                if let Ok(mut st) = state.lock() {
+                                                    if let Some(job) = st.constructor.as_mut() {
+                                                        job.verify_failed = verify_failed;
+                                                        job.updated_at = utc_now_iso();
+                                                    }
+                                                    persist_locked(&st);
+                                                }
+                                                last_feedback = Some(format!(
+                                                    "Attempt {attempts} merged but broke the base verification: `{cmd}` — {detail}. The merge was reverted. Fix the task so the full verify chain still passes on the destination HEAD. Output:\n{tail}"
+                                                ));
+                                                last_attempt_broke_base = true;
+                                                broke_base_outcome = Some(base_after);
+                                                final_status = "failed".to_string();
+                                                final_note = format!(
+                                                    "failed (broke base): `{cmd}` — {detail}"
+                                                );
+                                                if attempts >= max_attempts {
+                                                    failed += 1;
+                                                    break;
+                                                }
+                                                continue;
+                                            }
                                             merged += 1;
                                             merged_unverified += 1;
+                                            last_merged_task = Some(task.title.clone());
                                             final_status = "merged_unverified".to_string();
                                             final_note = format!(
                                                 "merged into {} project (unverified: no test command detected); {}",
@@ -1997,8 +2347,69 @@ fn run_constructor_job(
                                     );
                                     match tasks::merge_task(&dest, &paths, &ct.id) {
                                         Ok(_) => {
+                                            let base_after = verify_after_merge(
+                                                &harness_home(),
+                                                &dest,
+                                                sandbox_mode,
+                                                &job_id,
+                                                &plan,
+                                                project_verify.as_deref(),
+                                                &root_cfg.bench,
+                                                i,
+                                                total,
+                                                &mut base_cache,
+                                            );
+                                            if let Some(rid) = verify_outcome_run_id(&base_after) {
+                                                record_verify_run(&state, rid);
+                                            }
+                                            if let VerifyOutcome::Failed {
+                                                cmd, detail, tail, ..
+                                            } = base_after.clone()
+                                            {
+                                                verify_failed += 1;
+                                                let _ = tasks::update_task(
+                                                    &paths,
+                                                    &ct.id,
+                                                    Some("failed"),
+                                                    None,
+                                                    Some(&format!("failed (broke base): {detail}")),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                );
+                                                log_job(
+                                                    &state,
+                                                    format!(
+                                                        "Base verification failed after merging `{}`: `{}` — {}; merge reverted",
+                                                        task.title, cmd, detail
+                                                    ),
+                                                );
+                                                if let Ok(mut st) = state.lock() {
+                                                    if let Some(job) = st.constructor.as_mut() {
+                                                        job.verify_failed = verify_failed;
+                                                        job.updated_at = utc_now_iso();
+                                                    }
+                                                    persist_locked(&st);
+                                                }
+                                                last_feedback = Some(format!(
+                                                    "Attempt {attempts} merged but broke the base verification: `{cmd}` — {detail}. The merge was reverted. Fix the task so the full verify chain still passes on the destination HEAD. Output:\n{tail}"
+                                                ));
+                                                last_attempt_broke_base = true;
+                                                broke_base_outcome = Some(base_after);
+                                                final_status = "failed".to_string();
+                                                final_note = format!(
+                                                    "failed (broke base): `{cmd}` — {detail}"
+                                                );
+                                                if attempts >= max_attempts {
+                                                    failed += 1;
+                                                    break;
+                                                }
+                                                continue;
+                                            }
                                             merged += 1;
                                             verified += 1;
+                                            last_merged_task = Some(task.title.clone());
                                             final_status = "done".to_string();
                                             final_note = format!(
                                                 "merged into {} project; verified `{}`; {}",
@@ -2079,6 +2490,28 @@ fn run_constructor_job(
             }
         }
         set_plan_task(&state, i, &final_status, &final_note, &campaign_task_id);
+        if last_attempt_broke_base && final_status == "failed" {
+            if let Some(outcome) = broke_base_outcome.as_ref() {
+                stop_base_failing(
+                    &state,
+                    &dest,
+                    &plan,
+                    i + 1,
+                    last_merged_task.as_deref().unwrap_or("initial HEAD"),
+                    outcome,
+                    JobCounts {
+                        merged,
+                        merged_unverified,
+                        failed,
+                        empty,
+                        verified,
+                        verify_failed,
+                    },
+                    &job_id,
+                );
+                return;
+            }
+        }
         if let Ok(mut st) = state.lock() {
             if let Some(job) = st.constructor.as_mut() {
                 job.merged = merged;

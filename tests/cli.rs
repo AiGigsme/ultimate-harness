@@ -7449,3 +7449,149 @@ for line in sys.stdin:
     assert!(!out.status.success(), "{text}");
     assert!(text.contains("refusing to launch adopted tools"), "{text}");
 }
+
+#[test]
+fn x2_red_base_after_merge_reverts_retries_then_stops_base_failing_without_later_worker_calls() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    // Trusted verify chain: passes normally, fails on destination when bad.txt exists.
+    let cmd = "python3 -c \"import os,sys; bad=os.path.exists('bad.txt'); base=('worktrees' not in os.getcwd()); print('BASE_BROKEN_OUTPUT' if bad and base else 'BASE_OK'); sys.exit(1 if bad and base else 0)\"";
+    env.write(
+        ".harness/verify.json",
+        &serde_json::json!([{"name": "basecheck", "command": cmd}]).to_string(),
+    );
+    let plan_json = serde_json::json!({
+        "project_name": "base-red-demo",
+        "summary": "Three tasks; task 2 breaks destination HEAD.",
+        "stack": ["python"],
+        "tasks": [
+            {"title": "Create hello", "description": "Create hello.txt"},
+            {"title": "Create bad file", "description": "Create bad.txt"},
+            {"title": "Create later", "description": "Create later.txt"}
+        ]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create hello.txt with write_file."}"#),
+        final_msg(r#"{"instruction":"Create bad.txt attempt 1."}"#),
+        final_msg(r#"{"instruction":"Create bad.txt attempt 2."}"#),
+        final_msg(r#"{"instruction":"SHOULD NOT RUN TASK 3"}"#),
+    ]);
+    let mut builder_responses = Vec::new();
+    builder_responses.push(tool_call(
+        "w-hello",
+        "write_file",
+        r#"{"path":"hello.txt","content":"hello\n"}"#,
+    ));
+    builder_responses.push(final_msg("hello written"));
+    for i in 1..=2 {
+        builder_responses.push(tool_call(
+            &format!("w-bad-{i}"),
+            "write_file",
+            r#"{"path":"bad.txt","content":"bad\n"}"#,
+        ));
+        builder_responses.push(final_msg("bad written"));
+    }
+    builder_responses.push(final_msg("SHOULD NOT RUN EXTRA WORKER"));
+    let (builder_base, builder_rx) = scripted_server(builder_responses);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build a tiny project where task 2 breaks the base"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _plan_req = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("base-red-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(
+            &serde_json::json!({"path": dest.to_string_lossy(), "sandbox": "none", "require_tests": false}),
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let final_state = wait_constructor_done(port, &token);
+    let job = &final_state["state"]["constructor"];
+    assert_eq!(job["status"], "base_failing", "{job}");
+    assert_eq!(job["failed"], 1, "{job}");
+    assert_eq!(job["merged"], 1, "{job}");
+    let note = job["note"].as_str().unwrap_or("");
+    assert!(note.contains("base_failing"), "{note}");
+    assert!(
+        note.contains("basecheck") || note.contains("BASE_BROKEN_OUTPUT"),
+        "{note}"
+    );
+    assert!(
+        note.contains("BASE_BROKEN_OUTPUT"),
+        "last output tail missing: {note}"
+    );
+    assert!(
+        note.contains("Create hello") || note.contains("last merged task"),
+        "{note}"
+    );
+    // Task 2 marked failed (broke base); task 3 skipped with (base failing).
+    let tasks = final_state["state"]["plan"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["status"], "done", "{tasks:?}");
+    assert_eq!(tasks[1]["status"], "failed", "{tasks:?}");
+    assert!(
+        tasks[1]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("broke base"),
+        "{tasks:?}"
+    );
+    assert_eq!(tasks[2]["status"], "skipped", "{tasks:?}");
+    assert_eq!(tasks[2]["note"], "skipped (base failing)", "{tasks:?}");
+    // Merge was reverted: bad.txt not in destination HEAD / worktree.
+    assert!(!dest.join("bad.txt").exists(), "bad.txt must be reverted");
+    assert!(dest.join("hello.txt").is_file());
+    // Exactly plan + task1 manager + task2 manager attempts (4); worker 3 attempts (6 requests).
+    // The sentinel extra responses would appear as extra requests if task 3 ran.
+    let mut planner_requests = Vec::new();
+    for _ in 0..3 {
+        planner_requests.push(planner_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        planner_rx.try_recv().is_err(),
+        "task 3 manager direction must not be requested"
+    );
+    let _ = planner_requests;
+    let mut worker_requests = Vec::new();
+    for _ in 0..6 {
+        worker_requests.push(builder_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        builder_rx.try_recv().is_err(),
+        "no worker request may be made for skipped task 3"
+    );
+    assert_eq!(worker_requests.len(), 6);
+    // At least one manager retry request carried the broke-base feedback.
+    assert!(
+        planner_requests
+            .iter()
+            .any(|r| r.contains("broke the base verification") || r.contains("reverted")),
+        "retry feedback should mention broke base/reverted: {planner_requests:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
