@@ -5925,3 +5925,100 @@ fn c2_worker_max_steps_override_exhaustion_feedback_and_visibility() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn c3_planned_directory_created_as_file_rejects_merge_and_retries() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let plan_json = serde_json::json!({
+        "project_name": "layout-demo",
+        "summary": "Create one planned TypeScript file.",
+        "stack": ["typescript"],
+        "tasks": [{
+            "title": "Create SkillLoader",
+            "description": "Create src/interfaces/SkillLoader.ts with the loader class."
+        }]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create src/interfaces/SkillLoader.ts."}"#),
+        final_msg(r#"{"instruction":"Fix the layout and create SkillLoader.ts."}"#),
+    ]);
+    let (builder_base, _builder_rx) = scripted_server(vec![
+        tool_call(
+            "bad1",
+            "write_file",
+            r#"{"path":"src","content":"export class SkillLoader {}\n"}"#,
+        ),
+        final_msg("wrote src as a file"),
+        tool_call(
+            "good1",
+            "write_file",
+            r#"{"path":"src/interfaces/SkillLoader.ts","content":"export class SkillLoader {}\n"}"#,
+        ),
+        final_msg("wrote the file in the directory"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build a SkillLoader file"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("layout-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({
+            "path": dest.to_string_lossy(), "sandbox": "none", "require_tests": false
+        })),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let retry_mgr = planner_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(
+        retry_mgr.contains("`src` must be a directory")
+            || retry_mgr.contains("Move its content to the intended file path"),
+        "retry feedback must name the bad path: {retry_mgr}"
+    );
+    let final_state = wait_constructor_done(port, &token);
+    let job = &final_state["state"]["constructor"];
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["merged_unverified"], 1);
+    let log_text = job["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        log_text.contains("Path sanity check failed"),
+        "log should record rejected merge: {log_text}"
+    );
+    assert!(dest.join("src").is_dir());
+    assert_eq!(
+        fs::read_to_string(dest.join("src/interfaces/SkillLoader.ts")).unwrap(),
+        "export class SkillLoader {}\n"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}

@@ -763,6 +763,102 @@ fn set_plan_task(
     }
 }
 
+/// Extract relative path-like tokens (with `/` and a file extension) from a
+/// task description. Pure helper used by the post-merge path-type sanity check.
+pub fn extract_planned_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+            )
+    }) {
+        let mut tok =
+            raw.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '('));
+        if tok.starts_with("./") {
+            tok = &tok[2..];
+        }
+        if tok.is_empty()
+            || tok.starts_with('/')
+            || tok.starts_with('~')
+            || tok.contains("://")
+            || !tok.contains('/')
+        {
+            continue;
+        }
+        let parts: Vec<&str> = tok.split('/').collect();
+        if parts.len() < 2
+            || parts.iter().any(|p| {
+                p.is_empty()
+                    || *p == ".."
+                    || *p == "."
+                    || !p
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            })
+        {
+            continue;
+        }
+        let last = parts[parts.len() - 1];
+        let Some((stem, ext)) = last.rsplit_once('.') else {
+            continue;
+        };
+        if stem.is_empty() || ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let norm = parts.join("/");
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// All parent directory prefixes implied by planned file paths.
+pub fn implied_directories(paths: &[String]) -> Vec<String> {
+    let mut dirs = std::collections::BTreeSet::new();
+    for path in paths {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        for depth in 1..parts.len() {
+            dirs.insert(parts[..depth].join("/"));
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+/// Return the feedback message when an implied planned directory exists as a
+/// regular file in the task worktree.
+pub fn planned_path_conflict(worktree: &Path, plan: &Plan) -> Option<String> {
+    let mut paths = Vec::new();
+    for task in &plan.tasks {
+        paths.extend(extract_planned_paths(&task.description));
+    }
+    for dir in implied_directories(&paths) {
+        if worktree.join(&dir).is_file() {
+            return Some(format!(
+                "`{dir}` must be a directory (planned files live under it) but you created it as a file. Move its content to the intended file path."
+            ));
+        }
+    }
+    None
+}
+
 enum VerifyOutcome {
     Passed { cmd: String },
     Skipped,
@@ -1024,6 +1120,37 @@ fn run_constructor_job(
                             }
                         } else {
                             let wt_path = PathBuf::from(&ct.worktree);
+                            if let Some(conflict) = planned_path_conflict(&wt_path, &plan) {
+                                log_job(
+                                    &state,
+                                    format!(
+                                        "Path sanity check failed ({} attempt {attempts}): {}",
+                                        task.title, conflict
+                                    ),
+                                );
+                                if attempts >= max_attempts {
+                                    final_status = "failed".to_string();
+                                    final_note = conflict;
+                                    failed += 1;
+                                    break;
+                                }
+                                if !ct.worktree.is_empty() && wt_path.is_dir() {
+                                    let _ = tasks::git(
+                                        &dest,
+                                        &["worktree", "remove", "--force", &ct.worktree],
+                                    );
+                                    let _ = tasks::git(&dest, &["worktree", "prune"]);
+                                }
+                                if !ct.branch.is_empty() {
+                                    let _ = tasks::git(&dest, &["branch", "-D", &ct.branch]);
+                                }
+                                last_feedback = Some(format!(
+                                    "Attempt {attempts} created a planned directory as a file. {conflict}"
+                                ));
+                                final_status = "failed".to_string();
+                                final_note = format!("path sanity check failed: {conflict}");
+                                continue;
+                            }
                             match verify_worktree(&wt_path, sandbox_mode) {
                                 VerifyOutcome::Failed { cmd, detail } => {
                                     verify_failed += 1;
@@ -1449,4 +1576,64 @@ pub fn start_constructor_with_options(
         )
     });
     Ok(job)
+}
+
+#[cfg(test)]
+mod constructor_path_tests {
+    use super::*;
+
+    #[test]
+    fn extract_planned_paths_finds_relative_files_only() {
+        let text = "Create `src/interfaces/SkillLoader.ts` and tests/unit/loader.test.ts. Ignore https://github.com/acme/x.js, /abs/path.rs, docs/README and plain.txt.";
+        let paths = extract_planned_paths(text);
+        assert_eq!(
+            paths,
+            vec![
+                "src/interfaces/SkillLoader.ts".to_string(),
+                "tests/unit/loader.test.ts".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn implied_directories_builds_all_parent_prefixes() {
+        let paths = vec![
+            "src/interfaces/SkillLoader.ts".to_string(),
+            "src/lib/a.rs".to_string(),
+            "tests/unit/x.test.ts".to_string(),
+        ];
+        assert_eq!(
+            implied_directories(&paths),
+            vec![
+                "src".to_string(),
+                "src/interfaces".to_string(),
+                "src/lib".to_string(),
+                "tests".to_string(),
+                "tests/unit".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn planned_path_conflict_detects_implied_directory_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let plan = Plan {
+            tasks: vec![PlanTask {
+                description: "Create src/interfaces/SkillLoader.ts".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fs::write(root.join("src"), "not a dir").unwrap();
+        let conflict = planned_path_conflict(root, &plan).expect("src file should conflict");
+        assert!(conflict.contains("`src` must be a directory"), "{conflict}");
+        assert!(
+            conflict.contains("Move its content to the intended file path"),
+            "{conflict}"
+        );
+        fs::remove_file(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        assert!(planned_path_conflict(root, &plan).is_none());
+    }
 }

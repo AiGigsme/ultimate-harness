@@ -294,13 +294,17 @@ pub fn resolve_for_write(
             }
         }
     }
-    if let Ok(md) = fs::symlink_metadata(&cur) {
+    // Always return the full requested path, not the deepest existing ancestor:
+    // writing "src/interfaces/File.ts" in a fresh project must create parent
+    // directories, never a file literally named "src".
+    let full = root_canon.join(&rel_clean);
+    if let Ok(md) = fs::symlink_metadata(&full) {
         if md.is_dir() {
             return Err(format!("path is a directory: {input}"));
         }
     }
-    let rel_str = rel_display(root_canon, &cur);
-    Ok((cur, rel_str))
+    let rel_str = rel_display(root_canon, &full);
+    Ok((full, rel_str))
 }
 
 /// Write a file atomically by writing a sibling temp file and renaming.
@@ -592,7 +596,9 @@ mod tests {
         fs::write(&ok, "hi").unwrap();
         assert!(resolve_existing_file(&root, &root, "a.txt").is_ok());
         assert!(resolve_existing_file(&root, &root, "../a.txt").is_err());
-        assert!(resolve_for_write(&root, &root, "new/dir/b.txt").is_ok());
+        let (nested, rel) = resolve_for_write(&root, &root, "new/dir/b.txt").unwrap();
+        assert_eq!(nested, root.join("new/dir/b.txt"));
+        assert_eq!(rel, "new/dir/b.txt");
         assert!(resolve_for_write(&root, &root, "../b.txt").is_err());
     }
 
