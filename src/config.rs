@@ -146,6 +146,7 @@ impl MindConfig {
 pub struct ScoutConfig {
     pub enabled: bool,
     pub explore_ratio: f64,
+    pub explore_min_stars: u64,
     pub license_allow: Vec<String>,
     /// Enabled sources: github/crates/npm/pypi/hn/searxng.
     pub sources: Vec<String>,
@@ -168,6 +169,7 @@ impl Default for ScoutConfig {
         Self {
             enabled: false,
             explore_ratio: 0.2,
+            explore_min_stars: 25,
             license_allow: ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"]
                 .iter()
                 .map(|s| s.to_string())
@@ -378,6 +380,7 @@ impl Config {
         self.retention_days = self.retention_days.clamp(0, 3_650);
         self.mind.inject_max_chars = self.mind.inject_max_chars.clamp(500, 8_000);
         self.mind.scout.explore_ratio = self.mind.scout.explore_ratio.clamp(0.0, 1.0);
+        self.mind.scout.explore_min_stars = self.mind.scout.explore_min_stars.min(1_000_000);
         self.mind.scout.max_targets = self.mind.scout.max_targets.clamp(1, 100);
         self.mind.scout.per_target_candidates = self.mind.scout.per_target_candidates.clamp(1, 50);
         self.mind.scout.max_bytes = self.mind.scout.max_bytes.clamp(1024, 32 * 1024 * 1024);

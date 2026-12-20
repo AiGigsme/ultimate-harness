@@ -1138,22 +1138,35 @@ impl Runner {
                 }
                 self.drain_exhausted();
             }
-            hits.truncate(8);
-            let scores = self.score_hits(&combined_titles, "", &hits);
-            let mut scored: Vec<(RawHit, f64)> = hits
+            let now_secs = now_epoch_secs();
+            let min_stars = self.cfg.mind.scout.explore_min_stars;
+            // Exploration storage uses a quality floor, not relevance. A fresh
+            // mind has no gap to score against, so relevance must not drop hits.
+            hits.retain(|h| {
+                if h.archived || !license::within_18_months(&h.last_activity, now_secs) {
+                    return false;
+                }
+                let floor = if h.source.eq_ignore_ascii_case("hn") {
+                    10
+                } else {
+                    min_stars
+                };
+                h.stars >= floor
+            });
+            hits.sort_by(|a, b| b.stars.cmp(&a.stars).then_with(|| a.url.cmp(&b.url)));
+            hits.truncate(self.cfg.mind.scout.per_target_candidates.max(1));
+            let scores = if gap_nodes.is_empty() {
+                HashMap::new()
+            } else {
+                self.score_hits(&combined_titles, "", &hits)
+            };
+            let scored: Vec<(RawHit, f64)> = hits
                 .into_iter()
-                .filter_map(|h| {
+                .map(|h| {
                     let rel = *scores.get(h.url.trim()).unwrap_or(&0.0);
-                    if rel >= 0.35 { Some((h, rel)) } else { None }
+                    (h, rel.clamp(0.0, 1.0))
                 })
                 .collect();
-            scored.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.0.stars.cmp(&a.0.stars))
-                    .then_with(|| a.0.url.cmp(&b.0.url))
-            });
-            scored.truncate(self.cfg.mind.scout.per_target_candidates);
             let mut any = false;
             for (hit, rel) in scored {
                 any = true;
@@ -1167,7 +1180,7 @@ impl Runner {
                 self.process_candidate(
                     hit,
                     CandidateMode::Explore {
-                        relevance: rel.clamp(0.0, 1.0),
+                        relevance: rel,
                         best_gap,
                     },
                 )?;

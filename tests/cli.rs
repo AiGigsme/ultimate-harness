@@ -5257,3 +5257,200 @@ fn scout_dashboard_dry_run_requires_token_and_candidates_filter() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Fixture server for exploration: 3 search hits where only `acme/good-tool`
+/// passes the quality floor (archived and under-star hits must be filtered).
+fn scout_explore_fixture_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let license = include_str!("fixtures/scout/github_license.json");
+        let search = serde_json::json!({
+            "total_count": 3,
+            "items": [
+                {
+                    "id": 1, "full_name": "acme/good-tool", "name": "good-tool",
+                    "html_url": "https://github.com/acme/good-tool",
+                    "description": "Good PDF fetching tool",
+                    "stargazers_count": 30, "pushed_at": "2026-11-01T00:00:00Z",
+                    "archived": false, "language": "Rust",
+                    "license": {"key": "mit", "spdx_id": "MIT"}
+                },
+                {
+                    "id": 2, "full_name": "acme/archived-tool", "name": "archived-tool",
+                    "html_url": "https://github.com/acme/archived-tool",
+                    "description": "Archived PDF tool",
+                    "stargazers_count": 500, "pushed_at": "2026-11-01T00:00:00Z",
+                    "archived": true, "language": "Rust",
+                    "license": {"key": "mit", "spdx_id": "MIT"}
+                },
+                {
+                    "id": 3, "full_name": "acme/tiny-tool", "name": "tiny-tool",
+                    "html_url": "https://github.com/acme/tiny-tool",
+                    "description": "Tiny PDF tool",
+                    "stargazers_count": 5, "pushed_at": "2026-11-01T00:00:00Z",
+                    "archived": false, "language": "Rust",
+                    "license": {"key": "mit", "spdx_id": "MIT"}
+                }
+            ]
+        })
+        .to_string();
+        let repo = r#"{"full_name":"acme/good-tool","description":"Good PDF fetching tool","stargazers_count":30,"pushed_at":"2026-11-01T00:00:00Z","archived":false,"language":"Rust","license":{"spdx_id":"MIT"},"default_branch":"main"}"#;
+        loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let path = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, body): (u16, String) = if path.contains("/search/repositories") {
+                (200, search.clone())
+            } else if path.contains("/repos/acme/good-tool/license") {
+                (200, license.to_string())
+            } else if path.contains("/repos/acme/good-tool") {
+                (200, repo.to_string())
+            } else if path.contains("README.md") {
+                (
+                    200,
+                    "Good PDF reader README: PDF fetching helper.".to_string(),
+                )
+            } else {
+                (404, "{\"message\":\"Not Found\"}".to_string())
+            };
+            let reason = if status == 200 { "OK" } else { "Not Found" };
+            let out = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(out.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+#[test]
+fn scout_explore_quality_floor_stores_candidate_without_gaps_or_relevance_call() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let fixture = scout_explore_fixture_server();
+    let sheet = model_content_response(
+        r#"{"what":"Good PDF tool","fit":"Useful","integration":"library","how_to_try":"Add dependency","risks":["small"],"needs_exec":false,"needs_network":false,"needs_write":false,"confidence":0.7}"#,
+    );
+    let (model_base, model_rx) = scripted_server(vec![sheet]);
+    write_scout_config(&env, &model_base, "");
+    let scout_envs = [
+        ("HARNESS_TEST_SCOUT_GITHUB_URL", fixture.as_str()),
+        ("HARNESS_TEST_SCOUT_RAW_URL", fixture.as_str()),
+    ];
+    let out = env.run_env(&["scout", "--explore-only", "--json"], &scout_envs);
+    assert!(
+        out.status.success(),
+        "explore scout failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["candidates_added"], 1, "{rep}");
+    assert_eq!(rep["explore_researched"], 1, "{rep}");
+    let req = model_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req.contains("Return the sheet JSON only"),
+        "first model call must be the sheet, not relevance: {req}"
+    );
+    assert!(
+        !req.contains("Score each supplied hit"),
+        "zero gaps must skip the relevance model call: {req}"
+    );
+    let cands = env.run(&["mind", "list", "--kind", "candidate", "--json"]);
+    assert!(cands.status.success(), "{}", stderr(&cands));
+    let cands: Value = serde_json::from_slice(&cands.stdout).unwrap();
+    assert_eq!(cands["count"], 1, "{cands}");
+    let c = &cands["nodes"][0];
+    assert_eq!(c["title"], "acme/good-tool");
+    assert_eq!(c["meta"]["explore"], true);
+    assert_eq!(c["meta"]["stars"], 30);
+    assert!(c["tags"].as_array().unwrap().iter().any(|t| t == "explore"));
+    let id = c["id"].as_str().unwrap();
+    let shown = env.run(&["mind", "show", id, "--json"]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert!(
+        shown["neighbors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["edge"]["kind"] == "belongs_to"),
+        "no gaps means no gap/relevance edges (only the Sheet belongs_to): {shown}"
+    );
+}
+
+#[test]
+fn scout_explore_low_relevance_with_gaps_stores_without_edge() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.run(&["gap", "need a pdf reader"]);
+    let fixture = scout_fixture_server();
+    let (model_base, _model_rx) = scripted_server(vec![
+        model_content_response(
+            r#"{"scores":[{"url":"https://github.com/acme/pdf-reader","relevance":0.1}]}"#,
+        ),
+        model_content_response(
+            r#"{"what":"Reads PDFs","fit":"Low fit","integration":"library","how_to_try":"Add dependency","risks":["small"],"needs_exec":false,"needs_network":false,"needs_write":false,"confidence":0.4}"#,
+        ),
+    ]);
+    write_scout_config(&env, &model_base, "");
+    let scout_envs = [
+        ("HARNESS_TEST_SCOUT_GITHUB_URL", fixture.as_str()),
+        ("HARNESS_TEST_SCOUT_RAW_URL", fixture.as_str()),
+    ];
+    let out = env.run_env(&["scout", "--explore-only", "--json"], &scout_envs);
+    assert!(
+        out.status.success(),
+        "explore scout failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["candidates_added"], 1, "{rep}");
+    let cands = env.run(&["mind", "list", "--kind", "candidate", "--json"]);
+    let cands: Value = serde_json::from_slice(&cands.stdout).unwrap();
+    assert_eq!(cands["count"], 1, "{cands}");
+    let c = &cands["nodes"][0];
+    assert_eq!(c["title"], "acme/pdf-reader");
+    assert_eq!(c["meta"]["explore"], true);
+    let id = c["id"].as_str().unwrap();
+    let shown = env.run(&["mind", "show", id, "--json"]);
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert!(
+        shown["neighbors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["edge"]["kind"] == "belongs_to"),
+        "low-relevance explore hit must be stored without a gap edge: {shown}"
+    );
+}
