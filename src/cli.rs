@@ -3145,40 +3145,24 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                 },
                 None => 1.0,
             };
-            let mut m = match mind::Mind::load_at(&dir) {
-                Ok(m) => m,
-                Err(e) => {
-                    ui::err(&format!("mind: {e}"));
-                    return 1;
-                }
-            };
-            let from = match resolve_mind_node(&m, &rest[0]) {
-                Ok(n) => n,
-                Err(e) => {
-                    ui::err(&e);
-                    return 1;
-                }
-            };
-            let to = match resolve_mind_node(&m, &rest[1]) {
-                Ok(n) => n,
-                Err(e) => {
-                    ui::err(&e);
-                    return 1;
-                }
-            };
-            let edge = mind::Edge {
-                id: String::new(),
-                from: from.id.clone(),
-                to: to.id.clone(),
-                kind,
-                confidence,
-                origin: mind::EdgeOrigin::User,
-                status: mind::EdgeStatus::Confirmed,
-                created: String::new(),
-                last_reinforced: String::new(),
-            };
-            match m.upsert_edge(edge) {
-                Ok(saved) => {
+            match mind::with_mind_lock(&dir, |m| {
+                let from = resolve_mind_node(m, &rest[0])?;
+                let to = resolve_mind_node(m, &rest[1])?;
+                let edge = mind::Edge {
+                    id: String::new(),
+                    from: from.id.clone(),
+                    to: to.id.clone(),
+                    kind,
+                    confidence,
+                    origin: mind::EdgeOrigin::User,
+                    status: mind::EdgeStatus::Confirmed,
+                    created: String::new(),
+                    last_reinforced: String::new(),
+                };
+                let saved = m.upsert_edge(edge)?;
+                Ok((saved, from, to))
+            }) {
+                Ok((saved, from, to)) => {
                     if json_out {
                         println!(
                             "{}",
@@ -3210,22 +3194,12 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                 ui::err("usage: uh mind archive <id|key>");
                 return 2;
             };
-            let mut m = match mind::Mind::load_at(&dir) {
-                Ok(m) => m,
-                Err(e) => {
-                    ui::err(&format!("mind: {e}"));
-                    return 1;
-                }
-            };
-            let node = match resolve_mind_node(&m, target) {
-                Ok(n) => n,
-                Err(e) => {
-                    ui::err(&e);
-                    return 1;
-                }
-            };
-            match m.archive(&node.id) {
-                Ok(()) => {
+            match mind::with_mind_lock(&dir, |m| {
+                let node = resolve_mind_node(m, target)?;
+                m.archive(&node.id)?;
+                Ok(node)
+            }) {
+                Ok(node) => {
                     if json_out {
                         println!(
                             "{}",

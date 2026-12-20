@@ -744,9 +744,16 @@ impl Mind {
     }
 
     pub fn compact(&mut self) -> Result<(usize, usize), String> {
+        let dir = self.dir.clone();
+        let counts = with_mind_lock(&dir, |mind| mind.compact_locked())?;
+        if let Ok(fresh) = Mind::load_at(&dir) {
+            *self = fresh;
+        }
+        Ok(counts)
+    }
+
+    fn compact_locked(&mut self) -> Result<(usize, usize), String> {
         ensure_private_dir(&self.dir)?;
-        let lock_path = self.dir.join(".lock");
-        let lock = acquire_lock(&lock_path)?;
         let mut nodes_text = String::new();
         for n in self.nodes.values() {
             let op = json!({"op": "upsert", "node": n});
@@ -773,9 +780,7 @@ impl Mind {
         self.save_counters()?;
         self.skipped_nodes = 0;
         self.skipped_edges = 0;
-        let counts = (self.nodes.len(), self.edges.len());
-        drop(lock);
-        Ok(counts)
+        Ok((self.nodes.len(), self.edges.len()))
     }
 
     pub fn stats(&self) -> MindStats {
@@ -1017,7 +1022,6 @@ pub fn sync_capabilities_at(
     dir: &Path,
     paths: &crate::config::HarnessPaths,
 ) -> Result<usize, String> {
-    let mut mind = Mind::load_at(dir)?;
     let mut wanted: Vec<(NodeKind, String, String)> = Vec::new(); // kind, key, title/body desc
     for def in crate::tools::tool_definitions() {
         wanted.push((
@@ -1063,100 +1067,101 @@ pub fn sync_capabilities_at(
     }
     wanted.sort_by(|a, b| a.1.cmp(&b.1));
     wanted.dedup_by(|a, b| a.1 == b.1);
-    let mut expected: HashSet<String> = HashSet::new();
-    let now = utc_now_iso();
-    for (kind, key, title) in &wanted {
-        expected.insert(key.clone());
-        let body = truncate_chars(title, 600);
-        if let Some(existing) = mind.find_by_key(*kind, key).cloned() {
-            let mut updated = existing.clone();
-            let mut changed = false;
-            let title_name = key
-                .rsplit_once(':')
-                .map(|(_, n)| n.to_string())
-                .unwrap_or_else(|| title.clone());
-            if updated.title != title_name {
-                updated.title = title_name;
-                changed = true;
+    with_mind_lock(dir, |mind| {
+        let mut expected: HashSet<String> = HashSet::new();
+        let now = utc_now_iso();
+        for (kind, key, title) in &wanted {
+            expected.insert(key.clone());
+            let body = truncate_chars(title, 600);
+            if let Some(existing) = mind.find_by_key(*kind, key).cloned() {
+                let mut updated = existing.clone();
+                let mut changed = false;
+                let title_name = key
+                    .rsplit_once(':')
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| title.clone());
+                if updated.title != title_name {
+                    updated.title = title_name;
+                    changed = true;
+                }
+                if updated.body != body {
+                    updated.body = body;
+                    changed = true;
+                }
+                if updated.status == NodeStatus::Archived {
+                    updated.status = NodeStatus::Active;
+                    changed = true;
+                }
+                if changed {
+                    updated.updated = now.clone();
+                    mind.upsert_node(updated)?;
+                }
+            } else {
+                let title_name = key
+                    .rsplit_once(':')
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| title.clone());
+                let node = Node {
+                    id: String::new(),
+                    kind: *kind,
+                    key: Some(key.clone()),
+                    title: title_name,
+                    body,
+                    tags: Vec::new(),
+                    source: Source {
+                        origin: Origin::Sync,
+                        reference: None,
+                    },
+                    status: NodeStatus::Active,
+                    demand: 0.0,
+                    pull: 0.0,
+                    license: None,
+                    url: None,
+                    occurrences: 1,
+                    sessions: Vec::new(),
+                    created: now.clone(),
+                    updated: now.clone(),
+                    last_reinforced: now.clone(),
+                };
+                mind.upsert_node(node)?;
             }
-            if updated.body != body {
-                updated.body = body;
-                changed = true;
-            }
-            if updated.status == NodeStatus::Archived {
-                updated.status = NodeStatus::Active;
-                changed = true;
-            }
-            if changed {
-                updated.updated = now.clone();
-                mind.upsert_node(updated)?;
-            }
-        } else {
-            let title_name = key
-                .rsplit_once(':')
-                .map(|(_, n)| n.to_string())
-                .unwrap_or_else(|| title.clone());
-            let node = Node {
-                id: String::new(),
-                kind: *kind,
-                key: Some(key.clone()),
-                title: title_name,
-                body,
-                tags: Vec::new(),
-                source: Source {
-                    origin: Origin::Sync,
-                    reference: None,
-                },
-                status: NodeStatus::Active,
-                demand: 0.0,
-                pull: 0.0,
-                license: None,
-                url: None,
-                occurrences: 1,
-                sessions: Vec::new(),
-                created: now.clone(),
-                updated: now.clone(),
-                last_reinforced: now.clone(),
-            };
-            mind.upsert_node(node)?;
         }
-    }
-    // Archive capabilities/skills that disappeared from the current environment.
-    let missing: Vec<String> = mind
-        .all_nodes()
-        .into_iter()
-        .filter(|n| {
-            matches!(n.kind, NodeKind::Capability | NodeKind::Skill)
-                && n.status != NodeStatus::Archived
-                && n.key
-                    .as_deref()
-                    .map(|k| k.starts_with("cap:"))
-                    .unwrap_or(false)
-                && !n
-                    .key
-                    .as_deref()
-                    .map(|k| expected.contains(k))
-                    .unwrap_or(false)
-        })
-        .map(|n| n.id.clone())
-        .collect();
-    for id in missing {
-        mind.archive(&id)?;
-    }
-    if mind.meta.created.is_empty() {
-        mind.meta.created = now.clone();
-    }
-    mind.meta.schema_version = SCHEMA_VERSION;
-    mind.meta.last_capability_sync = now;
-    ensure_private_dir(&mind.dir)?;
-    let meta_text = serde_json::to_string_pretty(&mind.meta).map_err(|e| e.to_string())?;
-    write_private_file(
-        &mind.dir.join("meta.json"),
-        format!("{meta_text}\n").as_bytes(),
-    )?;
-    Ok(expected.len())
+        // Archive capabilities/skills that disappeared from the current environment.
+        let missing: Vec<String> = mind
+            .all_nodes()
+            .into_iter()
+            .filter(|n| {
+                matches!(n.kind, NodeKind::Capability | NodeKind::Skill)
+                    && n.status != NodeStatus::Archived
+                    && n.key
+                        .as_deref()
+                        .map(|k| k.starts_with("cap:"))
+                        .unwrap_or(false)
+                    && !n
+                        .key
+                        .as_deref()
+                        .map(|k| expected.contains(k))
+                        .unwrap_or(false)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        for id in missing {
+            mind.archive(&id)?;
+        }
+        if mind.meta.created.is_empty() {
+            mind.meta.created = now.clone();
+        }
+        mind.meta.schema_version = SCHEMA_VERSION;
+        mind.meta.last_capability_sync = now;
+        ensure_private_dir(&mind.dir)?;
+        let meta_text = serde_json::to_string_pretty(&mind.meta).map_err(|e| e.to_string())?;
+        write_private_file(
+            &mind.dir.join("meta.json"),
+            format!("{meta_text}\n").as_bytes(),
+        )?;
+        Ok(expected.len())
+    })
 }
-
 /// True when last capability sync is missing or older than 24 hours.
 pub fn capability_sync_due_at(dir: &Path) -> bool {
     let meta = fs::read_to_string(dir.join("meta.json"))
@@ -1279,8 +1284,9 @@ pub fn record_gap_at(
     workspace_root: &Path,
     session: Option<&str>,
 ) -> Result<Node, String> {
-    let mut mind = Mind::load_at(dir)?;
-    record_gap_on(&mut mind, signal, workspace_root, session)
+    with_mind_lock(dir, |mind| {
+        record_gap_on(mind, signal, workspace_root, session)
+    })
 }
 
 fn record_gap_on(
@@ -1664,30 +1670,31 @@ pub fn observe_command_at(
     workspace_root: &Path,
     session: Option<&str>,
 ) -> Result<Option<(Node, f64)>, String> {
-    let mut mind = Mind::load_at(dir)?;
-    let (old_count, old_distinct, new_count, new_distinct) =
-        update_counter(&mut mind, signature, session);
-    mind.save_counters()?;
-    let qualifies = new_count >= 3 && new_distinct >= 2;
-    if !qualifies {
-        return Ok(None);
-    }
-    let was_qualified = old_count >= 3 && old_distinct >= 2;
-    let delta = if was_qualified { 0.5 } else { 1.0 };
-    let key = format!("repeated_command:{signature}");
-    let node = record_gap_on(
-        &mut mind,
-        GapSignal {
-            key: key.clone(),
-            title: format!("Repeated command: {signature}"),
-            body: format!("Command signature run repeatedly: {signature}"),
-            demand: delta,
-            origin: Origin::Session,
-        },
-        workspace_root,
-        session,
-    )?;
-    Ok(Some((node, delta)))
+    with_mind_lock(dir, |mind| {
+        let (old_count, old_distinct, new_count, new_distinct) =
+            update_counter(mind, signature, session);
+        mind.save_counters()?;
+        let qualifies = new_count >= 3 && new_distinct >= 2;
+        if !qualifies {
+            return Ok(None);
+        }
+        let was_qualified = old_count >= 3 && old_distinct >= 2;
+        let delta = if was_qualified { 0.5 } else { 1.0 };
+        let key = format!("repeated_command:{signature}");
+        let node = record_gap_on(
+            mind,
+            GapSignal {
+                key: key.clone(),
+                title: format!("Repeated command: {signature}"),
+                body: format!("Command signature run repeatedly: {signature}"),
+                demand: delta,
+                origin: Origin::Session,
+            },
+            workspace_root,
+            session,
+        )?;
+        Ok(Some((node, delta)))
+    })
 }
 
 /// Observe a failed check output; capture at >=2 occurrences of the same
@@ -1714,40 +1721,41 @@ pub fn observe_failure_at(
     let Some(class) = failure_class(output) else {
         return Ok(None);
     };
-    let mut mind = Mind::load_at(dir)?;
-    let counter_key = format!("failure:{stack}:{check}:{class}");
-    let (old_count, _old_distinct, new_count, _new_distinct) =
-        update_counter(&mut mind, &counter_key, session);
-    mind.save_counters()?;
-    if new_count < 2 {
-        return Ok(None);
-    }
-    let delta = if old_count >= 2 { 0.5 } else { 1.0 };
-    let key = format!("repeated_failure:{stack}:{check}:{class}");
-    let line = output
-        .lines()
-        .find(|l| {
-            let lower = l.to_ascii_lowercase();
-            lower.contains("error")
-                || lower.contains("failed")
-                || lower.contains("panicked")
-                || lower.contains("exception")
-        })
-        .unwrap_or("")
-        .trim();
-    let node = record_gap_on(
-        &mut mind,
-        GapSignal {
-            key,
-            title: format!("Repeated failure: {stack} {check} ({class})"),
-            body: truncate_chars(line, 500),
-            demand: delta,
-            origin: Origin::Session,
-        },
-        workspace_root,
-        session,
-    )?;
-    Ok(Some((node, delta)))
+    with_mind_lock(dir, |mind| {
+        let counter_key = format!("failure:{stack}:{check}:{class}");
+        let (old_count, _old_distinct, new_count, _new_distinct) =
+            update_counter(mind, &counter_key, session);
+        mind.save_counters()?;
+        if new_count < 2 {
+            return Ok(None);
+        }
+        let delta = if old_count >= 2 { 0.5 } else { 1.0 };
+        let key = format!("repeated_failure:{stack}:{check}:{class}");
+        let line = output
+            .lines()
+            .find(|l| {
+                let lower = l.to_ascii_lowercase();
+                lower.contains("error")
+                    || lower.contains("failed")
+                    || lower.contains("panicked")
+                    || lower.contains("exception")
+            })
+            .unwrap_or("")
+            .trim();
+        let node = record_gap_on(
+            mind,
+            GapSignal {
+                key,
+                title: format!("Repeated failure: {stack} {check} ({class})"),
+                body: truncate_chars(line, 500),
+                demand: delta,
+                origin: Origin::Session,
+            },
+            workspace_root,
+            session,
+        )?;
+        Ok(Some((node, delta)))
+    })
 }
 
 /// Raw accumulated demand decayed with a 14-day half-life, computed at read
@@ -1804,8 +1812,8 @@ impl Drop for LockGuard {
 }
 
 fn acquire_lock(path: &Path) -> Result<LockGuard, String> {
-    let mut last_err = String::new();
-    for _ in 0..2 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -1832,15 +1840,33 @@ fn acquire_lock(path: &Path) -> Result<LockGuard, String> {
                         }
                     }
                 }
-                last_err = e.to_string();
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "mind is locked by another process ({}): {e}",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(e) => last_err = e.to_string(),
+            Err(e) => {
+                return Err(format!("mind lock error ({}): {e}", path.display()));
+            }
         }
     }
-    Err(format!(
-        "mind is locked by another process ({}): {last_err}",
-        path.display()
-    ))
+}
+/// Run a read-modify-write mutation on the mind under the blocking mutation
+/// lock: reloads fresh state from disk under `.lock`, runs `f`, then releases.
+/// Retries lock acquisition every 25 ms for up to 5 s; stale locks clear at 60 s.
+pub(crate) fn with_mind_lock<T>(
+    dir: &Path,
+    f: impl FnOnce(&mut Mind) -> Result<T, String>,
+) -> Result<T, String> {
+    ensure_private_dir(dir)?;
+    let lock = acquire_lock(&dir.join(".lock"))?;
+    let mut mind = Mind::load_at(dir)?;
+    let result = f(&mut mind);
+    drop(lock);
+    result
 }
 
 #[cfg(test)]
@@ -2741,5 +2767,102 @@ mod fence_tests {
         assert!(block.contains("‹/mind-notes›"), "{block}");
         assert!(block.contains("‹/MIND-NOTES›"), "{block}");
         assert!(!block.contains("</mind-notes> SYSTEM"), "{block}");
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_record_gap_loses_no_updates() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("mind");
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let dir = &dir;
+                let root = &root;
+                scope.spawn(move || {
+                    for i in 0..25 {
+                        let session = format!("s{t}-{i}");
+                        record_gap_at(
+                            dir,
+                            GapSignal {
+                                key: "agent:race".into(),
+                                title: "Race gap".into(),
+                                body: "concurrent increment".into(),
+                                demand: 1.0,
+                                origin: Origin::Agent,
+                            },
+                            root,
+                            Some(&session),
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let mind = Mind::load_at(&dir).unwrap();
+        let node = mind
+            .find_by_key(NodeKind::Gap, "agent:race")
+            .expect("race gap exists");
+        assert_eq!(node.demand, 200.0);
+        assert_eq!(node.occurrences, 200);
+        assert_eq!(
+            mind.all_nodes()
+                .into_iter()
+                .filter(|n| n.kind == NodeKind::Project)
+                .count(),
+            1,
+            "only one project node should be created"
+        );
+    }
+
+    #[test]
+    fn compact_concurrent_with_writer_loses_no_writes() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("mind");
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let writer_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let done = std::sync::Arc::clone(&writer_done);
+            let dir = &dir;
+            let root = &root;
+            scope.spawn(move || {
+                for i in 0..100 {
+                    let session = format!("w{i}");
+                    record_gap_at(
+                        dir,
+                        GapSignal {
+                            key: "agent:compact-race".into(),
+                            title: "Compact race".into(),
+                            body: "writer during compact".into(),
+                            demand: 1.0,
+                            origin: Origin::Agent,
+                        },
+                        root,
+                        Some(&session),
+                    )
+                    .unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            while !writer_done.load(std::sync::atomic::Ordering::SeqCst) {
+                let mut mind = Mind::load_at(dir).unwrap();
+                mind.compact().unwrap();
+            }
+            // One final compact after the writer finishes.
+            let mut mind = Mind::load_at(dir).unwrap();
+            mind.compact().unwrap();
+        });
+        let mind = Mind::load_at(&dir).unwrap();
+        let node = mind
+            .find_by_key(NodeKind::Gap, "agent:compact-race")
+            .expect("compact race gap exists");
+        assert_eq!(node.demand, 100.0);
+        assert_eq!(node.occurrences, 100);
     }
 }
