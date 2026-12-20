@@ -276,6 +276,14 @@ impl ScoutNet {
         v
     }
 
+    /// Non-draining snapshot of sources marked exhausted this run.
+    pub fn exhausted_sources(&self) -> Vec<String> {
+        let set = self.exhausted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<String> = set.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
     /// Recorded request timestamps `(url, start_instant)` after spacing delay.
     pub fn request_times(&self) -> Vec<(String, Instant)> {
         self.request_log

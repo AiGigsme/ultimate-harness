@@ -130,9 +130,6 @@ impl MindConfig {
     /// Names of reserved flags that are enabled (for "reserved" warnings).
     pub fn reserved_enabled(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        if self.scout.enabled {
-            out.push("scout.enabled");
-        }
         if self.attractor.enabled {
             out.push("attractor.enabled");
         }
@@ -888,7 +885,7 @@ mod mind_config_tests {
         let text = serde_json::to_string_pretty(&cfg).unwrap();
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(back.mind, reserved);
-        assert_eq!(back.mind.reserved_enabled().len(), 3);
+        assert_eq!(back.mind.reserved_enabled().len(), 2);
         let (effective, warnings) = cfg.clone().effective_for_trust(false);
         assert_eq!(effective.mind, MindConfig::default());
         assert!(warnings.iter().any(|w| w.contains("mind")));

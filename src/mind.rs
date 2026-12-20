@@ -287,14 +287,6 @@ fn default_schema_version() -> u32 {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct CounterEntry {
-    #[serde(default)]
-    count: u64,
-    #[serde(default)]
-    sessions: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GapInfo {
     pub id: String,
     pub title: String,
@@ -340,7 +332,7 @@ pub struct Mind {
     dir: PathBuf,
     nodes: BTreeMap<String, Node>,
     edges: BTreeMap<String, Edge>,
-    counters: BTreeMap<String, CounterEntry>,
+    counters: BTreeMap<String, Value>,
     skipped_nodes: usize,
     skipped_edges: usize,
     meta: Meta,
@@ -438,7 +430,7 @@ impl Mind {
         }
         let counters = fs::read_to_string(dir.join("counters.json"))
             .ok()
-            .and_then(|t| serde_json::from_str::<BTreeMap<String, CounterEntry>>(&t).ok())
+            .and_then(|t| serde_json::from_str::<BTreeMap<String, Value>>(&t).ok())
             .unwrap_or_default();
         let meta = fs::read_to_string(dir.join("meta.json"))
             .ok()
@@ -767,6 +759,17 @@ impl Mind {
             &self.dir.join("counters.json"),
             format!("{text}\n").as_bytes(),
         )
+    }
+
+    /// Read a counter/state value by key (e.g. observe thresholds, `scout:last`).
+    pub fn counter_json(&self, key: &str) -> Option<Value> {
+        self.counters.get(key).cloned()
+    }
+
+    /// Persist an arbitrary counter/state JSON value under `key`.
+    pub fn set_counter_json(&mut self, key: &str, value: Value) -> Result<(), String> {
+        self.counters.insert(key.to_string(), value);
+        self.save_counters()
     }
 
     pub fn compact(&mut self) -> Result<(usize, usize), String> {
@@ -1708,26 +1711,45 @@ fn normalize_failure_line(line: &str) -> String {
     out_tokens.join(" ")
 }
 
+fn counter_sessions(value: &Value) -> Vec<String> {
+    value
+        .get("sessions")
+        .and_then(|s| s.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn update_counter(
     mind: &mut Mind,
     counter_key: &str,
     session: Option<&str>,
 ) -> (u64, u64, u64, u64) {
-    let old = mind.counters.get(counter_key).cloned().unwrap_or_default();
-    let old_count = old.count;
-    let old_distinct = old.sessions.iter().collect::<HashSet<_>>().len() as u64;
-    let entry = mind.counters.entry(counter_key.to_string()).or_default();
-    entry.count = entry.count.saturating_add(1);
+    let old = mind
+        .counters
+        .get(counter_key)
+        .cloned()
+        .unwrap_or_else(|| json!({"count": 0, "sessions": []}));
+    let old_count = old.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut sessions = counter_sessions(&old);
+    let old_distinct = sessions.iter().collect::<HashSet<_>>().len() as u64;
+    let new_count = old_count.saturating_add(1);
     if let Some(s) = session {
-        entry.sessions.retain(|x| x != s);
-        entry.sessions.push(s.to_string());
-        if entry.sessions.len() > 10 {
-            let drop = entry.sessions.len() - 10;
-            entry.sessions.drain(0..drop);
+        sessions.retain(|x| x != s);
+        sessions.push(s.to_string());
+        if sessions.len() > 10 {
+            let drop = sessions.len() - 10;
+            sessions.drain(0..drop);
         }
     }
-    let new_count = entry.count;
-    let new_distinct = entry.sessions.iter().collect::<HashSet<_>>().len() as u64;
+    let new_distinct = sessions.iter().collect::<HashSet<_>>().len() as u64;
+    mind.counters.insert(
+        counter_key.to_string(),
+        json!({"count": new_count, "sessions": sessions}),
+    );
     (old_count, old_distinct, new_count, new_distinct)
 }
 
