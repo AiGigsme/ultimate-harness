@@ -4,6 +4,7 @@
 //! skills, hooks, deterministic play graphs, guarded tools, verification, and
 //! observability. See `docs/ARCHITECTURE.md` for the layer map.
 
+pub mod adopted;
 pub mod agent;
 pub mod bench;
 pub mod campaign;

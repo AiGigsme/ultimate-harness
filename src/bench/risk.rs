@@ -600,6 +600,11 @@ fn classify_uh(args: &[&str]) -> RiskClass {
             Some("list") | Some("report") | Some("history") => RiskClass::ReadOnly,
             _ => RiskClass::Writes,
         },
+        "adopted" => match args.get(1).copied() {
+            Some("check-manifest") | Some("smoke") => RiskClass::Build,
+            Some("list") | Some("show") | Some("decide") => RiskClass::ReadOnly,
+            _ => RiskClass::Writes,
+        },
         "mind" => match args.get(1).copied() {
             Some("stats") | Some("gaps") | Some("list") | Some("show") | Some("query")
             | Some("candidates") | Some("proposals") => RiskClass::ReadOnly,

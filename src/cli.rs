@@ -7645,6 +7645,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "scout" => cmd_scout(rest),
         "attract" => cmd_attract(rest),
         "bench" => cmd_bench(rest),
+        "adopted" => crate::adopted::cli_dispatch(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];
             a.extend_from_slice(rest);

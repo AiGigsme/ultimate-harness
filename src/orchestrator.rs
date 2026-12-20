@@ -609,27 +609,37 @@ pub fn resolve_verify_chain(
     project_verify: Option<&[VerifyStep]>,
     wt: &Path,
 ) -> Vec<VerifyStep> {
-    if !plan.verify.is_empty() {
-        let c = clean_verify_steps(plan.verify.clone());
-        if !c.is_empty() {
-            return c;
+    let mut chain = if !plan.verify.is_empty() {
+        clean_verify_steps(plan.verify.clone())
+    } else {
+        Vec::new()
+    };
+    if chain.is_empty() {
+        if let Some(steps) = project_verify {
+            chain = clean_verify_steps(steps.to_vec());
         }
     }
-    if let Some(steps) = project_verify {
-        let c = clean_verify_steps(steps.to_vec());
-        if !c.is_empty() {
-            return c;
-        }
-    }
-    detect_test_command(wt)
-        .map(|cmd| {
-            vec![VerifyStep {
+    if chain.is_empty() {
+        if let Some(cmd) = detect_test_command(wt) {
+            chain.push(VerifyStep {
                 name: "test".to_string(),
                 command: cmd,
                 risk: None,
-            }]
-        })
-        .unwrap_or_default()
+            });
+        }
+    }
+    if plan.origin.is_some()
+        && chain
+            .iter()
+            .all(|s| s.command.trim() != "uh adopted check-manifest .")
+    {
+        chain.push(VerifyStep {
+            name: "check-manifest".to_string(),
+            command: "uh adopted check-manifest .".to_string(),
+            risk: None,
+        });
+    }
+    chain
 }
 
 fn parse_plan(text: &str) -> Result<RawPlan, String> {
@@ -659,15 +669,30 @@ pub fn generate_plan(
     selected: &[String],
     goal: &str,
 ) -> Result<(Plan, RouteInfo), String> {
+    generate_plan_with_extra(root, selected, goal, None)
+}
+
+/// Like [`generate_plan`], appending extra system instructions (used by
+/// Promoted Candidate origin plans to include the uh-tool.json manifest format).
+pub fn generate_plan_with_extra(
+    root: &Path,
+    selected: &[String],
+    goal: &str,
+    extra_system: Option<&str>,
+) -> Result<(Plan, RouteInfo), String> {
     let goal = goal.trim();
     if goal.is_empty() {
         return Err("enter a goal or design brief for the Orchestrator first".to_string());
     }
     let route = resolve_route(root, Some("director"), &[])?;
-    let system = format!(
+    let mut system = format!(
         "{ORCH_SYSTEM}\n\nSelected PC targets:\n{}",
         selected_context(selected)
     );
+    if let Some(extra) = extra_system {
+        system.push_str("\n\n");
+        system.push_str(extra);
+    }
     let user =
         format!("Design a new project for this goal: {goal}\nReturn the strict JSON plan now.");
     let comp = simple_complete(&route, &system, &[], &user, 1800)?;
@@ -2360,7 +2385,7 @@ pub fn start_constructor_with_options(
 }
 
 /// Non-negotiable constraints block for promotion goals. Always appended last.
-pub const PROMOTION_CONSTRAINTS: &str = "Constraints (non-negotiable, written by Ultimate Harness):\n- Use the solution through its published package/registry release, declared in the manifest; do not copy its source files into this project.\n- Keep its license notice: add THIRD_PARTY_NOTICES.md naming the package, version, license and URL.\n- The first task must create a runnable test command. Every listed need must have at least one test that demonstrates it.\n- Produce either an MCP server UH can launch over stdio, or a CLI the harness can call; document the exact launch command in README.md.\n- No network access at runtime unless a need above requires it; say so in README.md if it does.\n";
+pub const PROMOTION_CONSTRAINTS: &str = "Constraints (non-negotiable, written by Ultimate Harness):\n- Use the solution through its published package/registry release, declared in the manifest; do not copy its source files into this project.\n- Keep its license notice: add THIRD_PARTY_NOTICES.md naming the package, version, license and URL.\n- The first task must create a runnable test command. Every listed need must have at least one test that demonstrates it.\n- Produce either an MCP server UH can launch over stdio, or a CLI the harness can call; document the exact launch command in README.md.\n- Write uh-tool.json at the project root describing how UH launches the result (see the manifest format); the launch must work offline unless a listed need requires network.\n- No network access at runtime unless a need above requires it; say so in README.md if it does.\n";
 
 /// Sheet text sections supplied to the promotion goal builder.
 #[derive(Clone, Debug, Default)]
@@ -2523,7 +2548,8 @@ pub fn promote_candidate(
             integration: &integration,
         },
     );
-    let (mut plan, _route) = generate_plan(root, &[], &goal)?;
+    let (mut plan, _route) =
+        generate_plan_with_extra(root, &[], &goal, Some(crate::adopted::MANIFEST_PROMPT))?;
     let pull = mind::pull::score_pull(&m, &cand.id, acfg, now_ms)
         .map(|b| b.total)
         .unwrap_or(cand.pull);
@@ -3033,6 +3059,43 @@ mod verify_chain_tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn origin_verify_chain_includes_manifest_check_and_constraints_line_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let line = "Write uh-tool.json at the project root describing how UH launches the result (see the manifest format); the launch must work offline unless a listed need requires network.";
+        assert_eq!(PROMOTION_CONSTRAINTS.matches(line).count(), 1);
+        assert_eq!(PROMOTION_CONSTRAINTS.matches(line).count(), 1);
+        assert!(crate::adopted::MANIFEST_PROMPT.contains("uh-tool.json"));
+        assert!(crate::adopted::MANIFEST_PROMPT.contains("manifest_version"));
+        let mut plan = verify_plan(vec![("test", "echo ok")]);
+        assert!(
+            resolve_verify_chain(&plan, None, &root)
+                .iter()
+                .all(|s| s.command != "uh adopted check-manifest .")
+        );
+        plan.origin = Some(PlanOrigin {
+            candidate_id: "n_cand".into(),
+            gap_ids: vec![],
+            pull: 1.0,
+            created_at: "2026-12-20T00:00:00Z".into(),
+        });
+        let chain = resolve_verify_chain(&plan, None, &root);
+        let manifest_step = chain
+            .iter()
+            .find(|s| s.command == "uh adopted check-manifest .")
+            .expect("origin chain includes manifest check");
+        assert_eq!(manifest_step.name, "check-manifest");
+        // Empty chain still gets the manifest check for origin plans.
+        let origin_plan = Plan {
+            origin: plan.origin.clone(),
+            ..Default::default()
+        };
+        let chain = resolve_verify_chain(&origin_plan, None, &root);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].command, "uh adopted check-manifest .");
     }
 
     #[test]
