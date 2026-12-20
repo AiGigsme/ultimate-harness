@@ -156,7 +156,7 @@ MEMORY & SKILLS
   recall [query]                  Search saved facts
   memory list|add|edit|forget|search|compact|sessions
   gap <text...> [--json]          Record a user gap in the persistent user-level Mind graph
-  mind [stats|list|show|query|gaps|candidates|proposals|confirm|reject|promote|link|archive|sync|compact] [--json]
+  mind [stats|lifecycle|list|show|query|gaps|candidates|proposals|confirm|reject|promote|link|archive|sync|compact] [--json]
                                   Inspect/manage the persistent Mind graph (gaps, capabilities, notes, candidates)
   scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json]
                                   Research top Mind Gaps into Candidates + Sheets (GET-only allowlisted HTTPS)
@@ -167,6 +167,8 @@ MEMORY & SKILLS
                                   Recompute Mind pull, propose/decay edges, promote Proposed Candidates
   bench import <file|-> | list [--json] | run <pack> [approval flags] | report <run> | history | stop
                                   Workbench: approval-gated sandbox checks, streaming logs, repair, reports
+  adopted list|show|start|smoke|check-manifest|decide|adopt|retire|purge
+                                  Lifecycle: snapshot isolated tools, evidence, adopt/retire decisions (see `uh adopted --help`)
   mind candidates [--eligible] [--proposed] [--gap ID] [--limit N] [--json]
                                   List researched Candidates sorted by relevance then stars (pull column)
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
@@ -2144,8 +2146,8 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract bench skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
-    let sub_hints = "stats list show query gaps candidates proposals confirm reject promote link archive sync compact import run report history stop --item --approve-safe --approve-item --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
+    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract bench adopted skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let sub_hints = "stats lifecycle list show query gaps candidates proposals confirm reject promote link archive sync compact import run report history stop check-manifest smoke start decide adopt retire purge --item --approve-safe --approve-item --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"{sub_hints}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -2809,6 +2811,81 @@ fn cmd_gap(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_mind_lifecycle(home: &std::path::Path, json_out: bool) -> i32 {
+    let mind = mind::Mind::load_at(&home.join("mind")).ok();
+    let reg = crate::adopted::load_registry_at(home).unwrap_or_default();
+    let mut total = 0usize;
+    let mut proposed = 0usize;
+    let mut built = 0usize;
+    let mut probation = 0usize;
+    let mut adopted = 0usize;
+    let mut retired = 0usize;
+    if let Some(m) = &mind {
+        for n in m.all_nodes() {
+            if n.kind != mind::NodeKind::Candidate {
+                continue;
+            }
+            total += 1;
+            if n.status == mind::NodeStatus::Proposed {
+                proposed += 1;
+            }
+            if n.meta
+                .get("promotion")
+                .and_then(|p| p.get("status"))
+                .and_then(|s| s.as_str())
+                == Some("built")
+            {
+                built += 1;
+            }
+            match n.status {
+                mind::NodeStatus::Probation => probation += 1,
+                mind::NodeStatus::Adopted => adopted += 1,
+                mind::NodeStatus::Retired => retired += 1,
+                _ => {}
+            }
+        }
+    }
+    let expired_retired = reg
+        .iter()
+        .filter(|e| e.status == "retired")
+        .count()
+        .saturating_sub(
+            std::fs::read_dir(home.join("adopted/_retired"))
+                .map(|rd| rd.count())
+                .unwrap_or(0),
+        );
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "funnel": {"candidates": total, "proposed": proposed, "built": built, "probation": probation, "adopted": adopted, "retired": retired},
+            "probation": reg.iter().filter(|e| e.status == "probation").count(),
+            "adopted": reg.iter().filter(|e| e.status == "adopted").count(),
+            "retired": reg.iter().filter(|e| e.status == "retired").count(),
+            "tools": reg.iter().map(|e| json!({"slug": e.slug, "status": e.status, "candidate_id": e.candidate_id, "evidence": e.evidence})).collect::<Vec<_>>(),
+            "retired_pending_purge": expired_retired,
+        })).unwrap_or_else(|_| "{}".into()));
+    } else {
+        println!(
+            "Lifecycle funnel: {} candidate(s) → {} proposed → {} built → {} probation → {} adopted / {} retired",
+            total, proposed, built, probation, adopted, retired
+        );
+        for e in &reg {
+            let ev = e.evidence.as_ref();
+            println!(
+                "- {} [{}] calls {}/{} sessions {} recurrences {} · {}",
+                e.slug,
+                e.status,
+                ev.map(|x| x.ok).unwrap_or(0),
+                ev.map(|x| x.calls).unwrap_or(0),
+                ev.map(|x| x.sessions_called).unwrap_or(0),
+                ev.map(|x| x.recurrences).unwrap_or(0),
+                e.decision_reason
+            );
+        }
+    }
+    0
+}
+
 fn cmd_mind(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -2838,9 +2915,9 @@ fn cmd_mind(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh mind [stats|list|show|query|gaps|candidates|proposals|confirm|reject|promote|link|archive|sync|compact] [options]\n\n\
+            "USAGE: uh mind [stats|lifecycle|list|show|query|gaps|candidates|proposals|confirm|reject|promote|link|archive|sync|compact] [options]\n\n\
 Inspect and manage the persistent user-level Mind graph (~/.ultimate-harness/mind, HARNESS_HOME overrides). Reads are always allowed; --read-only denies mutations (link/archive/sync/compact).\n\n\
-SUBCOMMANDS:\n  stats                         Graph counts, top gaps, skipped lines, last capability sync\n  list [--kind K] [--limit N] [--all]\n                                List nodes (archived hidden unless --all)\n  show <id|key>                 Show one node and its edges/neighbors\n  query <terms...> [--kind K] [--limit N]\n                                Lexical search over Mind nodes\n  gaps [--limit N] [--all]      Top gaps by decayed effective demand for this project (or all)\n  candidates [--eligible] [--gap ID] [--limit N]\n                                List Candidate nodes sorted by relevance-to-gap then stars\n  proposals [--kind K]\n                                List Candidate-status edges (highest score first)\n  confirm <edge-id>             Confirm a proposed edge (User/Confirmed)\n  reject <edge-id>              Reject a proposed edge (Decayed, meta.rejected=true)\n  promote <candidate-id> [--dest PATH] [--force]\n                                Turn Proposed Candidate into stored Constructor plan (does not start Construction)\n  link <from> <to> <kind> [--confidence F]\n                                Add an edge (belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)\n  archive <id|key>              Archive a node (hidden from search/injection)\n  sync                          Sync built-in/custom/MCP tools and skills into Mind capabilities\n  compact                       Rewrite op logs to snapshots without losing state\n\n\
+SUBCOMMANDS:\n  stats                         Graph counts, top gaps, skipped lines, last capability sync\n  lifecycle                     Lifecycle funnel + adopted tool status/evidence/decisions\n  list [--kind K] [--limit N] [--all]\n                                List nodes (archived hidden unless --all)\n  show <id|key>                 Show one node and its edges/neighbors\n  query <terms...> [--kind K] [--limit N]\n                                Lexical search over Mind nodes\n  gaps [--limit N] [--all]      Top gaps by decayed effective demand for this project (or all)\n  candidates [--eligible] [--gap ID] [--limit N]\n                                List Candidate nodes sorted by relevance-to-gap then stars\n  proposals [--kind K]\n                                List Candidate-status edges (highest score first)\n  confirm <edge-id>             Confirm a proposed edge (User/Confirmed)\n  reject <edge-id>              Reject a proposed edge (Decayed, meta.rejected=true)\n  promote <candidate-id> [--dest PATH] [--force]\n                                Turn Proposed Candidate into stored Constructor plan (does not start Construction)\n  link <from> <to> <kind> [--confidence F]\n                                Add an edge (belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)\n  archive <id|key>              Archive a node (hidden from search/injection)\n  sync                          Sync built-in/custom/MCP tools and skills into Mind capabilities\n  compact                       Rewrite op logs to snapshots without losing state\n\n\
 OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidence F, --all, --eligible, --gap ID, --dest PATH, --force"
         );
         return 0;
@@ -2854,12 +2931,15 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
     };
     let dir = harness_home().join("mind");
     let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("stats");
+    let json_out = p.flag("--json");
+    if sub == "lifecycle" {
+        return cmd_mind_lifecycle(&harness_home(), json_out);
+    }
     let rest: &[String] = if p.positionals.len() > 1 {
         &p.positionals[1..]
     } else {
         &[]
     };
-    let json_out = p.flag("--json");
     let read_only = p.flag("--read-only");
     let deny_ro = |action: &str| -> i32 {
         ui::err(&format!(
@@ -3866,6 +3946,7 @@ fn cmd_bench(args: &[String]) -> i32 {
                 },
             );
             let _ = crate::bench::suggest::refresh_gap_packs(&home, &allowed);
+            let _ = crate::bench::suggest::refresh_probation_packs(&home, &allowed);
             let packs = crate::bench::list_packs_at(&home).unwrap_or_default();
             if json_out {
                 let suggestions: Vec<_> = packs.iter().filter(|p| p.source == "uh").collect();
@@ -6512,14 +6593,53 @@ fn cmd_doctor(args: &[String]) -> i32 {
         checks.push(check_value("config_policy", "warn", warning));
     }
     for key in cfg.mind.reserved_enabled() {
-        checks.push(check_value(
-            "mind",
-            "warn",
-            &format!(
-                "warn: mind.{key} is reserved for a future release and has no effect in v0.13"
-            ),
-        ));
+        if key == "promotion.auto_promote" {
+            checks.push(check_value(
+                "auto_promote",
+                "info",
+                "promotion.auto_promote is active for low-risk adopted tools (auto-adopts only when manifest.needs.network is false; network tools always require a click; Construction is never auto-started)",
+            ));
+        } else {
+            checks.push(check_value(
+                "mind",
+                "warn",
+                &format!("mind.{key} is reserved for a future release and has no effect"),
+            ));
+        }
     }
+    let adopted_entries =
+        crate::adopted::load_registry_at(&crate::util::harness_home()).unwrap_or_default();
+    let adopted_probation = adopted_entries
+        .iter()
+        .filter(|e| e.status == "probation")
+        .count();
+    let adopted_adopted = adopted_entries
+        .iter()
+        .filter(|e| e.status == "adopted")
+        .count();
+    let adopted_retired = adopted_entries
+        .iter()
+        .filter(|e| e.status == "retired")
+        .count();
+    let retired_dir = crate::util::harness_home().join("adopted/_retired");
+    let retired_pending = std::fs::read_dir(&retired_dir)
+        .map(|rd| rd.count())
+        .unwrap_or(0);
+    let sandbox_available = crate::sandbox::backend_available(crate::sandbox::SandboxMode::Auto);
+    let tamper_n = crate::adopted::tamper_events_in_workspace(&paths);
+    let adopted_status = if sandbox_available || adopted_probation + adopted_adopted == 0 {
+        "pass"
+    } else {
+        "warn"
+    };
+    checks.push(check_value(
+        "adopted",
+        adopted_status,
+        &format!(
+            "adopted: {} probation, {} adopted, {} retired; retired snapshots awaiting purge: {}; sandbox available for adopted tools: {} (fail-closed: no sandbox -> tools refuse to start unless user-level adopted.allow_unsandboxed=true); tamper events: {}",
+            adopted_probation, adopted_adopted, adopted_retired, retired_pending, sandbox_available, tamper_n
+        ),
+    ));
 
     let git_ok = Command::new("git")
         .arg("--version")
@@ -7461,6 +7581,9 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "gap",
     "mind",
     "scout",
+    "attract",
+    "bench",
+    "adopted",
     "skill",
     "skills",
     "hooks",

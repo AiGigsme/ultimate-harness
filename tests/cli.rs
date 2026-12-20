@@ -7219,3 +7219,52 @@ fn r5_cli_bypass_amp_classified_writes_refused_without_sandbox() {
         sentinel.display()
     );
 }
+
+#[test]
+fn p7_lifecycle_cli_mind_lifecycle_help_completions_and_doctor_surfaces() {
+    let env = TestEnv::new();
+    let out = env.run(&["adopted", "list", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["count"], 0);
+    let out = env.run(&["adopted", "--help"]);
+    assert!(out.status.success());
+    for needle in [
+        "adopted list",
+        "adopted show",
+        "adopted check-manifest",
+        "adopted smoke",
+        "adopted start",
+        "adopted decide",
+        "adopted adopt",
+        "adopted retire",
+        "adopted purge",
+    ] {
+        assert!(stdout(&out).contains(needle), "missing {needle}");
+    }
+    let out = env.run(&["mind", "lifecycle", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v["funnel"]["candidates"].is_u64());
+    assert!(v["tools"].is_array());
+    let out = env.run(&["completions", "bash"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("adopted"));
+    assert!(stdout(&out).contains("lifecycle"));
+    let out = env.run(&["doctor", "--json"]);
+    // doctor exits non-zero when an unrelated check (e.g. provider auth) fails;
+    // the lifecycle check itself must still be present and parseable.
+    let doc = stdout(&out);
+    assert!(doc.contains("adopted"), "{doc} {}", stderr(&out));
+    assert!(doc.contains("probation"));
+    let v: Value = serde_json::from_str(&doc).unwrap();
+    assert!(
+        v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "adopted")
+    );
+}

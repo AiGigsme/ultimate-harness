@@ -239,6 +239,73 @@ pub fn refresh_gap_packs(home: &Path, allowed: &AllowedRoots) -> Result<usize, S
     Ok(n)
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Pack `probation-weekly-<slug>` for a tool currently on probation. Runs the
+/// manifest check against the frozen snapshot and a smoke launch; never auto-runs.
+pub fn probation_pack(entry: &crate::adopted::RegistryEntry, cwd: &Path) -> Option<BenchPack> {
+    if entry.status != "probation" {
+        return None;
+    }
+    let slug = entry.slug.trim();
+    if slug.is_empty() {
+        return None;
+    }
+    let id = fit_id("probation-weekly-", slug);
+    let check_cmd = format!(
+        "uh adopted check-manifest {}",
+        shell_single_quote(&entry.install_dir)
+    );
+    let smoke_cmd = format!("uh adopted smoke {}", shell_single_quote(slug));
+    Some(BenchPack {
+        bench_version: 1,
+        id,
+        title: format!("Weekly probation checks for {slug}"),
+        source: "uh".to_string(),
+        items: vec![
+            item(
+                "check-manifest",
+                "check frozen manifest",
+                "Probation weekly: strict uh-tool.json validation",
+                cwd,
+                &check_cmd,
+                300,
+            ),
+            item(
+                "smoke",
+                "smoke adopted tool in sandbox",
+                "Probation weekly: launch frozen snapshot under sandbox",
+                cwd,
+                &smoke_cmd,
+                300,
+            ),
+        ],
+    })
+}
+
+/// Scan the adopted registry for probation tools and create/refresh their
+/// `probation-weekly-<slug>` packs. Never executes anything.
+pub fn refresh_probation_packs(home: &Path, allowed: &AllowedRoots) -> usize {
+    let Some(cwd) = allowed.roots.iter().find(|r| r.is_dir()) else {
+        return 0;
+    };
+    let Ok(entries) = crate::adopted::load_registry_at(home) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for entry in entries {
+        let Some(pack) = probation_pack(&entry, cwd) else {
+            continue;
+        };
+        if let Ok(Some(_)) = save_generated_pack(home, allowed, pack) {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// True if a stored pack id matches a generated prefix (`job-`, `try-`, `gap-`).
 pub fn is_generated_source(pack: &BenchPack) -> bool {
     pack.source == "uh"
@@ -317,6 +384,46 @@ mod tests {
             last_reinforced: String::new(),
             meta,
         }
+    }
+
+    #[test]
+    fn probation_pack_id_commands_and_source_are_generated() {
+        let manifest = crate::adopted::ToolManifest {
+            manifest_version: 1,
+            name: "pdf-text".into(),
+            kind: "mcp_stdio".into(),
+            command: "python3".into(),
+            args: vec![],
+            needs: crate::adopted::ManifestNeeds::default(),
+            test_command: "true".into(),
+            description: "fixture".into(),
+        };
+        let entry = crate::adopted::RegistryEntry {
+            slug: "pdf-text".into(),
+            candidate_id: "n_c".into(),
+            gap_ids: vec![],
+            status: "probation".into(),
+            tree_sha: "sha".into(),
+            install_dir: "/tmp/snap pdf".into(),
+            manifest,
+            network_approved: false,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            decided_at: String::new(),
+            decision_reason: String::new(),
+            extended: false,
+            evidence: None,
+        };
+        let pack = probation_pack(&entry, Path::new("/tmp/ws")).expect("pack");
+        assert_eq!(pack.id, "probation-weekly-pdf-text");
+        assert_eq!(pack.source, "uh");
+        assert_eq!(
+            pack.items[0].command,
+            "uh adopted check-manifest '/tmp/snap pdf'"
+        );
+        assert_eq!(pack.items[1].command, "uh adopted smoke 'pdf-text'");
+        let mut done = entry.clone();
+        done.status = "adopted".into();
+        assert!(probation_pack(&done, Path::new("/tmp/ws")).is_none());
     }
 
     #[test]

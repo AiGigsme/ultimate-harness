@@ -1337,8 +1337,28 @@ fn api(
                 }
             }
             let err = mcp_client::load_server_configs(&ctx.paths).err();
+            let adopted_sources: Vec<Value> = crate::adopted::load_registry_at(&harness_home())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| matches!(e.status.as_str(), "probation" | "adopted"))
+                .map(|e| {
+                    json!({
+                        "slug": e.slug,
+                        "server": format!("adopted_{}", e.slug),
+                        "source": "adopted",
+                        "label": "adopted",
+                        "status": e.status,
+                        "kind": e.manifest.kind,
+                        "tools": if e.manifest.kind == "cli" {
+                            json!([crate::adopted::adopted_cli_tool_name(&e.slug)])
+                        } else {
+                            json!([format!("adopted_{}_*", e.slug)])
+                        },
+                    })
+                })
+                .collect();
             json_ok(
-                json!({"path": path, "raw": raw, "error": err, "server_surfaces": {"read": tools::mcp_read_tools(), "write": tools::mcp_write_tools(), "exec": tools::mcp_exec_tools()}}),
+                json!({"path": path, "raw": raw, "error": err, "adopted": adopted_sources, "server_surfaces": {"read": tools::mcp_read_tools(), "write": tools::mcp_write_tools(), "exec": tools::mcp_exec_tools()}}),
             )
         }
         ("POST", "/api/mcp/toggle") => {
@@ -1427,6 +1447,114 @@ fn api(
                 Ok(out) => json_ok(json!({"ok": true, "outcome": out})),
                 Err(e) => json_err(e),
             }
+        }
+        ("GET", "/api/lifecycle") => json_ok(lifecycle_view(ctx)),
+        ("POST", "/api/lifecycle/decide") => {
+            let home = harness_home();
+            let now = unix_millis();
+            let apply = parsed
+                .get("apply")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let slug = parsed
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let slugs: Vec<String> = if let Some(s) = slug {
+                vec![s]
+            } else {
+                crate::adopted::load_registry_at(&home)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| matches!(e.status.as_str(), "probation" | "adopted"))
+                    .map(|e| e.slug)
+                    .collect()
+            };
+            let mut reports = Vec::new();
+            for s in slugs {
+                let res = if apply {
+                    crate::adopted::evaluate_at(&home, &ctx.paths.root, &s, now)
+                } else {
+                    crate::adopted::preview_decision_at(&home, &ctx.paths.root, &s, now)
+                };
+                match res {
+                    Ok(r) => reports.push(serde_json::to_value(r).unwrap_or_else(|_| json!({}))),
+                    Err(e) => return json_err(e),
+                }
+            }
+            json_ok(json!({"ok": true, "applied": apply, "reports": reports}))
+        }
+        ("POST", "/api/lifecycle/adopt") => {
+            let Some(slug) = parsed
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json_err("missing slug");
+            };
+            let home = harness_home();
+            match crate::adopted::adopt_at(&home, &ctx.paths.root, slug, unix_millis()) {
+                Ok(r) => json_ok(json!({"ok": true, "report": r})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/lifecycle/retire") => {
+            let Some(slug) = parsed
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json_err("missing slug");
+            };
+            let reason = parsed
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if reason.is_empty() {
+                return json_err("reason is required to retire an adopted tool");
+            }
+            let home = harness_home();
+            match crate::adopted::apply_retire_at(
+                &home,
+                &ctx.paths.root,
+                slug,
+                reason,
+                unix_millis(),
+            ) {
+                Ok(()) => json_ok(
+                    json!({"ok": true, "slug": slug, "status": "retired", "reason": reason}),
+                ),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/lifecycle/purge") => {
+            let home = harness_home();
+            let slug = parsed
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let root = home.join("adopted/_retired");
+            let mut removed = Vec::new();
+            if let Ok(rd) = fs::read_dir(&root) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if let Some(want) = slug {
+                        if !name.starts_with(&format!("{want}-")) && name != want {
+                            continue;
+                        }
+                    }
+                    let p = e.path();
+                    crate::adopted::remove_snapshot_dir(&p);
+                    removed.push(name);
+                }
+            }
+            json_ok(json!({"ok": true, "removed": removed, "count": removed.len()}))
         }
         ("GET", "/api/mind/stats") => {
             let (_, _, _, eff) = ctx.settings();
@@ -1883,11 +2011,83 @@ fn bench_roots_for(ctx: &Ctx, eff: &Config) -> bench::AllowedRoots {
     )
 }
 
+fn lifecycle_view(ctx: &Ctx) -> Value {
+    let home = harness_home();
+    let now = unix_millis();
+    let entries = crate::adopted::load_registry_at(&home).unwrap_or_default();
+    let mind = mind::Mind::load_at(&home.join("mind")).ok();
+    let (mut candidates, mut proposed, mut built, mut prob, mut adp, mut ret) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    if let Some(m) = &mind {
+        for n in m.all_nodes() {
+            if n.kind != mind::NodeKind::Candidate {
+                continue;
+            }
+            candidates += 1;
+            if n.status == mind::NodeStatus::Proposed {
+                proposed += 1;
+            }
+            if n.meta
+                .get("promotion")
+                .and_then(|p| p.get("status"))
+                .and_then(|v| v.as_str())
+                == Some("built")
+            {
+                built += 1;
+            }
+            match n.status {
+                mind::NodeStatus::Probation => prob += 1,
+                mind::NodeStatus::Adopted => adp += 1,
+                mind::NodeStatus::Retired => ret += 1,
+                _ => {}
+            }
+        }
+    }
+    let retired_snapshots = std::fs::read_dir(home.join("adopted/_retired"))
+        .map(|rd| rd.count())
+        .unwrap_or(0);
+    let mut tools = Vec::new();
+    for e in &entries {
+        let preview = crate::adopted::preview_decision_at(&home, &ctx.paths.root, &e.slug, now)
+            .ok()
+            .and_then(|r| serde_json::to_value(r).ok());
+        tools.push(json!({
+            "slug": e.slug,
+            "status": e.status,
+            "candidate_id": e.candidate_id,
+            "gap_ids": e.gap_ids,
+            "tree_sha": e.tree_sha,
+            "install_dir": e.install_dir,
+            "network_approved": e.network_approved,
+            "started_at": e.started_at,
+            "decided_at": e.decided_at,
+            "decision_reason": e.decision_reason,
+            "extended": e.extended,
+            "evidence": e.evidence,
+            "preview": preview,
+        }));
+    }
+    json!({
+        "ok": true,
+        "funnel": {
+            "candidates": candidates, "proposed": proposed, "built": built,
+            "probation": prob, "adopted": adp, "retired": ret,
+        },
+        "probation": entries.iter().filter(|e| e.status == "probation").count(),
+        "adopted": entries.iter().filter(|e| e.status == "adopted").count(),
+        "retired": entries.iter().filter(|e| e.status == "retired").count(),
+        "retired_snapshots": retired_snapshots,
+        "tools": tools,
+        "count": entries.len(),
+    })
+}
+
 fn bench_packs_view(ctx: &Ctx) -> (u16, Value) {
     let home = harness_home();
     let (_, trusted, profile, eff) = ctx.settings();
     let allowed = bench_roots_for(ctx, &eff);
     let _ = bench::suggest::refresh_gap_packs(&home, &allowed);
+    let _ = bench::suggest::refresh_probation_packs(&home, &allowed);
     let packs = bench::list_packs_at(&home).unwrap_or_default();
     let mut views = Vec::new();
     for pack in &packs {
@@ -2587,7 +2787,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="card"><h3>Project config (.harness/config.json)</h3><div class="grid2"><label>provider<input id="cProvider"></label><label>model<input id="cModel"></label><label>base_url<input id="cBaseUrl"></label><label>approval<select id="cApproval"><option>ask</option><option>auto</option><option>read-only</option></select></label><label>max_steps<input id="cMaxSteps" type="number"></label><label>max_context_chars<input id="cMaxCtx" type="number"></label><label>context_tokens<input id="cCtxTok" type="number"></label><label>max_output_tokens<input id="cMaxOut" type="number"></label><label>max_retries<input id="cRetries" type="number"></label><label>temperature<input id="cTemp" type="number" step="0.05"></label><label>timeout_secs<input id="cTimeout" type="number"></label><label>retention_days<input id="cRetention" type="number"></label><label>forced_final<select id="cForced"><option value="true">true</option><option value="false">false</option></select></label><label>auto_learn<select id="cLearn"><option value="true">true</option><option value="false">false</option></select></label><label>stream<select id="cStream"><option value="false">false</option><option value="true">true</option></select></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveConfig()">Save config</button><span class="muted">Untrusted/locked workspace ignores provider/model/roles/loop/sandbox config — use profile developer.</span></div></div>
 <div class="card"><h3>Sandbox policy</h3><div class="grid2"><label>mode<select id="sMode"><option>auto</option><option>none</option><option>sandbox-exec</option><option>bwrap</option><option>docker</option></select></label><label>network (run_command / custom)<select id="sNet"><option value="false">denied</option><option value="true">allowed</option></select></label><label>build_network (trusted build/test/lint)<select id="sBuildNet"><option value="true">allowed</option><option value="false">denied</option></select></label><label>writable (comma separated)<input id="sWritable"></label><label>docker image<input id="sImage"></label></div><p class="muted" id="sbAvail"></p></div></div>
 <div class="sp"></div><div class="card"><h3>Raw capabilities</h3><button class="btn" onclick="loadCaps()">Refresh</button><pre id="capsJson"></pre></div></section>
-<section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpList"></div><p class="muted" id="mcpNote"></p></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
+<section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpList"></div><p class="muted" id="mcpNote"></p><p class="muted">Adopted tool sources (sandboxed, probation/adopted only):</p><div id="adoptedList"></div></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
 <section id="campaigns"><h2>Campaigns / Task Board</h2><div class="card"><div class="row"><button class="btn" onclick="loadTasks()">Refresh</button><span class="muted">Merge gate requires done task + clean parent outside .harness; conflicts abort and keep parent intact.</span></div><div class="sp"></div><table><thead><tr><th>id</th><th>status</th><th>title</th><th>role</th><th>worktree / note</th><th>actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
 <section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div><div class="sp"></div><div class="card"><h3>Mind (read-only)</h3><div id="mindStats" class="muted">Loading…</div><div class="sp"></div><table><thead><tr><th>gap</th><th>key</th><th>demand</th><th>occurrences</th><th>project</th></tr></thead><tbody id="mindGapRows"></tbody></table><div class="sp"></div><div class="row"><button class="btn" onclick="runScoutDryRun()">Run scout (dry run)</button><span id="scoutRunStatus" class="muted">Scout idle</span></div><div class="sp"></div>
 <h3>Attractor</h3>
@@ -2596,7 +2796,13 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <table><thead><tr><th>name</th><th>status</th><th>pull (demand/novelty vs overlap/risk)</th><th>eligible</th><th>top gap</th><th>source</th><th></th></tr></thead><tbody id="mindCandidateRows"></tbody></table>
 <div class="sp"></div>
 <b>Proposed edges</b>
-<table><thead><tr><th>from</th><th>kind</th><th>to</th><th>basis</th><th>score</th><th></th></tr></thead><tbody id="attractorEdgeRows"></tbody></table></div></section>
+<table><thead><tr><th>from</th><th>kind</th><th>to</th><th>basis</th><th>score</th><th></th></tr></thead><tbody id="attractorEdgeRows"></tbody></table>
+<div class="sp"></div><h3>Lifecycle</h3>
+<div id="lifecycleFunnel" class="muted">No adopted tools yet.</div>
+<div class="sp"></div>
+<table><thead><tr><th>tool</th><th>status</th><th>calls ok/total</th><th>sessions</th><th>recurrences</th><th>preview</th><th>actions</th></tr></thead><tbody id="lifecycleRows"></tbody></table>
+<div class="row"><button class="btn" onclick="loadLifecycle()">Refresh lifecycle</button><button class="btn" onclick="lifecycleDecideAll(false)">Preview all decisions</button><button class="btn pri" onclick="lifecycleDecideAll(true)">Apply auto decisions</button><span id="lifecycleStatus" class="muted"></span></div>
+</div></section>
 <section id="diag"><h2>Diagnostics — Eval, update, raw overview</h2><div class="cards"><div class="card"><h3>Offline eval (uh eval core, 22 scenarios)</h3><div class="row"><button class="btn pri" onclick="runEval()">Run eval</button><button class="btn" onclick="loadEval()">Load saved</button></div><pre id="evalOut"></pre></div><div class="card"><h3>Update check</h3><div class="row"><button class="btn" onclick="checkUpdate()">Check GitHub release</button></div><pre id="updOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Overview JSON</h3><pre id="rawOverview"></pre></div></section>
 </div></main><div id="toast"></div>
 <script>
@@ -2735,14 +2941,19 @@ async function saveKey(){const provider=el('keyProvider').value;const key=el('ke
 async function removeKey(){const provider=el('keyProvider').value;try{const r=await api('/api/keys/remove',{method:'POST',body:{provider}});toast(r.removed?('Removed stored '+r.env_key):'No stored key for '+r.provider);await loadKeys();await probeProvider(provider,null,true);loadControlForms();loadOverview()}catch(e){toast(e.message)}}
 async function saveHierarchy(){try{const h={director:{provider:el('hDirProvider').value.trim(),model:el('hDirModel').value.trim()},worker:{provider:el('hWorkerProvider').value.trim(),model:el('hWorkerModel').value.trim()}};const r=await api('/api/config',{method:'POST',body:{hierarchy:h}});toast('Hierarchy saved');el('hierarchyNote').textContent='director='+(r.config.hierarchy.director.provider||'(inherit)')+':'+(r.config.hierarchy.director.model||'auto')+' · worker='+(r.config.hierarchy.worker.provider||'(inherit)')+':'+(r.config.hierarchy.worker.model||'auto');loadControlForms();loadOverview()}catch(e){toast(e.message)}}
 async function loadCaps(){try{const c=await api('/api/capabilities');el('capsJson').textContent=JSON.stringify(c,null,2)}catch(e){toast(e.message)}}
-async function loadConnections(){try{const m=await api('/api/mcp');el('mcpList').innerHTML=(m.raw.servers||[]).map((s,i)=>`<div class="kv"><span>${esc(s.name)} <span class="muted">${esc(s.command)} ${esc((s.args||[]).join(' '))}</span></span><button class="btn" onclick="toggleMcp('${esc(s.name)}',${s.enabled===false})">${s.enabled===false?'enable':'disable'}</button></div>`).join('')||'<span class="muted">No MCP client servers configured. Add .harness/mcp_servers.json; loaded only in developer/trusted workspaces.</span>';el('mcpNote').textContent=m.error?('Manifest error: '+m.error):'';const h=await api('/api/hooks');el('hooksList').innerHTML=(h.hooks||[]).map((x,i)=>`<div class="kv"><span>${esc(x.event)} · <span class="muted">${esc(x.command)}</span></span><button class="btn" onclick="toggleHook(${i},${!x.enabled})">${x.enabled?'disable':'enable'}</button></div>`).join('')||'<span class="muted">No hooks configured.</span>';el('hookNote').textContent=h.trusted?'Workspace trusted — enabled hooks run.':'Workspace locked/untrusted — hooks are skipped until `uh trust`.';el('surfaces').textContent=JSON.stringify(m.server_surfaces,null,2);const c=await api('/api/capabilities');el('skillsPlays').innerHTML='<b>Skills</b><br>'+c.skills.map(s=>`${esc(s.name)} <span class="muted">[${esc(s.source)}]</span>`).join(' · ')+'<br><br><b>Built-in plays</b>: '+esc(c.plays.builtin.join(', '))+'<br><b>Custom plays</b>: '+esc(c.plays.custom.join(', ')||'(none)')+'<br><b>Roles</b>: '+esc(c.roles.join(', ')||'(none)')}catch(e){toast('Connections: '+e.message)}}
+async function loadConnections(){try{const m=await api('/api/mcp');el('mcpList').innerHTML=(m.raw.servers||[]).map((s,i)=>`<div class="kv"><span>${esc(s.name)} <span class="muted">${esc(s.command)} ${esc((s.args||[]).join(' '))}</span></span><button class="btn" onclick="toggleMcp('${esc(s.name)}',${s.enabled===false})">${s.enabled===false?'enable':'disable'}</button></div>`).join('')||'<span class="muted">No MCP client servers configured. Add .harness/mcp_servers.json; loaded only in developer/trusted workspaces.</span>';el('mcpNote').textContent=m.error?('Manifest error: '+m.error):'';if(el('adoptedList'))el('adoptedList').innerHTML=(m.adopted||[]).map(a=>`<div class="kv"><span><span class="badge">${esc(a.source||'adopted')}</span> <b>${esc(a.server)}</b> <span class="muted">${esc((a.tools||[]).join(', '))} · ${esc(a.kind)}</span></span><span class="badge ${a.status==='adopted'?'ok':'warn'}">${esc(a.status)}</span></div>`).join('')||'<span class="muted">No adopted tools active. Start a built tool with \`uh adopted start <candidate-id>\`.</span>';const h=await api('/api/hooks');el('hooksList').innerHTML=(h.hooks||[]).map((x,i)=>`<div class="kv"><span>${esc(x.event)} · <span class="muted">${esc(x.command)}</span></span><button class="btn" onclick="toggleHook(${i},${!x.enabled})">${x.enabled?'disable':'enable'}</button></div>`).join('')||'<span class="muted">No hooks configured.</span>';el('hookNote').textContent=h.trusted?'Workspace trusted — enabled hooks run.':'Workspace locked/untrusted — hooks are skipped until `uh trust`.';el('surfaces').textContent=JSON.stringify(m.server_surfaces,null,2);const c=await api('/api/capabilities');el('skillsPlays').innerHTML='<b>Skills</b><br>'+c.skills.map(s=>`${esc(s.name)} <span class="muted">[${esc(s.source)}]</span>`).join(' · ')+'<br><br><b>Built-in plays</b>: '+esc(c.plays.builtin.join(', '))+'<br><b>Custom plays</b>: '+esc(c.plays.custom.join(', ')||'(none)')+'<br><b>Roles</b>: '+esc(c.roles.join(', ')||'(none)')}catch(e){toast('Connections: '+e.message)}}
 async function toggleMcp(name,enabled){try{await api('/api/mcp/toggle',{method:'POST',body:{name,enabled}});toast('MCP server '+name+' '+(enabled?'enabled':'disabled'));loadConnections();loadOverview()}catch(e){toast(e.message)}}
 async function toggleHook(i,enabled){try{await api('/api/hooks/toggle',{method:'POST',body:{index:i,enabled}});toast('Hook updated');loadConnections()}catch(e){toast(e.message)}}
 async function loadTasks(){try{const t=await api('/api/tasks');el('taskRows').innerHTML=(t.tasks||[]).slice().reverse().map(x=>`<tr><td>${esc(x.id)}</td><td><span class="badge">${esc(x.status)}</span></td><td>${esc(x.title)}</td><td>${esc(x.role)}</td><td>${esc(x.worktree)}<br><span class="muted">${esc(x.note)}</span></td><td><div class="row">${x.status==='done'?'<button class="btn pri" onclick="taskAction(\'merge\',\''+esc(x.id)+'\')">merge</button>':''}<button class="btn" onclick="taskAction(\'set\',\''+esc(x.id)+'\',\'blocked\')">block</button></div></td></tr>`).join('')||'<tr><td colspan="6" class="muted">No tasks yet. Use `uh campaign` or `delegate`.</td></tr>'}catch(e){toast('Tasks: '+e.message)}}
 async function taskAction(action,id,status){try{await api('/api/tasks',{method:'POST',body:{action,id,status}});toast(action+' '+id);loadTasks();loadOverview()}catch(e){toast(e.message)}}
 async function loadMemory(){try{const m=await api('/api/memory');el('factRows').innerHTML=(m.facts||[]).map(f=>`<tr><td>${esc(f.id)}</td><td>${esc(f.text)}</td><td>${esc((f.tags||[]).join(', '))}</td><td><button class="btn" onclick="forgetFact('${esc(f.id)}')">forget</button></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No facts yet.</td></tr>';const s=await api('/api/skills');el('skillList').innerHTML=s.skills.map(x=>`<div class="kv"><span><b>${esc(x.name)}</b> <span class="muted">[${esc(x.source)}]</span></span><span class="muted">${esc(x.description)}</span></div>`).join('')}catch(e){toast('Memory: '+e.message)}loadMind()}
-async function loadMind(){try{const s=await api('/api/mind/stats');const g=await api('/api/mind/gaps?limit=10');const gaps=(g.gaps||[]);const c=await api('/api/mind/candidates?limit=20');const cs=(c.candidates||[]);el('mindStats').textContent=`${s.nodes} node(s) · ${s.edges} edge(s) · ${(s.by_kind&&s.by_kind.gap)||0} gap(s) · enabled=${s.enabled} · inject=${s.inject} · gap_capture=${s.gap_capture} · last sync=${s.last_capability_sync||'(never)'}`;el('mindGapRows').innerHTML=gaps.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.key||'-')}</td><td>${Number(x.demand||0).toFixed(2)} (eff ${Number(x.effective_demand||0).toFixed(2)})</td><td>${x.occurrences}</td><td>${esc(x.project||'(none)')}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No gaps recorded for this workspace.</td></tr>';el('mindCandidateRows').innerHTML=cs.map(x=>{const m=x.meta||{};const bd=m.pull_breakdown||{};const st=(x.status||'active');const pull=Number(x.pull||0);const dem=Number(bd.demand||0),nov=Number(bd.novelty||0),ov=Number(bd.overlap||0),risk=Number(bd.risk||0);const maxv=Math.max(1,dem+nov,ov+risk);const bar=`<span title="demand ${dem.toFixed(2)} novelty ${nov.toFixed(2)} overlap ${ov.toFixed(2)} risk ${risk.toFixed(2)}" style="display:inline-flex;width:100px;height:8px;border:1px solid var(--line);border-radius:3px;overflow:hidden;vertical-align:middle"><span style="background:var(--ok);width:${Math.min(100,dem/maxv*100)}%"></span><span style="background:var(--acc);width:${Math.min(100,nov/maxv*100)}%"></span><span style="background:var(--warn);width:${Math.min(100,ov/maxv*100)}%"></span><span style="background:var(--bad);width:${Math.min(100,risk/maxv*100)}%"></span></span>`;const elig=m.build_eligible?'✓':'✗';const reasons=(bd.reasons||[]).join('; ');const gl=(x.linked_gaps||[]).map(g=>g.title).join(', ')||'-';const url=x.url||'';const action=st==='proposed'?`<button class="btn pri" onclick="promoteCandidate('${escAttr(x.id)}','${escAttr(x.title||'')}',false)">Promote</button>`:(st==='active'&&m.build_eligible?`<button class="btn" onclick="if(confirm('Force promote Active eligible candidate?'))promoteCandidate('${escAttr(x.id)}','${escAttr(x.title||'')}',true)">Force promote</button>`:'');return `<tr><td>${esc(x.title||'')}</td><td><span class="badge ${st==='proposed'?'ok':''}">${esc(st)}</span></td><td>${pull.toFixed(2)} ${bar}</td><td title="${escAttr(reasons)}">${elig}${m.build_eligible?'':' ⓘ'}</td><td>${esc(gl)}</td><td><a href="${escAttr(url)}" target="_blank" rel="noopener">${esc(m.source||url)}</a></td><td>${action}</td></tr>`}).join('')||'<tr><td colspan="7" class="muted">No candidates yet.</td></tr>';await loadAttractorEdges()}catch(e){el('mindStats').textContent='Mind unavailable: '+e.message;el('mindGapRows').innerHTML='';el('mindCandidateRows').innerHTML='';el('attractorEdgeRows').innerHTML=''}}
+async function loadMind(){try{const s=await api('/api/mind/stats');const g=await api('/api/mind/gaps?limit=10');const gaps=(g.gaps||[]);const c=await api('/api/mind/candidates?limit=20');const cs=(c.candidates||[]);el('mindStats').textContent=`${s.nodes} node(s) · ${s.edges} edge(s) · ${(s.by_kind&&s.by_kind.gap)||0} gap(s) · enabled=${s.enabled} · inject=${s.inject} · gap_capture=${s.gap_capture} · last sync=${s.last_capability_sync||'(never)'}`;el('mindGapRows').innerHTML=gaps.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.key||'-')}</td><td>${Number(x.demand||0).toFixed(2)} (eff ${Number(x.effective_demand||0).toFixed(2)})</td><td>${x.occurrences}</td><td>${esc(x.project||'(none)')}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No gaps recorded for this workspace.</td></tr>';el('mindCandidateRows').innerHTML=cs.map(x=>{const m=x.meta||{};const bd=m.pull_breakdown||{};const st=(x.status||'active');const pull=Number(x.pull||0);const dem=Number(bd.demand||0),nov=Number(bd.novelty||0),ov=Number(bd.overlap||0),risk=Number(bd.risk||0);const maxv=Math.max(1,dem+nov,ov+risk);const bar=`<span title="demand ${dem.toFixed(2)} novelty ${nov.toFixed(2)} overlap ${ov.toFixed(2)} risk ${risk.toFixed(2)}" style="display:inline-flex;width:100px;height:8px;border:1px solid var(--line);border-radius:3px;overflow:hidden;vertical-align:middle"><span style="background:var(--ok);width:${Math.min(100,dem/maxv*100)}%"></span><span style="background:var(--acc);width:${Math.min(100,nov/maxv*100)}%"></span><span style="background:var(--warn);width:${Math.min(100,ov/maxv*100)}%"></span><span style="background:var(--bad);width:${Math.min(100,risk/maxv*100)}%"></span></span>`;const elig=m.build_eligible?'✓':'✗';const reasons=(bd.reasons||[]).join('; ');const gl=(x.linked_gaps||[]).map(g=>g.title).join(', ')||'-';const url=x.url||'';const action=st==='proposed'?`<button class="btn pri" onclick="promoteCandidate('${escAttr(x.id)}','${escAttr(x.title||'')}',false)">Promote</button>`:(st==='active'&&m.build_eligible?`<button class="btn" onclick="if(confirm('Force promote Active eligible candidate?'))promoteCandidate('${escAttr(x.id)}','${escAttr(x.title||'')}',true)">Force promote</button>`:'');return `<tr><td>${esc(x.title||'')}</td><td><span class="badge ${st==='proposed'?'ok':''}">${esc(st)}</span></td><td>${pull.toFixed(2)} ${bar}</td><td title="${escAttr(reasons)}">${elig}${m.build_eligible?'':' ⓘ'}</td><td>${esc(gl)}</td><td><a href="${escAttr(url)}" target="_blank" rel="noopener">${esc(m.source||url)}</a></td><td>${action}</td></tr>`}).join('')||'<tr><td colspan="7" class="muted">No candidates yet.</td></tr>';await loadAttractorEdges();await loadLifecycle()}catch(e){el('mindStats').textContent='Mind unavailable: '+e.message;el('mindGapRows').innerHTML='';el('mindCandidateRows').innerHTML='';el('attractorEdgeRows').innerHTML='';el('lifecycleRows').innerHTML=''}}
 async function loadAttractorEdges(){try{const r=await api('/api/mind/proposals');el('attractorEdgeRows').innerHTML=(r.proposals||[]).map(p=>`<tr><td>${esc(p.from_title||p.from)}</td><td><span class="badge warn">${esc(p.kind)}</span></td><td>${esc(p.to_title||p.to)}</td><td>${esc(p.basis||'-')}</td><td>${Number(p.score||0).toFixed(2)}</td><td><div class="row"><button class="btn pri" onclick="edgeAction('${escAttr(p.id)}','confirm')">Confirm</button><button class="btn" onclick="edgeAction('${escAttr(p.id)}','reject')">Reject</button></div></td></tr>`).join('')||'<tr><td colspan="6" class="muted">No proposed edges.</td></tr>'}catch(e){el('attractorEdgeRows').innerHTML='<tr><td colspan="6" class="muted">Proposals unavailable: '+esc(e.message)+'</td></tr>'}}
+async function loadLifecycle(){try{const d=await api('/api/lifecycle');const f=d.funnel||{};el('lifecycleFunnel').textContent=`Funnel: ${f.candidates||0} candidates → ${f.proposed||0} proposed → ${f.built||0} built → ${f.probation||0} probation → ${f.adopted||0} adopted / ${f.retired||0} retired · retired snapshots: ${d.retired_snapshots||0}`;el('lifecycleRows').innerHTML=(d.tools||[]).map(t=>{const ev=t.evidence||{};const pv=t.preview||{};const dec=pv.decision||'wait';const reasons=(pv.reasons||[]).join('; ');const canAdopt=(t.status==='probation');const canRetire=(t.status==='probation'||t.status==='adopted');const click=pv.needs_click?' <span class="badge warn">needs click</span>':'';return `<tr><td><b>${esc(t.slug)}</b></td><td><span class="badge ${t.status==='adopted'?'ok':t.status==='retired'?'bad':''}">${esc(t.status)}</span></td><td>${ev.ok||0}/${ev.calls||0}</td><td>${ev.sessions_called||0} / ${ev.sessions_available||0}</td><td>${ev.recurrences||0}</td><td title="${escAttr(reasons)}">${esc(dec)}${click}</td><td><div class="row">${canAdopt?`<button class="btn pri" onclick="lifecycleAdopt('${escAttr(t.slug)}')">Adopt</button>`:''}${canRetire?`<button class="btn" onclick="lifecycleRetire('${escAttr(t.slug)}')">Retire</button>`:''}<button class="btn" onclick="lifecycleDecide('${escAttr(t.slug)}',true)">Decide</button></div></td></tr>`}).join('')||'<tr><td colspan="7" class="muted">No adopted tools registered yet.</td></tr>'}catch(e){if(el('lifecycleFunnel'))el('lifecycleFunnel').textContent='Lifecycle unavailable: '+e.message}}
+async function lifecycleDecideAll(apply){try{const r=await api('/api/lifecycle/decide',{method:'POST',body:{apply:!!apply}});el('lifecycleStatus').textContent=(apply?'Applied auto decisions: ':'Previewed ')+(r.reports||[]).length+' tool(s)';toast('Lifecycle '+(apply?'decisions applied':'preview complete'));loadLifecycle();loadOverview()}catch(e){toast(e.message)}}
+async function lifecycleDecide(slug,apply){try{const r=await api('/api/lifecycle/decide',{method:'POST',body:{slug,apply:!!apply}});const rep=(r.reports||[])[0]||{};el('lifecycleStatus').textContent=slug+': '+((rep.reasons||[]).join('; ')||rep.decision||'done');toast('Lifecycle '+slug+' '+((rep.decision)||''));loadLifecycle()}catch(e){toast(e.message)}}
+async function lifecycleAdopt(slug){if(!confirm('Adopt `'+slug+'`? This creates a capability and archives its addressed gaps.'))return;try{const r=await api('/api/lifecycle/adopt',{method:'POST',body:{slug}});toast('Adopted '+slug);loadLifecycle();loadMind();loadOverview()}catch(e){toast(e.message)}}
+async function lifecycleRetire(slug){const reason=prompt('Retire `'+slug+'` — reason:');if(!reason||!reason.trim())return;try{await api('/api/lifecycle/retire',{method:'POST',body:{slug,reason:reason.trim()}});toast('Retired '+slug);loadLifecycle();loadMind();loadOverview()}catch(e){toast(e.message)}}
 async function edgeAction(id,action){try{await api('/api/mind/edges/'+encodeURIComponent(id)+'/'+action,{method:'POST',body:{}});toast('Edge '+action+' '+id);loadMind()}catch(e){toast(e.message)}}
 async function promoteCandidate(id,name,force){try{const r=await api('/api/mind/promote',{method:'POST',body:{candidate_id:id,force:!!force}});toast('Promoted to plan '+((r.plan||{}).id||''));if(el('constructPromoteBanner')){el('constructPromoteBanner').style.display='inline-block';el('constructPromoteBanner').textContent='Plan from candidate '+(r.candidate_name||name||id)+'. Review the tasks, then Start Construction.'}await loadMind();openTab('constructor');await loadOrchestrator()}catch(e){toast('Promote failed: '+e.message)}}
 let attractorPoll=null;

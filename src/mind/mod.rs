@@ -966,6 +966,37 @@ pub fn neutralize_for_prompt(s: &str) -> String {
         .collect()
 }
 
+/// If a node is a Gap satisfied by a Candidate currently on probation (or is
+/// that Candidate), return the model-facing hint telling the agent which
+/// adopted tool to try. The slug is neutralized/truncated before display.
+pub fn probation_hint_for(mind: &Mind, node: &Node) -> Option<String> {
+    let cand = match node.kind {
+        NodeKind::Gap => {
+            let sid = node.meta.get("satisfied_by").and_then(|v| v.as_str())?;
+            mind.get(sid)?
+        }
+        NodeKind::Candidate => node,
+        _ => return None,
+    };
+    if cand.kind != NodeKind::Candidate || cand.status != NodeStatus::Probation {
+        return None;
+    }
+    let slug = cand
+        .meta
+        .get("probation")
+        .and_then(|p| p.get("slug"))
+        .and_then(|s| s.as_str())
+        .or_else(|| cand.meta.get("slug").and_then(|s| s.as_str()))?;
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return None;
+    }
+    Some(format!(
+        " — try adopted_{} (on probation)",
+        neutralize_for_prompt(&cap_single_line(slug, 80))
+    ))
+}
+
 /// Render untrusted prompt data as a safe single-line quoted value:
 /// neutralize fence brackets, collapse all whitespace (including newlines),
 /// strip control characters, truncate, then escape double quotes.
@@ -1081,6 +1112,9 @@ pub fn mind_notes_block_at(
             neutralize_for_prompt(node.status.label()),
             eff
         );
+        if let Some(hint) = probation_hint_for(&mind, node) {
+            line.push_str(&hint);
+        }
         if node.kind == NodeKind::Gap {
             let mut best: Option<(&Node, f64)> = None;
             for n in mind.all_nodes() {

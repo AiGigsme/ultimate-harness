@@ -226,7 +226,7 @@ fn prompt_yes(question: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn remove_snapshot_dir(dir: &Path) {
+pub(crate) fn remove_snapshot_dir(dir: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1224,14 +1224,335 @@ pub fn auto_apply_all_at(home: &Path, workspace_root: &Path, now_ms: u128) {
     }
 }
 
+pub fn cli_list(args: &[String]) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let home = crate::util::harness_home();
+    match load_registry_at(&home) {
+        Ok(entries) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"ok": true, "tools": entries, "count": entries.len()})
+                    )
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else if entries.is_empty() {
+                println!("No adopted tools registered.");
+            } else {
+                for e in &entries {
+                    println!(
+                        "- {} [{}] candidate {} · {} gap(s) · sha {} · {}",
+                        e.slug,
+                        e.status,
+                        e.candidate_id,
+                        e.gap_ids.len(),
+                        &e.tree_sha[..e.tree_sha.len().min(12)],
+                        e.install_dir
+                    );
+                }
+            }
+            0
+        }
+        Err(e) => {
+            crate::ui::err(&e);
+            1
+        }
+    }
+}
+
+pub fn cli_show(args: &[String]) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let slug = args.iter().find(|a| !a.starts_with('-')).cloned();
+    let Some(slug) = slug else {
+        crate::ui::err("usage: uh adopted show <slug> [--json]");
+        return 2;
+    };
+    let home = crate::util::harness_home();
+    match load_registry_at(&home) {
+        Ok(entries) => match entries.into_iter().find(|e| e.slug == slug) {
+            Some(e) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({"ok": true, "tool": e}))
+                            .unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    println!("adopted tool `{}`", e.slug);
+                    crate::ui::key_value("status", &e.status);
+                    crate::ui::key_value("candidate", &e.candidate_id);
+                    crate::ui::key_value("install_dir", &e.install_dir);
+                    crate::ui::key_value("tree_sha", &e.tree_sha);
+                    crate::ui::key_value("network_approved", &e.network_approved.to_string());
+                    crate::ui::key_value("started_at", &e.started_at);
+                    crate::ui::key_value("decided_at", &e.decided_at);
+                    crate::ui::key_value("decision_reason", &e.decision_reason);
+                    crate::ui::key_value("extended", &e.extended.to_string());
+                    crate::ui::key_value(
+                        "calls_ok",
+                        &format!(
+                            "{}/{}",
+                            e.evidence.as_ref().map(|x| x.ok).unwrap_or(0),
+                            e.evidence.as_ref().map(|x| x.calls).unwrap_or(0)
+                        ),
+                    );
+                }
+                0
+            }
+            None => {
+                crate::ui::err(&format!("adopted tool not found: {slug}"));
+                1
+            }
+        },
+        Err(e) => {
+            crate::ui::err(&e);
+            1
+        }
+    }
+}
+
+pub fn cli_decide(args: &[String]) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let apply = args.iter().any(|a| a == "--apply");
+    let workspace = args
+        .windows(2)
+        .find(|w| w[0] == "--workspace" || w[0] == "-C")
+        .map(|w| w[1].clone());
+    let slug = args
+        .iter()
+        .find(|a| !a.starts_with('-') && a.as_str() != workspace.as_deref().unwrap_or(""))
+        .cloned();
+    let root = match crate::util::workspace_root(workspace.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::ui::err(&e);
+            return 1;
+        }
+    };
+    let home = crate::util::harness_home();
+    let now = crate::util::effective_now_ms();
+    let entries = match load_registry_at(&home) {
+        Ok(e) => e,
+        Err(e) => {
+            crate::ui::err(&e);
+            return 1;
+        }
+    };
+    let slugs: Vec<String> = if let Some(s) = slug {
+        vec![s]
+    } else {
+        entries
+            .into_iter()
+            .filter(|e| matches!(e.status.as_str(), "probation" | "adopted"))
+            .map(|e| e.slug)
+            .collect()
+    };
+    if slugs.is_empty() {
+        if json_out {
+            println!("{}", serde_json::json!({"ok": true, "reports": []}));
+        } else {
+            println!("No active adopted tools.");
+        }
+        return 0;
+    }
+    let mut reports = Vec::new();
+    for slug in slugs {
+        let res = if apply {
+            evaluate_at(&home, &root, &slug, now)
+        } else {
+            preview_decision_at(&home, &root, &slug, now)
+        };
+        match res {
+            Ok(rep) => {
+                if !json_out {
+                    println!(
+                        "- {} [{}] → {} (applied={}, needs_click={})",
+                        rep.slug,
+                        rep.status,
+                        rep.decision.label(),
+                        rep.applied,
+                        rep.needs_click
+                    );
+                    for r in &rep.reasons {
+                        println!("    · {r}");
+                    }
+                }
+                reports.push(serde_json::to_value(&rep).unwrap_or(serde_json::json!({})));
+            }
+            Err(e) => {
+                crate::ui::err(&e);
+                if json_out { /* continue collecting? */ }
+                return 1;
+            }
+        }
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"ok": true, "reports": reports, "applied": apply})
+            )
+            .unwrap_or_else(|_| "{}".into())
+        );
+    }
+    0
+}
+
+pub fn cli_adopt(args: &[String]) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let workspace = args
+        .windows(2)
+        .find(|w| w[0] == "--workspace" || w[0] == "-C")
+        .map(|w| w[1].clone());
+    let Some(slug) = args
+        .iter()
+        .find(|a| !a.starts_with('-') && a.as_str() != workspace.as_deref().unwrap_or(""))
+        .cloned()
+    else {
+        crate::ui::err("usage: uh adopted adopt <slug> [--json]");
+        return 2;
+    };
+    let root = match crate::util::workspace_root(workspace.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::ui::err(&e);
+            return 1;
+        }
+    };
+    let home = crate::util::harness_home();
+    match adopt_at(&home, &root, &slug, crate::util::effective_now_ms()) {
+        Ok(rep) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::to_value(&rep).unwrap_or(serde_json::json!({}))
+                    )
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                crate::ui::ok(&format!(
+                    "Adopted `{slug}` — capability cap:adopted:{slug}, addressed gaps archived"
+                ));
+            }
+            0
+        }
+        Err(e) => {
+            crate::ui::err(&e);
+            1
+        }
+    }
+}
+
+pub fn cli_retire(args: &[String]) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let workspace = args
+        .windows(2)
+        .find(|w| w[0] == "--workspace" || w[0] == "-C")
+        .map(|w| w[1].clone());
+    let reason = args
+        .windows(2)
+        .find(|w| w[0] == "--reason")
+        .map(|w| w[1].clone())
+        .unwrap_or_default();
+    let Some(slug) = args
+        .iter()
+        .find(|a| {
+            !a.starts_with('-')
+                && a.as_str() != workspace.as_deref().unwrap_or("")
+                && a.as_str() != reason.as_str()
+        })
+        .cloned()
+    else {
+        crate::ui::err("usage: uh adopted retire <slug> --reason TEXT [--json]");
+        return 2;
+    };
+    if reason.trim().is_empty() {
+        crate::ui::err("--reason TEXT is required");
+        return 2;
+    }
+    let root = match crate::util::workspace_root(workspace.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::ui::err(&e);
+            return 1;
+        }
+    };
+    let home = crate::util::harness_home();
+    match apply_retire_at(
+        &home,
+        &root,
+        &slug,
+        reason.trim(),
+        crate::util::effective_now_ms(),
+    ) {
+        Ok(()) => {
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "slug": slug, "status": "retired", "reason": reason})).unwrap_or_else(|_| "{}".into()));
+            } else {
+                crate::ui::ok(&format!(
+                    "Retired `{slug}` — snapshot moved to _retired, gap demand restored + bumped"
+                ));
+            }
+            0
+        }
+        Err(e) => {
+            crate::ui::err(&e);
+            1
+        }
+    }
+}
+
+pub fn cli_purge(args: &[String]) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let slug = args.iter().find(|a| !a.starts_with('-')).cloned();
+    let home = crate::util::harness_home();
+    let root = home.join("adopted").join("_retired");
+    let mut removed = Vec::new();
+    if let Ok(rd) = fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(want) = &slug {
+                if !name.starts_with(&format!("{want}-")) && name != *want {
+                    continue;
+                }
+            }
+            let p = e.path();
+            remove_snapshot_dir(&p);
+            removed.push(name);
+        }
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"ok": true, "removed": removed, "count": removed.len()})
+            )
+            .unwrap_or_else(|_| "{}".into())
+        );
+    } else if removed.is_empty() {
+        println!("No retired snapshots to purge.");
+    } else {
+        crate::ui::ok(&format!("Purged {} retired snapshot(s)", removed.len()));
+    }
+    0
+}
+
 pub fn cli_dispatch(args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("check-manifest") => cli_check_manifest(&args[1..]),
         Some("smoke") => cli_smoke(&args[1..]),
         Some("start") => cli_start(&args[1..]),
+        Some("list") => cli_list(&args[1..]),
+        Some("show") => cli_show(&args[1..]),
+        Some("decide") => cli_decide(&args[1..]),
+        Some("adopt") => cli_adopt(&args[1..]),
+        Some("retire") => cli_retire(&args[1..]),
+        Some("purge") => cli_purge(&args[1..]),
         Some("--help") | Some("-h") | None => {
             println!(
-                "USAGE: uh adopted check-manifest <dir> [--json]\n\nAdopted tool lifecycle commands (see `uh adopted --help` in v0.17)."
+                "USAGE:\n  uh adopted list [--json]\n  uh adopted show <slug> [--json]\n  uh adopted check-manifest <dir> [--json]\n  uh adopted smoke <slug> [--json]\n  uh adopted start <candidate-id> [--approve-entry|--yes] [--approve-network] [--sandbox MODE] [--json] [--workspace PATH]\n  uh adopted decide [slug] [--apply] [--json] [--workspace PATH]\n  uh adopted adopt <slug> [--json] [--workspace PATH]\n  uh adopted retire <slug> --reason TEXT [--json] [--workspace PATH]\n  uh adopted purge [slug] [--json]\n\nLifecycle: snapshot built tools (frozen, hashed, sandboxed), collect evidence from sessions/Mind/Workbench, preview or apply Adopt/Retire/Extend decisions. Adopt requires an explicit click unless trusted promotion.auto_promote is true and the manifest needs no network; Retire and one-time Extend auto-apply; Construction is never auto-started."
             );
             0
         }

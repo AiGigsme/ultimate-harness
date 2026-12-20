@@ -1684,6 +1684,12 @@ fn handle_mind_query_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
             eff,
             pull_suffix
         ));
+        if let Some(hint) = crate::mind::probation_hint_for(&mind, n) {
+            out.push_str(&format!(
+                "  {}\n",
+                crate::mind::neutralize_for_prompt(hint.trim())
+            ));
+        }
         if let Some(k) = &n.key {
             out.push_str(&format!(
                 "  key: {}\n",
