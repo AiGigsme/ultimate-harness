@@ -2687,6 +2687,10 @@ fn p7_dashboard_control_room_api_and_ui() {
     assert_eq!(ov["api_keys"]["XAI_API_KEY"], true);
     assert_eq!(ov["counts"]["mcp_client_servers"], 0);
     assert_eq!(ov["counts"]["hooks"], 0);
+    assert!(
+        ov.get("binary_version").is_some(),
+        "overview must include binary_version: {ov}"
+    );
     assert!(ov["counts"]["skills"].as_u64().unwrap() >= 1);
     let (status, body) = http_request(
         port,

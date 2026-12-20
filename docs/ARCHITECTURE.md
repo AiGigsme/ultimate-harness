@@ -886,3 +886,71 @@ are sandboxed even when invoked from another harness.
   Runtime dependencies stay `serde`, `serde_json`, `sha2` (`tempfile` dev-only).
 - **Verification:** 156 unit + 44 CLI = 200 tests; release `uh eval` 14/14 75/75; fmt/clippy clean;
   full suite passes on macOS and Linux `rust:latest` without bubblewrap; version `0.14.0`.
+
+## 27. v0.14.1 Fixes (Scout thinking models + Constructor hardening)
+
+- **F-1 — thinking-model replies:** `scout/think.rs::extract_json_object` removes a leading
+  `<think>…</think>` block (unclosed → `"reply truncated inside reasoning"`), surrounding
+  markdown fence, and prose around the first balanced string-aware `{…}` before the same strict
+  `deny_unknown_fields` parses. `mind.scout.max_tokens` default **4096** (clamp 512..=16384) is
+  used for queries/relevance/sheet; OpenAI-compatible bodies send `max_tokens`; Ollama sends
+  `think:false`, retries once without it on HTTP 400 mentioning `think`, remembers that for the
+  run and logs `scout_think_flag_unsupported` once. Reasoner `reasoning`/`reasoning_content`
+  fields are ignored (content only). `ScoutCallError` supplies raw reply for parse-error events
+  (`reply_head` neutralized ≤200 chars, `reply_len`). Eval scenario `scout-thinking-model` wraps
+  every scripted reply in `<think>` + fence and reproduces `scout-gap-to-candidate` outcomes;
+  suite totals **15/15 scenarios, 80/80 checks**.
+- **F-2 — exploration quality floor:** `mind.scout.explore_min_stars` (default 25; HN ≥10);
+  exploration stores non-archived hits active within 18 months above the floor sorted by stars and
+  capped to `per_target_candidates` per slot. Relevance only decides edges (≥0.6 `Addresses` cap
+  0.8, 0.4–0.6 `SimilarTo` cap 0.6, below no edge); zero-Gap minds skip the relevance model call.
+  Targeted research keeps ≥0.35.
+- **F-3 — diagnostics:** `ScoutReport` adds `queries_generated`, `hits_seen`,
+  `filtered_low_relevance`, `filtered_quality_floor`, `filtered_duplicate`, `parse_errors`,
+  `model_errors`, `fetches_used`, `model_calls_used` (serde default for old logs). Human output
+  prints counters and, on zero candidates, `zero_candidate_reason()` naming the dominant cause
+  with `uh trace <run_id>`.
+- **F-4 — test environment sealing:** `tests/cli.rs::TestEnv::cmd` removes inherited `HARNESS_*`,
+  `GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_HOST`, and all provider key envs from
+  `provider::builtin_profiles()`; a dedicated test sets `GITHUB_TOKEN=test-token`, checks
+  `github_token_present=true`, and asserts captured fixture requests carry no `Authorization`
+  header.
+- **C-1 — require tests:** `constructor.require_tests` default true (trust-gated) + start API /
+  dashboard override. `VerifyOutcome::Skipped` lets task 1 merge `merged_unverified`; before
+  task 2 the manager re-detects and stops job status `needs_tests` with exact note "No test command
+  detected after task 1. Add a test script (or uncheck Require tests) and resume." (remaining tasks
+  pending). `require_tests=false` merges all tasks labeled `merged_unverified` (never plain `done`),
+  with `merged_unverified` counters/UI. Planning prompt requires task 1 to create a minimal test
+  command unless destination already has one. `exec.rs` kill_group uses `kill(2)` directly for
+  Linux process groups.
+- **C-2 — worker step budget:** `constructor.worker_max_steps` default **30** (clamp 5..=100),
+  per-request and optional plan-task override; job header/log show effective value; campaign
+  summary includes `Steps: used/budget` + `budget_exhausted`; no-commit retry feedback says "You
+  ran out of steps before committing. Commit working partial progress early." and notes show
+  Steps used/budget.
+- **C-3 — path-type sanity + nested write fix:** `extract_planned_paths`, `implied_directories`,
+  `planned_path_conflict` reject merges when an implied planned directory exists as a regular file
+  with feedback "`<dir>` must be a directory (planned files live under it) but you created it as a
+  file. Move its content to the intended file path." and retry. Fixed `resolve_for_write` to always
+  return the full requested path so nested writes create parent dirs instead of truncating to the
+  deepest existing ancestor.
+- **C-4 — read-only source folders:** start request `sources: [{path, as}]` + dashboard add/remove
+  list; paths exist/dirs, canonicalized, rejected inside/overlapping destination or inside
+  `harness_home()`. `ResolvedSandbox::attach_sources` materializes `.harness/sources/<as>`:
+  bwrap `--ro-bind` src→dest, sandbox-exec symlink + `file-read*` allow, explicit none symlink only
+  (logged not write-protected); `.harness/.gitignore` ignores `sources/`, never committed. Worker
+  brief and director Manager prompt list source in-worktree paths and say not to assume siblings.
+- **C-5 — dependency install:** manager detects one install command (`pnpm install`, `npm ci`,
+  `npm install`, `cargo fetch`, venv `pip install -r requirements.txt`, pyproject venv) and runs it
+  itself before task 1 and after merged manifest changes (`package.json`, `pnpm-lock.yaml`,
+  `Cargo.toml`, `requirements.txt`, `pyproject.toml`) in the job sandbox with network enabled only
+  for that command when `sandbox.build_network=true` (10-minute timeout, `network=true` log). With
+  build_network=false it is skipped and the explanation feeds the next task; failures are feedback
+  not aborts; `node_modules/` and `.venv/` excluded in `.git/info/exclude`.
+- **C-6 — stale dashboard warning:** `/api/overview` includes `binary_version` (runs
+  `current_exe()` `version`, cached ≤1 minute) and `stale_warning`; header shows a red
+  "Dashboard v<running> is stale: installed v<installed>. Restart `uh dashboard`." badge when they
+  differ. Version bumped to **0.14.1**.
+- **Verification:** 167 unit + 55 CLI = 222 tests; `uh eval --json` 15/15 80/80; fmt/clippy clean;
+  full suite passes on macOS and Linux `rust:latest` without bubblewrap with `GITHUB_TOKEN`/
+  `GH_TOKEN` set and unset.

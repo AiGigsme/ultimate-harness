@@ -1,5 +1,106 @@
 # Changelog
 
+## v0.14.1 — 2026-12-20 (Scout thinking-model fixes, Constructor hardening, test env sealing)
+
+- **F-1 — thinking-model replies (`src/scout/think.rs`, `src/scout/mod.rs`, `src/config.rs`,
+  `src/provider.rs`):** added `extract_json_object` stripping a leading `<think>…</think>`
+  block (unclosed → `"reply truncated inside reasoning"`), a surrounding ```` ``` ````/```` ```json ````
+  fence, and prose before/after the first balanced string-aware top-level `{…}`, then applying the
+  same strict `deny_unknown_fields` parses. Added `mind.scout.max_tokens` (default **4096**, clamp
+  512..=16384) used for all three Scout calls, with OpenAI-compatible bodies sending `max_tokens`.
+  Ollama routes send `"think": false`; an HTTP 400 mentioning `think` retries once without it, sets
+  `think_flag_supported=false` for the rest of the run, and logs `scout_think_flag_unsupported`
+  once. OpenAI parsing ignores `reasoning`/`reasoning_content` (only `content` parsed; test added).
+  `ScoutCallError` carries parse flag + raw reply; `scout_parse_error` events include neutralized
+  `reply_head` (first 200 chars) and `reply_len`. Added eval scenario **`scout-thinking-model`**
+  (every scripted reply wrapped in `<think>` + fence produces the gap-to-candidate Candidates/
+  Sheets/edges) bringing the suite to **15/15 scenarios, 80/80 checks**. Tests:
+  `extract_json_object_strips_reasoning_and_fences`,
+  `thinking_wrapped_reply_parses_through_strict_schema`,
+  `ollama_think_false_is_sent_retried_once_on_400_and_remembered`,
+  `openai_reasoning_fields_are_ignored_and_only_content_is_parsed`.
+- **F-2 — exploration quality floor (`src/scout/mod.rs`, `src/config.rs`):** added
+  `mind.scout.explore_min_stars` (default 25; HN-sourced repos ≥10). Exploration stores
+  non-archived hits active within 18 months above the floor, sorted by stars and capped to
+  `per_target_candidates` per slot; relevance only decides edges (≥0.6 `Addresses` cap 0.8,
+  0.4–0.6 `SimilarTo` cap 0.6, below none). Zero-Gap minds skip the relevance model call entirely.
+  Targeted research keeps the ≥0.35 gate. Tests:
+  `scout_explore_quality_floor_stores_candidate_without_gaps_or_relevance_call`,
+  `scout_explore_low_relevance_with_gaps_stores_without_edge`.
+- **F-3 — dry-run diagnostics (`src/scout/mod.rs`, `src/cli.rs`):** `ScoutReport` adds
+  `queries_generated`, `hits_seen`, `filtered_low_relevance`, `filtered_quality_floor`,
+  `filtered_duplicate`, `parse_errors`, `model_errors`, `fetches_used`, `model_calls_used`
+  (container serde default for old logs). Human output prints all counters and, on 0 candidates,
+  one line from `zero_candidate_reason()` naming the dominant reason with `uh trace <run_id>` hint.
+  Test: `scout_zero_candidates_reason_reports_parse_errors` (prose-only replies → parse_errors > 0,
+  reason line mentions parsing).
+- **F-4 — CLI test env sealing (`tests/cli.rs`):** shared `TestEnv::cmd` removes inherited
+  `HARNESS_*`, `GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_HOST`, and all provider key envs from
+  `provider::builtin_profiles()`. Test
+  `scout_github_token_present_but_never_sent_to_fixture_server` sets `GITHUB_TOKEN=test-token`,
+  asserts `scout status --json` reports `github_token_present=true`, and captured fixture requests
+  never contain an `Authorization` header.
+- **C-1 — require tests by default (`src/config.rs`, `src/orchestrator.rs`, `src/dashboard.rs`,
+  `src/exec.rs`):** added `constructor.require_tests` (default true, trust-gated), per-start API
+  override + dashboard checkbox. On `VerifyOutcome::Skipped`, task 1 may merge unverified labeled
+  `merged_unverified`; before task 2 the manager re-detects and stops with job status `needs_tests`
+  and exact note "No test command detected after task 1. Add a test script (or uncheck Require
+  tests) and resume." (remaining tasks pending). With `require_tests=false` all tasks merge labeled
+  `merged_unverified` (never plain `done`) with `merged_unverified` counters in job/UI. Verified
+  passes remain `done`. Planning prompt requires task 1 to create a minimal runnable test command
+  unless destination already has one. Also hardened Linux timeout kill to use `kill(2)` directly on
+  the process group. Tests: `c1_require_tests_merges_task1_unverified_then_stops_needs_tests`,
+  `c1_require_tests_false_merges_all_tasks_labeled_merged_unverified`; p12 updated to
+  `merged_unverified`, p13 verified gate unchanged.
+- **C-2 — configurable worker step budget (`src/config.rs`, `src/orchestrator.rs`,
+  `src/dashboard.rs`, `src/campaign.rs`, `src/agent.rs`):** `constructor.worker_max_steps` default
+  **30** (clamp 5..=100), per-request override + dashboard field, optional plan-task `max_steps`
+  override (wins). Job header/log and per-task logs show effective values; campaign summary shows
+  `Steps: used/budget` and `budget_exhausted`; no-commit retry feedback says "You ran out of steps
+  before committing. Commit working partial progress early." and final notes show Steps used/budget.
+  Test: `c2_worker_max_steps_override_exhaustion_feedback_and_visibility` plus config clamp checks.
+- **C-3 — path-type sanity + nested write fix (`src/orchestrator.rs`, `src/util.rs`):** added
+  `extract_planned_paths`, `implied_directories`, and `planned_path_conflict(worktree, plan)`;
+  before merging, implied planned directories existing as regular files reject the merge with
+  feedback "`<dir>` must be a directory (planned files live under it) but you created it as a file.
+  Move its content to the intended file path." and retry. Fixed `resolve_for_write` to always
+  return the full requested path (previously it returned the deepest existing ancestor, so writing
+  `src/interfaces/SkillLoader.ts` into a fresh project created a file named `src`). Tests:
+  `constructor_path_tests::{extract_planned_paths_finds_relative_files_only,
+  implied_directories_builds_all_parent_prefixes, planned_path_conflict_detects_implied_directory_file}`,
+  `c3_planned_directory_created_as_file_rejects_merge_and_retries`.
+- **C-4 — read-only source folders (`src/sandbox.rs`, `src/agent.rs`, `src/campaign.rs`,
+  `src/orchestrator.rs`, `src/dashboard.rs`):** Constructor start accepts `sources: [{path, as}]`
+  (dashboard "Add source folder" list); paths must exist/directories, canonicalized, unique safe
+  names, rejected if inside/overlapping destination or inside `harness_home()`. Each worktree gets
+  `.harness/sources/<as>`: bwrap `--ro-bind <source> <dest>`, sandbox-exec symlink + explicit
+  `file-read*` allow, explicit sandbox none symlink only (logged not write-protected);
+  `.harness/.gitignore` adds `sources/` and sources never commit. Worker brief and director Manager
+  prompt list in-worktree source paths and forbid assuming sibling dirs. Tests:
+  `validate_sources_rejects_invalid_and_overlapping_paths`,
+  `attach_sources_links_ignores_and_binds_read_only_per_backend`,
+  `c4_sources_are_listed_in_brief_and_never_committed`.
+- **C-5 — manager dependency install (`src/orchestrator.rs`):** detects one install command
+  (`pnpm install`, `npm ci`, `npm install`, `cargo fetch`, venv `pip install -r requirements.txt`,
+  pyproject venv) and runs it itself before task 1 and after any merged task that changes
+  `package.json`/`pnpm-lock.yaml`/`Cargo.toml`/`requirements.txt`/`pyproject.toml`, with network
+  enabled only for that command when `sandbox.build_network=true` (10-min timeout, logged with
+  `network=true`). With `build_network=false` it is not invoked and the explanation is fed to the
+  next task as feedback; failures are feedback not aborts; `node_modules/`/`.venv/` are excluded in
+  `.git/info/exclude` so parent merges stay clean. Tests:
+  `install_command_detection_and_manifest_snapshot`,
+  `c5_dependency_install_runs_once_with_network_and_reruns_after_manifest_change`,
+  `c5_dependency_install_skipped_when_build_network_false_and_feedback_explains`.
+- **C-6 — stale dashboard warning (`src/dashboard.rs`):** `/api/overview` includes
+  `binary_version` (runs `current_exe()` with `version`, cached ≤1 minute) and `stale_warning`
+  comparing running `VERSION` to the on-disk binary; header shows a red
+  "Dashboard v0.12.0 is stale: installed v0.14.1. Restart `uh dashboard`." badge when different.
+  Test: `dashboard_version_tests::stale_binary_warning_compares_running_and_installed_versions`
+  plus overview `binary_version` API assertion in p7. Version bumped to **0.14.1**.
+- **Verification:** **167 unit + 55 CLI = 222 tests**; `uh eval --json` **15/15 scenarios, 80/80
+  checks**; fmt/clippy clean; suite green on macOS and Linux `rust:latest` without bubblewrap with
+  `GITHUB_TOKEN`/`GH_TOKEN` both set and unset; version `0.14.1`.
+
 ## v0.14.0 — 2026-12-19 (Scout: top Mind Gaps → Candidates + Sheets, license-gated research)
 
 - **S-0a — ranked Mind neighbors (`src/mind.rs`, `src/tools.rs`, `src/cli.rs`):** added

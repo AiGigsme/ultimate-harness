@@ -743,12 +743,22 @@ uh scout schedule --print --hour 4 # prints launchd plist (macOS) / crontab line
   `"mind": {"scout": {"enabled": false, "sources": ["github", "crates", "npm", "hn"],
   "explore_ratio": 0.2, "license_allow": ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"],
   "searxng_url": "", "max_targets": 5, "per_target_candidates": 3, "max_fetches": 60,
-  "max_model_calls": 25, "max_minutes": 15, "cooldown_days": 3, "max_bytes": 1000000,
-  "timeout_secs": 20, "min_delay_ms": 1000}}`.
+  "max_model_calls": 25, "max_minutes": 15, "max_tokens": 4096, "cooldown_days": 3,
+  "max_bytes": 1000000, "timeout_secs": 20, "min_delay_ms": 1000, "explore_min_stars": 25}}`.
 - **Scheduling:** `uh scout schedule --print [--hour H]` only prints an install-ready launchd plist
   (macOS, default hour 4 local) or crontab line (Linux) for `uh scout --json` appending to
   `~/.ultimate-harness/mind/scout/scout.log`, plus the exact copy/paste install command. It never
   writes plists, edits crontab, or creates log directories itself.
+- **Thinking models + diagnostics (v0.14.1):** model replies are unwrapped from a
+  `<think>…</think>` reasoning block and a surrounding ```` ```json ```` fence before the strict
+  `deny_unknown_fields` parse; `mind.scout.max_tokens` (default 4096) budgets all three calls and
+  Ollama routes send `"think": false` (one retry without it on HTTP 400, remembered for the run).
+  Exploration stores hits by quality floor (`explore_min_stars`, HN ≥10; active ≤18 months,
+  non-archived) and relevance only decides edges, so a fresh mind with zero gaps still stores
+  Candidates; `uh scout` output shows counters (`queries_generated`, `hits_seen`,
+  `filtered_*`, `parse_errors`, `model_errors`, `fetches_used`, `model_calls_used`) and a
+  `0 candidates: …` reason line pointing at `uh trace <run_id>`. Parse-error events include
+  neutralized `reply_head`/`reply_len`.
 - **Safety / threat model:** Scout **never executes commands, clones repositories, or
   downloads/installs code** — it has no tool surface. Fetching is HTTPS GET only against allowlisted
   hosts (GitHub, raw.githubusercontent.com, crates.io, registry.npmjs.org, pypi.org, hn.algolia.com,
@@ -774,10 +784,11 @@ uh scout schedule --print --hour 4 # prints launchd plist (macOS) / crontab line
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **14 scenarios / 75 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **15 scenarios / 80 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
 `compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
-`scout-gap-to-candidate`, `scout-injection`, `scout-dry-run-and-network-policy`. `--json` emits a stable report
+`scout-gap-to-candidate`, `scout-thinking-model`, `scout-injection`,
+`scout-dry-run-and-network-policy`. `--json` emits a stable report
 (version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
@@ -897,7 +908,10 @@ containment, destructive-command blocks, read-before-edit base hashes, and read-
 
 Scout configuration lives under `"mind": {"scout": {...}}` and optional `"hierarchy": {"scout": {...}}`
 (see [Scout](#scout-v0140)); `mind.scout.enabled` defaults to `false` and live runs require a
-trusted workspace. **Customization (v0.3.0):** optional `.harness/prompts/system.md` appends custom system instructions;
+trusted workspace. Constructor configuration lives under
+`"constructor": {"require_tests": true, "worker_max_steps": 30}` (clamp 5..=100; per-start API and
+dashboard overrides available; task 1 may merge `merged_unverified`, then the manager stops
+`needs_tests` before task 2 unless a test command exists). **Customization (v0.3.0):** optional `.harness/prompts/system.md` appends custom system instructions;
 `.harness/tools.json` defines project command tools exposed as `custom_<name>` (`name`, `description`,
 `command` with shell-quoted `{{arg}}` placeholders, optional `input_schema`, `timeout_secs`,
 workspace-relative `cwd`; malformed manifests are rejected before any model call; execution is
@@ -954,19 +968,21 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.14.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.14.0)
-  — **Scout:** research top Mind Gaps into Candidates + Sheets via allowlisted HTTPS GET sources
-  and a tool-free strict-JSON model route, code-verified license gate, cooldowns/budgets/exploration,
-  dry-run, CLI/status/doctor/dashboard surfaces, and 3 new offline scout eval scenarios; includes
-  v0.13.1 review fixes and ranked Mind neighbors.
+- **Latest release:** [`v0.14.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.14.1)
+  — **Scout thinking-model + exploration fixes and Constructor hardening:** `<think>`/fence JSON
+  extraction, 4096-token budget, Ollama `think:false` retry, quality-floor exploration storage,
+  dry-run counters/reason line, sealed CLI test env, plus Constructor `require_tests`
+  (`merged_unverified`/`needs_tests`), configurable `worker_max_steps`, planned-path sanity and
+  nested-write fix, read-only source folders, manager dependency installs with scoped network, and
+  stale dashboard binary warning. Builds on v0.14.0 Scout and v0.13.1 fixes.
   `uh-macos-aarch64` (Developer ID signed), `uh-linux-x86_64`, `SHA256SUMS`; verified live
   self-update with SHA-256 verification.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 156 unit + 44 end-to-end CLI tests (**200 total**); offline `uh eval` = **14 scenarios /
-  75 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; full suite
-  passes on macOS and Linux without bubblewrap (including a 20x `cargo test --lib` repeat loop).
+- **Tests:** 167 unit + 55 end-to-end CLI tests (**222 total**); offline `uh eval` = **15 scenarios /
+  80 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; full suite
+  passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN` both set and unset.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
   rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,
@@ -975,7 +991,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   `developer` / `locked`); worktree delegation + concurrent campaigns + merge gate; visual Control
   Room (`uh dashboard`) with **PC Mind Map**, **Orchestrator**, **Constructor Manager** (sequential
   tasks, director direction, verification gate, feedback retries, automatic merge), **Sandbox**,
-  and unified **Live Trace**; persistent user-level **Mind** graph (gap capture, capability sync,
+  and unified **Live Trace**; Constructor Manager hardening (require-tests gate, configurable
+  worker steps, path sanity checks, read-only source folders, scoped dependency installs, stale
+  dashboard warning); persistent user-level **Mind** graph (gap capture, capability sync,
   read-only context injection, tools/CLI/REPL/dashboard surfaces); **Scout** (gap → Candidate +
   Sheet research with license gate, dry-run, schedule --print, status/doctor/dashboard surfaces);
   self-update and deterministic offline evals.

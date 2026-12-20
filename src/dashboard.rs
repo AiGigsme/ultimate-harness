@@ -10,7 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::VERSION;
 use crate::config::{self, AutonomyProfile, Config, HarnessPaths};
@@ -44,6 +44,12 @@ struct ScoutDryState {
     finished_at: Option<String>,
 }
 
+#[derive(Default)]
+struct BinaryVersionCache {
+    checked_at: Option<Instant>,
+    version: Option<String>,
+}
+
 struct Ctx {
     paths: HarnessPaths,
     token: String,
@@ -51,6 +57,60 @@ struct Ctx {
     control: Arc<Mutex<crate::orchestrator::ControlState>>,
     map_cache: Arc<Mutex<Option<(String, crate::mindmap::MindMap)>>>,
     scout: Arc<Mutex<ScoutDryState>>,
+    binary_version_cache: Arc<Mutex<BinaryVersionCache>>,
+}
+
+pub fn parse_binary_version_output(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ultimate-harness ") {
+            if let Some(token) = rest.split_whitespace().next() {
+                let v = token.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pure comparison for the stale-dashboard header warning.
+pub fn stale_binary_warning(running: &str, binary: Option<&str>) -> Option<String> {
+    let installed = binary?.trim();
+    if installed.is_empty() || installed == running {
+        return None;
+    }
+    Some(format!(
+        "Dashboard v{running} is stale: installed v{installed}. Restart `uh dashboard`."
+    ))
+}
+
+fn cached_binary_version(ctx: &Ctx) -> Option<String> {
+    let mut cache = ctx
+        .binary_version_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(checked) = cache.checked_at {
+        if now.duration_since(checked) < Duration::from_secs(60) {
+            return cache.version.clone();
+        }
+    }
+    let version = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            std::process::Command::new(exe)
+                .arg("version")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()
+        })
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_binary_version_output(&String::from_utf8_lossy(&o.stdout)));
+    cache.checked_at = Some(now);
+    cache.version = version.clone();
+    version
 }
 
 fn env_get(key: &str) -> Option<String> {
@@ -151,8 +211,12 @@ impl Ctx {
             let set = crate::credentials::is_set(k);
             api_keys.insert((*k).to_string(), json!(set));
         }
+        let binary_version = cached_binary_version(self);
+        let stale_warning = stale_binary_warning(VERSION, binary_version.as_deref());
         json!({
             "version": VERSION,
+            "binary_version": binary_version,
+            "stale_warning": stale_warning,
             "workspace": self.paths.root,
             "profile": profile.label(),
             "trusted": trusted,
@@ -1724,6 +1788,7 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
             status: "idle".to_string(),
             ..Default::default()
         })),
+        binary_version_cache: Arc::new(Mutex::new(BinaryVersionCache::default())),
     });
     let active_conns = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
@@ -1861,7 +1926,7 @@ nav{width:196px}main{grid-template-columns:196px 1fr}
 #mapDetail .row{padding:2px 0;font-size:12px}
 code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-all}
 </style></head><body>
-<header><h1>◆ Ultimate Harness — Control Room</h1><span id="live" class="badge ok">connecting…</span><span id="ws" class="muted"></span><span id="ver" class="badge"></span></header>
+<header><h1>◆ Ultimate Harness — Control Room</h1><span id="live" class="badge ok">connecting…</span><span id="ws" class="muted"></span><span id="ver" class="badge"></span><span id="staleBadge" class="badge bad" style="display:none"></span></header>
 <main><nav id="nav"></nav><div id="view">
 <section id="overview" class="on"><h2>Overview <span class="muted" style="font-weight:400;font-size:12px">auto-refreshes every 5s · click the tabs on the left</span></h2><div class="cards" id="ovCards"></div><div class="sp"></div><div class="card"><h3>Effective policy</h3><pre id="ovPolicy"></pre></div></section>
 <section id="orchestrator">
@@ -1955,7 +2020,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;',
 function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button data-tab="${id}" class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
 function openTab(id){const b=document.querySelector('#nav button[data-tab="'+id+'"]');if(b)showTab(id,b);}
 function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
-async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
+async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;const sbadge=el('staleBadge');if(sbadge){if(o.stale_warning){sbadge.textContent=o.stale_warning;sbadge.style.display='inline-block'}else{sbadge.style.display='none';sbadge.textContent=''}}el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
 <div class="card"><h3>Model / endpoint</h3>${m.error?kv('error',esc(m.error),'bad'):kv('provider',esc(m.provider_name||m.provider)+` <span class="muted">(${esc(m.provider_source)})</span>`)+kv('model',esc(m.model||'(auto-detect)')+` <span class="muted">(${esc(m.model_source)})</span>`)+kv('endpoint',esc(m.base_url||'')+` <span class="muted">(${esc(m.base_url_source)})</span>`)+kv('context window',(m.context_tokens||0)+' tokens')+kv('hierarchy','director='+esc((o.hierarchy||{}).director||'(inherit)')+' · worker='+esc((o.hierarchy||{}).worker||'(inherit)'))+kv('API keys',Object.entries(o.api_keys||{}).map(([k,v])=>`${k}: ${v?'set':'unset'}`).join(' · '))}</div>
@@ -2440,5 +2505,26 @@ mod token_tests {
         assert!(!ct_eq("short", "longer-token"));
         assert!(!ct_eq("", "nonempty"));
         assert!(ct_eq("", ""));
+    }
+}
+
+#[cfg(test)]
+mod dashboard_version_tests {
+    use super::*;
+
+    #[test]
+    fn stale_binary_warning_compares_running_and_installed_versions() {
+        assert_eq!(stale_binary_warning("0.14.1", Some("0.14.1")), None);
+        assert_eq!(stale_binary_warning("0.14.1", None), None);
+        let msg = stale_binary_warning("0.12.0", Some("0.14.1")).unwrap();
+        assert_eq!(
+            msg,
+            "Dashboard v0.12.0 is stale: installed v0.14.1. Restart `uh dashboard`."
+        );
+        assert_eq!(
+            parse_binary_version_output("ultimate-harness 0.14.1 (binary: uh)\n").as_deref(),
+            Some("0.14.1")
+        );
+        assert_eq!(parse_binary_version_output("garbage"), None);
     }
 }
