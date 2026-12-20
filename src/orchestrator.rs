@@ -914,6 +914,113 @@ fn verify_worktree(wt: &Path, sandbox_mode: Option<SandboxMode>) -> VerifyOutcom
     }
 }
 
+/// Detect the single dependency install command from project manifests.
+pub fn detect_install_command(root: &Path) -> Option<String> {
+    if root.join("pnpm-lock.yaml").is_file() {
+        return Some("pnpm install".to_string());
+    }
+    if root.join("package.json").is_file() {
+        if root.join("package-lock.json").is_file() {
+            return Some("npm ci".to_string());
+        }
+        return Some("npm install".to_string());
+    }
+    if root.join("Cargo.toml").is_file() {
+        return Some("cargo fetch".to_string());
+    }
+    if root.join("requirements.txt").is_file() {
+        return Some(
+            "if [ ! -x .venv/bin/pip ]; then python3 -m venv .venv; fi && .venv/bin/pip install -r requirements.txt"
+                .to_string(),
+        );
+    }
+    if root.join("pyproject.toml").is_file() {
+        return Some(
+            "if [ ! -x .venv/bin/python ]; then python3 -m venv .venv; else true; fi".to_string(),
+        );
+    }
+    None
+}
+
+fn manifest_snapshot(root: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let mut out = std::collections::BTreeMap::new();
+    for name in [
+        "package.json",
+        "pnpm-lock.yaml",
+        "Cargo.toml",
+        "requirements.txt",
+        "pyproject.toml",
+    ] {
+        out.insert(name.to_string(), fs::read(root.join(name)).ok());
+    }
+    out
+}
+
+fn ensure_dependency_git_exclude(root: &Path) {
+    let info = root.join(".git").join("info");
+    let _ = fs::create_dir_all(&info);
+    let path = info.join("exclude");
+    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    for entry in ["node_modules/", ".venv/"] {
+        if !text.lines().any(|l| l.trim() == entry) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(entry);
+            text.push('\n');
+        }
+    }
+    let _ = fs::write(&path, text);
+}
+
+fn run_dependency_install(
+    state: &Arc<Mutex<ControlState>>,
+    dest: &Path,
+    root_cfg: &Config,
+    sandbox_mode: Option<SandboxMode>,
+) -> Option<String> {
+    let cmd = detect_install_command(dest)?;
+    ensure_dependency_git_exclude(dest);
+    if !root_cfg.sandbox.build_network {
+        let msg = format!(
+            "Dependency install skipped: sandbox.build_network=false (install command `{cmd}` needs network; enable sandbox.build_network or install dependencies manually)."
+        );
+        log_job(state, msg.clone());
+        return Some(msg);
+    }
+    let policy = root_cfg.sandbox.clone();
+    let sandbox = ResolvedSandbox::resolve(&policy, sandbox_mode, Some(true), dest)
+        .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
+    log_job(
+        state,
+        format!(
+            "Dependency install running `{cmd}` with network=true (sandbox {}, 10-minute timeout)",
+            sandbox.label()
+        ),
+    );
+    let out = exec::run_shell_sandboxed(dest, &cmd, 600, false, None, &[], &sandbox);
+    if out.success() {
+        log_job(
+            state,
+            format!(
+                "Dependency install succeeded: `{cmd}` (network=true) — {}",
+                out.summary_line()
+            ),
+        );
+        None
+    } else {
+        let detail = format!(
+            "Dependency install failed (network=true): `{cmd}` — {} — {}",
+            out.summary_line(),
+            crate::util::head_tail_chars(out.combined().trim(), 800, 1200)
+        );
+        log_job(state, detail.clone());
+        Some(format!(
+            "Previous dependency install failed; continue with partial progress if possible. {detail}"
+        ))
+    }
+}
+
 /// Validate Constructor source folders: existing directories, canonicalized,
 /// safe unique names, not inside the destination or harness home and not
 /// overlapping either.
@@ -1033,6 +1140,7 @@ fn run_constructor_job(
     require_tests: bool,
     worker_max_steps: usize,
     sources: Vec<ReadOnlySource>,
+    root_cfg: Config,
 ) {
     let total = plan.tasks.len();
     log_job(
@@ -1069,6 +1177,9 @@ fn run_constructor_job(
     set_constructor_progress(&state, 0, total, "");
     let paths = HarnessPaths::new(&dest);
     let cfg = Config::default();
+    let mut manifest_snap = manifest_snapshot(&dest);
+    let mut pending_install_feedback =
+        run_dependency_install(&state, &dest, &root_cfg, sandbox_mode);
     let mut merged = 0usize;
     let mut merged_unverified = 0usize;
     let mut failed = 0usize;
@@ -1118,7 +1229,7 @@ fn run_constructor_job(
         let mut final_status = "failed".to_string();
         let mut final_note = String::new();
         let mut campaign_task_id = String::new();
-        let mut last_feedback: Option<String> = None;
+        let mut last_feedback: Option<String> = pending_install_feedback.take();
         let mut attempts = 0usize;
         let max_attempts = 2usize;
 
@@ -1413,6 +1524,16 @@ fn run_constructor_job(
                                                     total
                                                 ),
                                             );
+                                            let new_snap = manifest_snapshot(&dest);
+                                            if new_snap != manifest_snap {
+                                                manifest_snap = new_snap;
+                                                pending_install_feedback = run_dependency_install(
+                                                    &state,
+                                                    &dest,
+                                                    &root_cfg,
+                                                    sandbox_mode,
+                                                );
+                                            }
                                             break;
                                         }
                                         Err(e) => {
@@ -1466,6 +1587,16 @@ fn run_constructor_job(
                                                     total
                                                 ),
                                             );
+                                            let new_snap = manifest_snapshot(&dest);
+                                            if new_snap != manifest_snap {
+                                                manifest_snap = new_snap;
+                                                pending_install_feedback = run_dependency_install(
+                                                    &state,
+                                                    &dest,
+                                                    &root_cfg,
+                                                    sandbox_mode,
+                                                );
+                                            }
                                             break;
                                         }
                                         Err(e) => {
@@ -1727,6 +1858,7 @@ pub fn start_constructor_with_options(
             require_tests,
             worker_max_steps,
             validated_sources,
+            base_cfg,
         )
     });
     Ok(job)
@@ -1873,6 +2005,46 @@ mod constructor_path_tests {
         )
         .unwrap_err();
         assert!(bad_name.contains("invalid source name"), "{bad_name}");
+    }
+
+    #[test]
+    fn install_command_detection_and_manifest_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(detect_install_command(root).is_none());
+        let a = manifest_snapshot(root);
+        fs::write(root.join("package.json"), "{\"name\":\"x\"}").unwrap();
+        assert_eq!(detect_install_command(root).as_deref(), Some("npm install"));
+        let b = manifest_snapshot(root);
+        assert_ne!(a, b);
+        fs::write(root.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(detect_install_command(root).as_deref(), Some("npm ci"));
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: 9\n").unwrap();
+        assert_eq!(
+            detect_install_command(root).as_deref(),
+            Some("pnpm install")
+        );
+        let tmp2 = tempfile::tempdir().unwrap();
+        fs::write(tmp2.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        assert_eq!(
+            detect_install_command(tmp2.path()).as_deref(),
+            Some("cargo fetch")
+        );
+        let tmp3 = tempfile::tempdir().unwrap();
+        fs::write(tmp3.path().join("requirements.txt"), "flask\n").unwrap();
+        let cmd = detect_install_command(tmp3.path()).unwrap();
+        assert!(
+            cmd.contains(".venv/bin/pip install -r requirements.txt"),
+            "{cmd}"
+        );
+        let tmp4 = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp4.path().join("pyproject.toml"),
+            "[project]\nname=\"x\"\n",
+        )
+        .unwrap();
+        let cmd = detect_install_command(tmp4.path()).unwrap();
+        assert!(cmd.contains("python3 -m venv .venv"), "{cmd}");
     }
 
     #[test]

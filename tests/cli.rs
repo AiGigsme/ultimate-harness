@@ -6141,3 +6141,272 @@ fn c4_sources_are_listed_in_brief_and_never_committed() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[cfg(unix)]
+fn spawn_test_dashboard_with_env(
+    env: &TestEnv,
+    extra_env: &[(&str, &str)],
+) -> (std::process::Child, u16, String) {
+    use std::io::{BufRead, BufReader};
+    let mut cmd = env.cmd(&["dashboard", "--port", "0"]);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Dashboard: ") {
+            url = rest.to_string();
+            break;
+        }
+    }
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "no dashboard url: {url}"
+    );
+    let (host_port, token) = url
+        .trim_start_matches("http://")
+        .split_once("/?token=")
+        .unwrap();
+    let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
+    thread::spawn(move || {
+        let mut sink = String::new();
+        let _ = reader.read_to_string(&mut sink);
+    });
+    (child, port, token.to_string())
+}
+
+#[cfg(unix)]
+fn fake_npm_bin(env: &TestEnv) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = env.root.join("fakebin");
+    fs::create_dir_all(&dir).unwrap();
+    let log = env.root.join("npm-invocations.log");
+    let script = dir.join("npm");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n", log.display()),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    (dir, log)
+}
+
+#[cfg(unix)]
+#[test]
+fn c5_dependency_install_runs_once_with_network_and_reruns_after_manifest_change() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let (fake_bin, npm_log) = fake_npm_bin(&env);
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let plan_json = serde_json::json!({
+        "project_name": "deps-demo",
+        "summary": "Create and update package.json.",
+        "stack": ["javascript"],
+        "tasks": [
+            {"title": "Add package", "description": "Create package.json"},
+            {"title": "Add requirements", "description": "Create requirements.txt"}
+        ]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create package.json."}"#),
+        final_msg(r#"{"instruction":"Create requirements.txt."}"#),
+    ]);
+    let (builder_base, _builder_rx) = scripted_server(vec![
+        tool_call(
+            "p1",
+            "write_file",
+            r#"{"path":"package.json","content":"{\"name\":\"demo\",\"version\":\"1.0.0\"}\n"}"#,
+        ),
+        final_msg("package created"),
+        tool_call(
+            "p2",
+            "write_file",
+            r#"{"path":"requirements.txt","content":"flask\n"}"#,
+        ),
+        final_msg("requirements created"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) =
+        spawn_test_dashboard_with_env(&env, &[("PATH", path_env.as_str())]);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build an npm project"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("deps-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({
+            "path": dest.to_string_lossy(), "sandbox": "none", "require_tests": false
+        })),
+    );
+    assert_eq!(status, 200, "{body}");
+    let final_state = wait_constructor_done(port, &token);
+    let job = &final_state["state"]["constructor"];
+    assert_eq!(job["status"], "done", "{job}");
+    let log_text = job["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        log_text
+            .matches("Dependency install running `npm install` with network=true")
+            .count(),
+        2,
+        "install should run after each package.json change: {log_text}"
+    );
+    let invocations = fs::read_to_string(&npm_log).unwrap_or_default();
+    let lines: Vec<&str> = invocations
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["install", "install"],
+        "fake npm log: {invocations:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn c5_dependency_install_skipped_when_build_network_false_and_feedback_explains() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let (fake_bin, npm_log) = fake_npm_bin(&env);
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let plan_json = serde_json::json!({
+        "project_name": "deps-offline",
+        "summary": "No network dependency install.",
+        "stack": ["javascript"],
+        "tasks": [
+            {"title": "Add package", "description": "Create package.json"},
+            {"title": "Add file", "description": "Create b.txt"}
+        ]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create package.json."}"#),
+        final_msg(r#"{"instruction":"Create b.txt."}"#),
+    ]);
+    let (builder_base, builder_rx) = scripted_server(vec![
+        tool_call(
+            "p1",
+            "write_file",
+            r#"{"path":"package.json","content":"{\"name\":\"demo\"}\n"}"#,
+        ),
+        final_msg("package created"),
+        tool_call("p2", "write_file", r#"{"path":"b.txt","content":"b\n"}"#),
+        final_msg("b written"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        },
+        "sandbox": {"build_network": false}
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) =
+        spawn_test_dashboard_with_env(&env, &[("PATH", path_env.as_str())]);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build an offline npm project"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("offline-deps-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({
+            "path": dest.to_string_lossy(), "sandbox": "none", "require_tests": false
+        })),
+    );
+    assert_eq!(status, 200, "{body}");
+    let final_state = wait_constructor_done(port, &token);
+    let job = &final_state["state"]["constructor"];
+    assert_eq!(job["status"], "done", "{job}");
+    let log_text = job["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        log_text.contains("Dependency install skipped: sandbox.build_network=false"),
+        "log should explain skipped install: {log_text}"
+    );
+    assert!(
+        !npm_log.exists(),
+        "fake npm must not be invoked when build_network=false"
+    );
+    let mut requests = Vec::new();
+    while let Ok(req) = builder_rx.recv_timeout(Duration::from_millis(200)) {
+        requests.push(req);
+    }
+    assert!(
+        requests.iter().any(|r| r.contains("build_network=false")),
+        "next task feedback should explain build_network=false: {requests:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
