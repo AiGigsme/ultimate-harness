@@ -3247,6 +3247,7 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                     status: mind::EdgeStatus::Confirmed,
                     created: String::new(),
                     last_reinforced: String::new(),
+                    meta: serde_json::Map::new(),
                 };
                 let saved = m.upsert_edge(edge)?;
                 Ok((saved, from, to))

@@ -20,6 +20,8 @@ use crate::util::{
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+pub mod pull;
+
 /// Mind event name constants. Values used in v0.13 are marked; the rest are
 /// reserved for v0.14–16.
 pub mod events {
@@ -270,6 +272,8 @@ pub struct Edge {
     pub created: String,
     #[serde(default)]
     pub last_reinforced: String,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub meta: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -328,6 +332,7 @@ struct OpLine<T> {
     id: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Mind {
     dir: PathBuf,
     nodes: BTreeMap<String, Node>,
@@ -578,6 +583,13 @@ impl Mind {
         }
         if e.last_reinforced.trim().is_empty() {
             e.last_reinforced = now;
+        }
+        if !e.meta.is_empty() {
+            if let Ok(text) = serde_json::to_string(&e.meta) {
+                if text.len() > 1024 {
+                    e.meta.clear();
+                }
+            }
         }
         self.ensure_meta()?;
         let op = json!({"op": "upsert", "edge": e});
@@ -1460,6 +1472,7 @@ fn record_gap_on(
         status: EdgeStatus::Confirmed,
         created: String::new(),
         last_reinforced: String::new(),
+        meta: serde_json::Map::new(),
     };
     mind.upsert_edge(edge)?;
     // Only edge inference in v0.13: a missing tool name similar to an existing
@@ -1491,6 +1504,7 @@ fn record_gap_on(
                 status: EdgeStatus::Confirmed,
                 created: String::new(),
                 last_reinforced: String::new(),
+                meta: serde_json::Map::new(),
             };
             mind.upsert_edge(e)?;
         }
@@ -2042,6 +2056,7 @@ mod tests {
             status: EdgeStatus::Confirmed,
             created: String::new(),
             last_reinforced: String::new(),
+            meta: serde_json::Map::new(),
         }
     }
 

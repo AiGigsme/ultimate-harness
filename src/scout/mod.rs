@@ -332,6 +332,7 @@ fn add_edge(
         status: EdgeStatus::Confirmed,
         created: String::new(),
         last_reinforced: String::new(),
+        meta: serde_json::Map::new(),
     };
     mind.upsert_edge(edge)?;
     Ok(())
