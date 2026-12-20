@@ -1124,7 +1124,16 @@ fn run_one_item(
             Ok(gated) => {
                 let auto = opts.bench.auto_repair
                     && matches!(gated.class, RiskClass::ReadOnly | RiskClass::Build);
-                let explicit = opts.repair.approve_repairs;
+                let clicked = if !auto && !opts.repair.approve_repairs {
+                    opts.repair
+                        .decider
+                        .as_ref()
+                        .map(|d| d(&proposal, &gated))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                let explicit = opts.repair.approve_repairs || clicked;
                 if auto || explicit {
                     let status = if auto {
                         "applied_auto"

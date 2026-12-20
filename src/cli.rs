@@ -165,6 +165,8 @@ MEMORY & SKILLS
                                   Print (never install) a launchd plist / crontab line for daily scout
   attract [--dry-run] [--json] [--workspace PATH]
                                   Recompute Mind pull, propose/decay edges, promote Proposed Candidates
+  bench import <file|-> | list [--json] | run <pack> [approval flags] | report <run> | history | stop
+                                  Workbench: approval-gated sandbox checks, streaming logs, repair, reports
   mind candidates [--eligible] [--proposed] [--gap ID] [--limit N] [--json]
                                   List researched Candidates sorted by relevance then stars (pull column)
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
@@ -2142,8 +2144,8 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
-    let sub_hints = "stats list show query gaps candidates proposals confirm reject promote link archive sync compact --dry-run --json --workspace";
+    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract bench skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let sub_hints = "stats list show query gaps candidates proposals confirm reject promote link archive sync compact import run report history stop --item --approve-safe --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"{sub_hints}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -3638,38 +3640,467 @@ fn cmd_attract(args: &[String]) -> i32 {
     }
 }
 
+fn bench_expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn bench_prompt_yes(question: &str) -> bool {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn bench_cli_context(
+    workspace: Option<&str>,
+) -> Result<(PathBuf, Config, ResolvedSandbox, PathBuf, PathBuf), String> {
+    let root = workspace_root(workspace)?;
+    let paths = HarnessPaths::new(&root);
+    let trusted = config::is_trusted(&paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    let sandbox = ResolvedSandbox::resolve(&cfg.sandbox, None, None, &root)
+        .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
+    let home = harness_home();
+    let user_home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from);
+    Ok((root, cfg, sandbox, home, user_home.unwrap_or_default()))
+}
+
 fn cmd_bench(args: &[String]) -> i32 {
-    let p = match parse_args(
-        args,
-        &[("--help", "-h"), ("--json", "")],
-        &[("--workspace", "-C")],
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            ui::err(&e);
-            return 2;
+    // Bench CLI supports repeated id flags (--item, --approve-network,
+    // --approve-writes), so it uses its own small parser.
+    let mut flags: HashSet<String> = HashSet::new();
+    let mut workspace: Option<String> = None;
+    let mut sandbox_arg: Option<String> = None;
+    let mut items: Vec<String> = Vec::new();
+    let mut approve_network: Vec<String> = Vec::new();
+    let mut approve_writes: Vec<String> = Vec::new();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "-h" | "--help" => {
+                flags.insert("--help".into());
+                i += 1;
+            }
+            "--json" | "--approve-safe" | "--approve-repair" => {
+                flags.insert(a.clone());
+                i += 1;
+            }
+            "--workspace" | "-C" | "--sandbox" => {
+                if i + 1 >= args.len() {
+                    ui::err(&format!("option `{a}` requires a value"));
+                    return 2;
+                }
+                if a == "--workspace" || a == "-C" {
+                    workspace = Some(args[i + 1].clone());
+                } else {
+                    sandbox_arg = Some(args[i + 1].clone());
+                }
+                i += 2;
+            }
+            "--item" | "--approve-network" | "--approve-writes" => {
+                if i + 1 >= args.len() {
+                    ui::err(&format!("option `{a}` requires a value"));
+                    return 2;
+                }
+                let val = args[i + 1].clone();
+                match a.as_str() {
+                    "--item" => items.push(val),
+                    "--approve-network" => approve_network.push(val),
+                    _ => approve_writes.push(val),
+                }
+                i += 2;
+            }
+            other if other.starts_with("--workspace=") || other.starts_with("-C=") => {
+                workspace = Some(other.split_once('=').unwrap().1.to_string());
+                i += 1;
+            }
+            other if other.starts_with("--sandbox=") => {
+                sandbox_arg = Some(other.split_once('=').unwrap().1.to_string());
+                i += 1;
+            }
+            other if other.starts_with("--item=") => {
+                items.push(other.split_once('=').unwrap().1.to_string());
+                i += 1;
+            }
+            other if other.starts_with("--approve-network=") => {
+                approve_network.push(other.split_once('=').unwrap().1.to_string());
+                i += 1;
+            }
+            other if other.starts_with("--approve-writes=") => {
+                approve_writes.push(other.split_once('=').unwrap().1.to_string());
+                i += 1;
+            }
+            other if other.starts_with('-') && other.len() > 1 => {
+                ui::err(&format!("unknown option `{other}`"));
+                return 2;
+            }
+            other => {
+                positionals.push(other.to_string());
+                i += 1;
+            }
         }
-    };
-    if p.flag("--help") && p.positionals.is_empty() {
+    }
+    let json_out = flags.contains("--json");
+    let sub = positionals.first().map(|s| s.as_str()).unwrap_or("");
+    if sub.is_empty() || (flags.contains("--help") && sub.is_empty()) {
         println!(
-            "USAGE: uh bench report <run-id> [--json]\n\nRender a compact markdown report for a Workbench run (redacts secret-looking lines, caps at 8 KB)."
+            "USAGE:\n  uh bench import <file|->\n  uh bench list [--json]\n  uh bench run <pack> [--item ID]... [--approve-safe] [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--sandbox MODE] [--json]\n  uh bench report <run-id> [--json]\n  uh bench history [--json]\n  uh bench stop\n\nWorkbench CLI: raw URLs/packs are untrusted input. Nothing runs without approval; --approve-safe covers only read_only/build items, writes/network need their per-item flag (or an interactive prompt). Non-TTY without flags refuses those items. Repairs are code-gated; --approve-repair applies gate-passing repairs, otherwise they wait for a click."
+        );
+        return if flags.contains("--help") { 0 } else { 2 };
+    }
+    if flags.contains("--help") {
+        println!(
+            "USAGE:\n  uh bench import <file|->\n  uh bench list [--json]\n  uh bench run <pack> [--item ID]... [--approve-safe] [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--sandbox MODE] [--json]\n  uh bench report <run-id> [--json]\n  uh bench history [--json]\n  uh bench stop"
         );
         return 0;
     }
-    let Some(sub) = p.positionals.first().map(|s| s.as_str()) else {
-        ui::err("usage: uh bench report <run-id> [--json]");
-        return 2;
-    };
     match sub {
+        "import" => {
+            let Some(src) = positionals.get(1) else {
+                ui::err("usage: uh bench import <file|->");
+                return 2;
+            };
+            let text = if src == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                    ui::err(&format!("read stdin: {e}"));
+                    return 1;
+                }
+                buf
+            } else {
+                let path = bench_expand_tilde(src);
+                match fs::read_to_string(&path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        ui::err(&format!("read bench pack {}: {e}", path.display()));
+                        return 1;
+                    }
+                }
+            };
+            let (root, cfg, _sandbox, home, user_home) =
+                match bench_cli_context(workspace.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                };
+            let _ = root;
+            let allowed = crate::bench::allowed_roots(
+                &root,
+                &cfg.bench,
+                &home,
+                if user_home.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(user_home.as_path())
+                },
+            );
+            match crate::bench::import_pack_text_at(&home, &allowed, &text) {
+                Ok(pack) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({"ok": true, "pack": pack}))
+                                .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!(
+                            "Imported bench pack `{}` ({} item(s), source {})",
+                            pack.id,
+                            pack.items.len(),
+                            pack.source
+                        ));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "list" => {
+            let (root, cfg, _sandbox, home, user_home) =
+                match bench_cli_context(workspace.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                };
+            let allowed = crate::bench::allowed_roots(
+                &root,
+                &cfg.bench,
+                &home,
+                if user_home.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(user_home.as_path())
+                },
+            );
+            let _ = crate::bench::suggest::refresh_gap_packs(&home, &allowed);
+            let packs = crate::bench::list_packs_at(&home).unwrap_or_default();
+            if json_out {
+                let suggestions: Vec<_> = packs.iter().filter(|p| p.source == "uh").collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "enabled": cfg.bench.enabled,
+                        "packs": packs,
+                        "suggestions": suggestions,
+                        "count": packs.len(),
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else if packs.is_empty() {
+                println!(
+                    "{}",
+                    ui::dim(
+                        "No bench packs yet. Import a JSON pack or markdown spec with uh bench import <file>."
+                    )
+                );
+            } else {
+                println!("bench {}", if cfg.bench.enabled { "ON" } else { "OFF" });
+                for p in &packs {
+                    println!(
+                        "- {} · {} · source {} · {} item(s)",
+                        p.id,
+                        p.title,
+                        p.source,
+                        p.items.len()
+                    );
+                }
+            }
+            0
+        }
+        "run" => {
+            let Some(pack_id) = positionals.get(1) else {
+                ui::err(
+                    "usage: uh bench run <pack> [--item ID]... [--approve-safe] [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--json]",
+                );
+                return 2;
+            };
+            let (root, cfg, mut sandbox, home, user_home) =
+                match bench_cli_context(workspace.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                };
+            if !cfg.bench.enabled {
+                ui::err(
+                    "bench is disabled: enable Bench ON / set bench.enabled=true in trusted workspace config",
+                );
+                return 1;
+            }
+            let requested_mode = if let Some(raw) = &sandbox_arg {
+                match SandboxMode::parse(raw) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 2;
+                    }
+                }
+            } else {
+                cfg.sandbox.mode
+            };
+            if let Some(m) = &sandbox_arg {
+                match SandboxMode::parse(m) {
+                    Ok(mode) => {
+                        match ResolvedSandbox::resolve(&cfg.sandbox, Some(mode), None, &root) {
+                            Ok(s) => sandbox = s,
+                            Err(e) => {
+                                ui::err(&e);
+                                return 1;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ui::err(&e);
+                        return 2;
+                    }
+                }
+            }
+            let pack = match crate::bench::load_pack_at(&home, pack_id) {
+                Ok(p) => p,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let selected: Vec<String> = if items.is_empty() {
+                pack.items.iter().map(|i| i.id.clone()).collect()
+            } else {
+                for id in &items {
+                    if !pack.items.iter().any(|i| &i.id == id) {
+                        ui::err(&format!("unknown bench item `{id}`"));
+                        return 1;
+                    }
+                }
+                pack.items
+                    .iter()
+                    .filter(|i| items.iter().any(|id| id == &i.id))
+                    .map(|i| i.id.clone())
+                    .collect()
+            };
+            for id in approve_network.iter().chain(approve_writes.iter()) {
+                if !selected.iter().any(|s| s == id) {
+                    ui::err(&format!("unknown or unselected bench item `{id}`"));
+                    return 1;
+                }
+            }
+            let mut approvals: crate::bench::run::Approvals = std::collections::BTreeMap::new();
+            for it in pack
+                .items
+                .iter()
+                .filter(|i| selected.iter().any(|s| s == &i.id))
+            {
+                let class =
+                    match crate::bench::risk::effective_class(&it.command, it.risk.as_deref()) {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+                let mut approved = false;
+                if flags.contains("--approve-safe")
+                    && matches!(
+                        class,
+                        crate::bench::risk::RiskClass::ReadOnly
+                            | crate::bench::risk::RiskClass::Build
+                    )
+                {
+                    approvals.insert(it.id.clone(), vec![class]);
+                    approved = true;
+                }
+                if class == crate::bench::risk::RiskClass::Network
+                    && approve_network.iter().any(|id| id == &it.id)
+                {
+                    approvals.insert(it.id.clone(), vec![crate::bench::risk::RiskClass::Network]);
+                    approved = true;
+                }
+                if class == crate::bench::risk::RiskClass::Writes
+                    && approve_writes.iter().any(|id| id == &it.id)
+                {
+                    approvals.insert(it.id.clone(), vec![crate::bench::risk::RiskClass::Writes]);
+                    approved = true;
+                }
+                if !approved {
+                    // Interactive TTY prompts per non-safe item (and for safe
+                    // items without --approve-safe); non-TTY leaves refused.
+                    let ok = bench_prompt_yes(&format!(
+                        "Approve {} item `{}`?\n  cwd: {}\n  command: {}",
+                        class.label(),
+                        it.id,
+                        it.cwd,
+                        it.command
+                    ));
+                    if ok {
+                        approvals.insert(it.id.clone(), vec![class]);
+                    }
+                }
+            }
+            let mut opts =
+                crate::bench::run::RunOptions::new(&root, &cfg.bench, sandbox, requested_mode);
+            opts.home = home.clone();
+            opts.user_home = if user_home.as_os_str().is_empty() {
+                None
+            } else {
+                Some(user_home.clone())
+            };
+            opts.repair.approve_repairs = flags.contains("--approve-repair");
+            if !opts.repair.approve_repairs {
+                use std::io::IsTerminal;
+                if std::io::stdin().is_terminal() {
+                    opts.repair.decider = Some(std::sync::Arc::new(
+                        |proposal: &crate::bench::repair::RepairProposal,
+                         gated: &crate::bench::repair::GatedRepair| {
+                            bench_prompt_yes(&format!(
+                                "Approve repair? [{}]\n  cwd: {} -> {}\n  command: {} -> {}\n  reason: {}",
+                                gated.class.label(),
+                                proposal.cwd.as_deref().unwrap_or("(unchanged)"),
+                                gated.cwd,
+                                proposal.command,
+                                gated.command,
+                                proposal.reason
+                            ))
+                        },
+                    ));
+                }
+            }
+            let handle = match crate::bench::run::run_items(&pack, &selected, &approvals, opts) {
+                Ok(h) => h,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let run_id = handle.run_id.clone();
+            let run = match handle.wait() {
+                Ok(r) => r,
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"ok": run.status != "refused", "run": run})
+                    )
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::header(&format!("Bench run {run_id} — {}", run.status));
+                for it in &run.items {
+                    println!(
+                        "- {} [{}] {} ({}){}",
+                        it.id,
+                        it.class.map(|c| c.label()).unwrap_or("refused"),
+                        it.title,
+                        it.status,
+                        if it.reasons.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", it.reasons.join("; "))
+                        }
+                    );
+                }
+                println!("Report: uh bench report {run_id}");
+            }
+            if run.status == "passed" { 0 } else { 1 }
+        }
         "report" => {
-            let Some(run_id) = p.positionals.get(1) else {
+            let Some(run_id) = positionals.get(1) else {
                 ui::err("usage: uh bench report <run-id> [--json]");
                 return 2;
             };
             let home = harness_home();
             match crate::bench::report::report_at(&home, run_id) {
                 Ok((id, md)) => {
-                    if p.flag("--json") {
+                    if json_out {
                         println!(
                             "{}",
                             serde_json::to_string_pretty(
@@ -3679,6 +4110,75 @@ fn cmd_bench(args: &[String]) -> i32 {
                         );
                     } else {
                         print!("{md}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "history" => {
+            let home = harness_home();
+            let runs = crate::bench::run::list_runs_at(&home, 20);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"ok": true, "runs": runs, "count": runs.len()})
+                    )
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else if runs.is_empty() {
+                println!("{}", ui::dim("No bench runs yet."));
+            } else {
+                for r in &runs {
+                    println!(
+                        "- {} · {} · {} · {} item(s) · {}",
+                        r.id,
+                        r.pack_id,
+                        r.status,
+                        r.items.len(),
+                        crate::util::format_duration_ms(r.duration_ms as u128)
+                    );
+                }
+            }
+            0
+        }
+        "stop" => {
+            let home = harness_home();
+            let lock = crate::bench::runs_dir_at(&home).join(".lock");
+            let lock_text = fs::read_to_string(&lock).unwrap_or_default();
+            let run_id = serde_json::from_str::<Value>(&lock_text)
+                .ok()
+                .and_then(|v| v.get("run_id").and_then(|x| x.as_str()).map(str::to_string))
+                .or_else(|| {
+                    crate::bench::run::list_runs_at(&home, 20)
+                        .into_iter()
+                        .find(|r| r.status == "running")
+                        .map(|r| r.id)
+                });
+            let Some(run_id) = run_id else {
+                ui::err("no active bench run");
+                return 1;
+            };
+            match crate::bench::run::run_dir_at(&home, &run_id) {
+                Ok(dir) => {
+                    if let Err(e) = fs::write(dir.join("stop"), b"stop\n") {
+                        ui::err(&format!("request stop: {e}"));
+                        return 1;
+                    }
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"ok": true, "run_id": run_id, "status": "stopping"})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!("Stop requested for bench run `{run_id}`"));
                     }
                     0
                 }

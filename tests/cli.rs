@@ -6981,3 +6981,170 @@ fn bench5_dashboard_workbench_api_token_and_404s() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn bench10_cli_import_list_run_approvals_report_history_and_stop() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.write(
+        ".harness/config.json",
+        &serde_json::json!({"version":1,"sandbox":{"mode":"none"},"bench":{"enabled":true}})
+            .to_string(),
+    );
+    let cwd = env.root.to_string_lossy().to_string();
+    let pack_json = serde_json::json!({
+        "bench_version": 1,
+        "id": "cli-pack",
+        "title": "CLI pack",
+        "source": "claude",
+        "items": [
+            {"id":"hello","title":"hello","cwd":cwd,"command":"echo hello","expect":{"exit_code":0,"stdout_contains":["hello"]}},
+            {"id":"net","title":"net","cwd":cwd,"command":"curl https://example.test","expect":{"exit_code":0}},
+            {"id":"slow","title":"slow","cwd":cwd,"command":"echo start; sleep 30","expect":{"exit_code":0}}
+        ]
+    })
+    .to_string();
+    env.write(
+        "spec.md",
+        &format!("# Spec\n\n```bench\n{pack_json}\n```\n"),
+    );
+    // Help + completions mention bench.
+    let help = env.run(&["bench", "--help"]);
+    assert!(help.status.success());
+    assert!(stdout(&help).contains("uh bench import") && stdout(&help).contains("uh bench run"));
+    let comp = env.run(&["completions", "bash"]);
+    assert!(stdout(&comp).contains("bench"));
+    // Import a markdown spec (extracts ```bench block).
+    let out = env.run(&["bench", "import", "spec.md", "--json"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let imported: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(imported["pack"]["id"], "cli-pack");
+    assert!(env.home.join("bench/packs/cli-pack.json").exists());
+    // Import from stdin `-`.
+    let out = env.run_with_stdin(&["bench", "import", "-", "--json"], &pack_json);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // List shows packs and source.
+    let out = env.run(&["bench", "list", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        listed["packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "cli-pack")
+    );
+    // Non-TTY with --approve-safe: hello runs, net needs explicit approval -> refused.
+    let out = env.run(&["bench", "run", "cli-pack", "--approve-safe", "--json"]);
+    assert!(!out.status.success(), "refused item should make run fail");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run = &v["run"];
+    assert_eq!(run["items"][0]["id"], "hello");
+    assert_eq!(run["items"][0]["status"], "passed", "{run}");
+    assert_eq!(run["items"][1]["id"], "net");
+    assert_eq!(run["items"][1]["status"], "refused", "{run}");
+    assert_eq!(run["items"][2]["status"], "refused");
+    // Selecting only hello passes.
+    let out = env.run(&[
+        "bench",
+        "run",
+        "cli-pack",
+        "--item",
+        "hello",
+        "--approve-safe",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["run"]["status"], "passed");
+    assert_eq!(v["run"]["items"].as_array().unwrap().len(), 1);
+    let pass_id = v["run"]["id"].as_str().unwrap().to_string();
+    // Wrong-class approval flag (--approve-network for ReadOnly item) leaves it refused.
+    let out = env.run(&[
+        "bench",
+        "run",
+        "cli-pack",
+        "--item",
+        "hello",
+        "--approve-network",
+        "hello",
+        "--json",
+    ]);
+    assert!(!out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["run"]["items"][0]["status"], "refused");
+    // Report + history.
+    let out = env.run(&["bench", "report", &pass_id]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let md = stdout(&out);
+    assert!(
+        md.contains("# Bench run `") && md.contains("cli-pack") && md.contains("hello"),
+        "{md}"
+    );
+    let out = env.run(&["bench", "history", "--json"]);
+    assert!(out.status.success());
+    let hist: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        hist["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == pass_id.as_str())
+    );
+    // No active run -> stop errors.
+    let out = env.run(&["bench", "stop"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no active bench run"),
+        "{}",
+        stderr(&out)
+    );
+    // Live stop: start a slow approved item, wait for lock, then `uh bench stop`.
+    let mut child = env
+        .cmd(&[
+            "bench",
+            "run",
+            "cli-pack",
+            "--item",
+            "slow",
+            "--approve-writes",
+            "slow",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lock = env.home.join("bench/runs/.lock");
+    let mut saw_lock = false;
+    for _ in 0..80 {
+        if lock.exists() {
+            saw_lock = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_lock, "bench run did not acquire lock");
+    thread::sleep(Duration::from_millis(150));
+    let stop = env.run(&["bench", "stop", "--json"]);
+    assert!(stop.status.success(), "{}{}", stdout(&stop), stderr(&stop));
+    let mut finished = false;
+    for _ in 0..100 {
+        if let Ok(Some(_)) = child.try_wait() {
+            finished = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !finished {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(finished, "bench run did not stop promptly");
+    let out = child.wait_with_output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(serde_json::json!({}));
+    assert_eq!(v["run"]["items"][0]["status"], "stopped", "{v}");
+}

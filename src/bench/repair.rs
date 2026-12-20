@@ -32,11 +32,15 @@ pub struct GatedRepair {
 
 pub type RepairProposer =
     Arc<dyn Fn(&RepairContext) -> Result<RepairProposal, String> + Send + Sync>;
+pub type RepairDecider = Arc<dyn Fn(&RepairProposal, &GatedRepair) -> bool + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct RepairHooks {
     pub approve_repairs: bool,
     pub proposer: Option<RepairProposer>,
+    /// Interactive TTY click-equivalent: called for gate-passing repairs that
+    /// are not auto-applied or pre-approved.
+    pub decider: Option<RepairDecider>,
 }
 
 impl std::fmt::Debug for RepairHooks {
@@ -44,6 +48,7 @@ impl std::fmt::Debug for RepairHooks {
         f.debug_struct("RepairHooks")
             .field("approve_repairs", &self.approve_repairs)
             .field("has_proposer", &self.proposer.is_some())
+            .field("has_decider", &self.decider.is_some())
             .finish()
     }
 }
