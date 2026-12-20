@@ -68,6 +68,9 @@ pub fn report_markdown(run: &BenchRun, run_dir: &Path) -> String {
         "- **Sandbox:** {} (requested {})\n",
         run.sandbox_backend, run.sandbox_requested
     ));
+    if run.sandbox_backend == "none" {
+        s.push_str("- **⚠ Ran without a sandbox; classifications were the only guard.**\n");
+    }
     s.push_str(&format!(
         "- **Status:** {} · {} item(s) · {}\n",
         run.status,
@@ -246,6 +249,7 @@ mod tests {
         assert!(md.contains("UH version:**"));
         assert!(md.contains("OS:** macos aarch64"));
         assert!(md.contains("Sandbox:** none"));
+        assert!(md.contains("⚠ Ran without a sandbox; classifications were the only guard."));
         assert!(md.contains("| bad (bad) | build | failed |"));
         assert!(md.contains("### `bad`"));
         assert!(md.contains("stdout_contains `ok`: stdout does not contain `ok`"));

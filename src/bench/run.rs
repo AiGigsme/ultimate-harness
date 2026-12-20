@@ -60,6 +60,9 @@ pub struct RunOptions {
     pub sandbox_requested: SandboxMode,
     pub user_home: Option<PathBuf>,
     pub repair: RepairHooks,
+    /// True when the caller attempted --approve-safe while no sandbox backend
+    /// was active (R-4): safe items are refused with a specific reason.
+    pub batch_approve_safe_attempted: bool,
 }
 
 impl RunOptions {
@@ -80,6 +83,7 @@ impl RunOptions {
                 .filter(|h| !h.trim().is_empty())
                 .map(PathBuf::from),
             repair: RepairHooks::default(),
+            batch_approve_safe_attempted: false,
         }
     }
 }
@@ -876,6 +880,14 @@ fn run_thread(
     let _ = watcher.join();
 }
 
+/// Auto-repair applies only with an active (non-None) sandbox backend and a
+/// safe resulting class (R-4: bench.auto_repair is ignored when backend=None).
+fn auto_repair_allowed(bench_auto: bool, backend: SandboxMode, class: RiskClass) -> bool {
+    bench_auto
+        && backend != SandboxMode::None
+        && matches!(class, RiskClass::ReadOnly | RiskClass::Build)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_one_item(
     item: &super::BenchItem,
@@ -909,11 +921,21 @@ fn run_one_item(
     out_item.approved = approved;
     if !approved {
         out_item.status = "refused".to_string();
-        out_item.reasons.push(format!(
-            "refused: {} item requires explicit approval (approve {})",
-            original_class.label(),
-            original_class.label()
-        ));
+        if opts.batch_approve_safe_attempted
+            && opts.sandbox.backend == SandboxMode::None
+            && matches!(original_class, RiskClass::ReadOnly | RiskClass::Build)
+        {
+            out_item.reasons.push(format!(
+                "refused: no sandbox active: --approve-safe batch approval is disabled for {} items; approve items one by one",
+                original_class.label()
+            ));
+        } else {
+            out_item.reasons.push(format!(
+                "refused: {} item requires explicit approval (approve {})",
+                original_class.label(),
+                original_class.label()
+            ));
+        }
         out_item.finished_at = Some(utc_now_iso());
         return out_item;
     }
@@ -1143,8 +1165,8 @@ fn run_one_item(
                 break;
             }
             Ok(gated) => {
-                let auto = opts.bench.auto_repair
-                    && matches!(gated.class, RiskClass::ReadOnly | RiskClass::Build);
+                let auto =
+                    auto_repair_allowed(opts.bench.auto_repair, opts.sandbox.backend, gated.class);
                 let clicked = if !auto && !opts.repair.approve_repairs {
                     opts.repair
                         .decider
@@ -1241,6 +1263,7 @@ mod tests {
             },
             user_home: None,
             repair: RepairHooks::default(),
+            batch_approve_safe_attempted: false,
         }
     }
 
@@ -1633,7 +1656,7 @@ mod tests {
         assert!(events.iter().any(|e| e["type"] == "bench_item"));
     }
     #[test]
-    fn repair_auto_applies_safe_cwd_fix_and_holds_risky_or_unapproved_fixes() {
+    fn repair_auto_ignored_without_sandbox_and_holds_risky_or_unapproved_fixes() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("ws");
@@ -1653,7 +1676,7 @@ mod tests {
             }).to_string()).unwrap()
         };
 
-        // Auto-applied safe cwd fix when enabled.
+        // R-4: with no sandbox backend bench.auto_repair is ignored -> pending.
         let p = mk_pack("repair-auto", &sub.to_string_lossy(), &base_cmd("x0"));
         let mut opts = test_opts(&root, &home, true);
         opts.bench.auto_repair = true;
@@ -1670,16 +1693,12 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
-        assert_eq!(run.items[0].status, "passed", "{:?}", run.items[0]);
+        assert_eq!(run.items[0].status, "failed", "{:?}", run.items[0]);
         assert_eq!(run.items[0].repairs.len(), 1);
-        assert_eq!(run.items[0].repairs[0]["status"], "applied_auto");
-        assert_eq!(run.items[0].repairs[0]["applied"], true);
+        assert_eq!(run.items[0].repairs[0]["status"], "pending");
+        assert_eq!(run.items[0].repairs[0]["applied"], false);
+        assert_eq!(run.items[0].repairs[0]["gate_passed"], true);
         assert_eq!(run.items[0].repairs[0]["proposed_cwd"], root_s);
-        let log = fs::read_to_string(run_dir_at(&home, &run.id).unwrap().join("item.log")).unwrap();
-        assert!(
-            log.contains("could not find Cargo.toml") && log.contains("fixed"),
-            "{log}"
-        );
 
         // Auto disabled -> pending, not applied, no rerun.
         let p2 = mk_pack("repair-pending", &sub.to_string_lossy(), &base_cmd("x0"));
@@ -1799,6 +1818,7 @@ mod tests {
         let mut opts6 = test_opts(&root, &home, true);
         opts6.bench.auto_repair = true;
         opts6.bench.max_repairs = 2;
+        opts6.repair.approve_repairs = true;
         opts6.repair.proposer = Some(Arc::new(move |_ctx: &repair::RepairContext| {
             let n = calls6_c.fetch_add(1, AtomicOrdering::SeqCst) + 1;
             Ok(repair::RepairProposal {
@@ -1824,6 +1844,7 @@ mod tests {
         );
         let mut opts7 = test_opts(&root, &home, true);
         opts7.bench.auto_repair = true;
+        opts7.repair.approve_repairs = true;
         let root_s7 = root_s.clone();
         opts7.repair.proposer = Some(Arc::new(move |_ctx: &repair::RepairContext| {
             Ok(repair::RepairProposal {
@@ -1837,6 +1858,40 @@ mod tests {
             .wait()
             .unwrap();
         assert_eq!(run7.items[0].status, "passed", "{:?}", run7.items[0]);
-        assert_eq!(run7.items[0].repairs[0]["status"], "applied_auto");
+        assert_eq!(run7.items[0].repairs[0]["status"], "applied_approved");
+    }
+
+    #[test]
+    fn auto_repair_requires_non_none_sandbox_and_safe_class() {
+        assert!(auto_repair_allowed(
+            true,
+            SandboxMode::Bwrap,
+            RiskClass::ReadOnly
+        ));
+        assert!(auto_repair_allowed(
+            true,
+            SandboxMode::SandboxExec,
+            RiskClass::Build
+        ));
+        assert!(!auto_repair_allowed(
+            true,
+            SandboxMode::None,
+            RiskClass::ReadOnly
+        ));
+        assert!(!auto_repair_allowed(
+            false,
+            SandboxMode::Bwrap,
+            RiskClass::ReadOnly
+        ));
+        assert!(!auto_repair_allowed(
+            true,
+            SandboxMode::Bwrap,
+            RiskClass::Writes
+        ));
+        assert!(!auto_repair_allowed(
+            true,
+            SandboxMode::Bwrap,
+            RiskClass::Network
+        ));
     }
 }

@@ -1148,6 +1148,7 @@ fn verify_worktree_at(
             .filter(|h| !h.trim().is_empty())
             .map(PathBuf::from),
         repair: crate::bench::repair::RepairHooks::default(),
+        batch_approve_safe_attempted: false,
     };
     match crate::bench::run::run_items_named(&pack, &[], &approvals, opts, Some(&run_id)) {
         Ok(handle) => match handle.wait() {

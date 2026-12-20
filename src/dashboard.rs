@@ -1925,6 +1925,14 @@ fn bench_packs_view(ctx: &Ctx) -> (u16, Value) {
         .iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
+    let (batch_safe_allowed, sandbox_backend) =
+        match crate::sandbox::ResolvedSandbox::resolve(&eff.sandbox, None, None, &ctx.paths.root) {
+            Ok(s) => (
+                s.backend != crate::sandbox::SandboxMode::None,
+                s.backend.label().to_string(),
+            ),
+            Err(_) => (false, "none".to_string()),
+        };
     json_ok(json!({
         "ok": true,
         "enabled": eff.bench.enabled,
@@ -1932,6 +1940,8 @@ fn bench_packs_view(ctx: &Ctx) -> (u16, Value) {
         "profile": profile.label(),
         "config": eff.bench,
         "roots": roots,
+        "batch_safe_allowed": batch_safe_allowed,
+        "sandbox_backend": sandbox_backend,
         "packs": views,
         "suggestions": suggestions,
         "count": views.len(),
@@ -2454,7 +2464,7 @@ nav button.on,nav button:hover{background:var(--panel);color:var(--text)}
 .badge{padding:2px 8px;border-radius:999px;font-size:12px;border:1px solid var(--line)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#6e7681;vertical-align:middle;flex:none}.dot.ok{background:var(--ok);box-shadow:0 0 6px var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
 .stat{display:inline-flex;align-items:center;gap:2px;border:1px solid var(--line);border-radius:999px;padding:4px 10px;background:#0d1117}
-button.btn{background:#21262d;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;cursor:pointer;font:inherit}button.btn:hover{border-color:var(--acc)}button.pri{background:#1f6feb;border-color:#1f6feb}
+button.btn{background:#21262d;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;cursor:pointer;font:inherit}button.btn:hover{border-color:var(--acc)}button.pri{background:#1f6feb;border-color:#1f6feb}button.btn:disabled,button.btn[disabled]{opacity:.45;cursor:not-allowed;border-color:var(--line)}
 input,select,textarea{background:#0d1117;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}label{display:flex;flex-direction:column;gap:4px;color:var(--dim);font-size:12px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}table{width:100%;border-collapse:collapse}td,th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--dim);font-size:12px}
 pre{white-space:pre-wrap;word-break:break-word;background:#0d1117;border:1px solid var(--line);border-radius:6px;padding:8px;max-height:420px;overflow:auto;font-size:12px}
@@ -2527,7 +2537,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="card"><div class="row"><label class="switchrow" style="margin:0"><input type="checkbox" id="benchEnabled" onchange="toggleBench(this.checked)"> Bench ON/OFF</label><select id="benchPack" onchange="selectBenchPack()" title="bench pack"></select><button class="btn" onclick="deleteBenchPack()">Delete pack</button><button class="btn" onclick="loadBench()">Refresh</button><span id="benchStatus" class="muted"></span></div><p class="muted">A bench pack is untrusted input. Nothing runs without approval; read_only/build can be batch-approved, writes/network need a per-item click with the exact command and cwd. Allowed roots: workspace, ~/uh-constructs, bench.roots. When OFF suggestions are hidden and runs are disabled.</p></div>
 <div class="sp"></div>
 <div class="card"><h3>Checks <span id="benchPackMeta" class="muted"></span></h3>
-<div class="row"><button class="btn" onclick="benchApproveSafe()">Approve all safe</button><button class="btn pri" id="benchRunBtn" onclick="benchRunSelected()">Run</button><button class="btn" id="benchStopBtn" onclick="benchStop()" style="display:none">Stop</button><span id="benchRunStatus" class="muted"></span></div>
+<div class="row"><button class="btn" id="benchApproveSafeBtn" onclick="benchApproveSafe()">Approve all safe</button><button class="btn pri" id="benchRunBtn" onclick="benchRunSelected()">Run</button><button class="btn" id="benchStopBtn" onclick="benchStop()" style="display:none">Stop</button><span id="benchRunStatus" class="muted"></span></div>
 <div class="sp"></div>
 <table><thead><tr><th></th><th>item</th><th>risk</th><th>cwd</th><th>command (click to expand)</th><th>result</th></tr></thead><tbody id="benchItemRows"></tbody></table>
 <div id="benchRepairCards"></div></div>
@@ -3100,7 +3110,7 @@ function benchRenderItems(){
   benchRenderRepairs();
 }
 function benchToggleCheck(id,checked,safe){if(safe){benchChecked[id]=checked}else if(benchApproved[id]){benchChecked[id]=checked}else{benchChecked[id]=false;benchRenderItems()}}
-function benchApproveSafe(){const p=benchPackView();if(!p)return;for(const it of (p.items||[])){const info=(p.item_info||{})[it.id]||{};if(info.safe&&!info.refused_reason){benchChecked[it.id]=true}}benchRenderItems();toast('Approved all read_only/build items')}
+function benchApproveSafe(){if(benchData&&benchData.batch_safe_allowed===false){toast('No sandbox active: approve items one by one.');return}const p=benchPackView();if(!p)return;for(const it of (p.items||[])){const info=(p.item_info||{})[it.id]||{};if(info.safe&&!info.refused_reason){benchChecked[it.id]=true}}benchRenderItems();toast('Approved all read_only/build items')}
 function benchApproveItem(id){const p=benchPackView();if(!p)return;const it=(p.items||[]).find(x=>x.id===id);if(!it)return;if(!confirm('Approve this item to run in the sandbox?\n\ncwd: '+it.cwd+'\ncommand: '+it.command))return;benchApproved[id]=true;benchChecked[id]=true;benchRenderItems()}
 function benchRenderRepairs(){
   const box=el('benchRepairCards');if(!box)return;if(!benchCurrentRun){box.innerHTML='';return}
@@ -3126,8 +3136,9 @@ async function loadBench(){
     sel.innerHTML=(d.packs||[]).map(p=>`<option value="${escAttr(p.id)}">${esc(p.title||p.id)} (${esc(p.source||'user')})</option>`).join('');
     if(prev&&(d.packs||[]).some(p=>p.id===prev))sel.value=prev;else if((d.packs||[]).length)sel.value=d.packs[0].id;
     const sg=el('benchSuggestions');if(sg){const sug=d.suggestions||[];sg.innerHTML=sug.length?sug.map(p=>`<div class="kv"><span><b>${esc(p.title||p.id)}</b> <span class="badge">${esc(p.source)}</span> <span class="muted">${esc(p.id)}</span></span><button class="btn" onclick="benchOpenSuggestion('${escAttr(p.id)}')">Open</button></div>`).join(''):'<span class="muted">No UH-generated suggestions yet.</span>';sg.parentElement.style.display=d.enabled?'':'none'}
-    el('benchStatus').textContent=`bench ${d.enabled?'ON':'OFF'} · ${d.count||0} pack(s) · roots: ${(d.roots||[]).join(', ')||'(none)'}`;
+    el('benchStatus').textContent=`bench ${d.enabled?'ON':'OFF'} · ${d.count||0} pack(s) · sandbox ${d.sandbox_backend||'none'} · roots: ${(d.roots||[]).join(', ')||'(none)'}`;
     if(el('benchRunBtn'))el('benchRunBtn').disabled=!d.enabled;
+    const asb=el('benchApproveSafeBtn');if(asb){const allow=!!d.batch_safe_allowed;asb.disabled=!allow;asb.title=allow?'Approve all read_only/build items':'No sandbox active: approve items one by one.';asb.textContent=allow?'Approve all safe':'Approve all safe (no sandbox)';}
     if(!benchCurrentRun){(benchChecked={});(benchApproved={});}
     selectBenchPack();
   }catch(e){el('benchStatus').textContent='Bench unavailable: '+e.message}

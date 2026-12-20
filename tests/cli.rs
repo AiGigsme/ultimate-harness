@@ -7040,8 +7040,26 @@ fn bench10_cli_import_list_run_approvals_report_history_and_stop() {
             .iter()
             .any(|p| p["id"] == "cli-pack")
     );
-    // Non-TTY with --approve-safe: hello runs, net needs explicit approval -> refused.
+    // R-4: with no sandbox backend, batch --approve-safe refuses safe items.
     let out = env.run(&["bench", "run", "cli-pack", "--approve-safe", "--json"]);
+    assert!(!out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["run"]["items"][0]["status"], "refused");
+    assert!(
+        v["run"]["items"][0]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("no sandbox active")
+    );
+    // Per-item approval works without a sandbox: hello runs, net lacks approval.
+    let out = env.run(&[
+        "bench",
+        "run",
+        "cli-pack",
+        "--approve-item",
+        "hello",
+        "--json",
+    ]);
     assert!(!out.status.success(), "refused item should make run fail");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     let run = &v["run"];
@@ -7050,14 +7068,15 @@ fn bench10_cli_import_list_run_approvals_report_history_and_stop() {
     assert_eq!(run["items"][1]["id"], "net");
     assert_eq!(run["items"][1]["status"], "refused", "{run}");
     assert_eq!(run["items"][2]["status"], "refused");
-    // Selecting only hello passes.
+    // Selecting only hello with its own approval passes.
     let out = env.run(&[
         "bench",
         "run",
         "cli-pack",
         "--item",
         "hello",
-        "--approve-safe",
+        "--approve-item",
+        "hello",
         "--json",
     ]);
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));

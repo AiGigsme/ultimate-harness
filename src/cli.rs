@@ -2145,7 +2145,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         return if p.flag("--help") { 0 } else { 2 };
     }
     let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract bench skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
-    let sub_hints = "stats list show query gaps candidates proposals confirm reject promote link archive sync compact import run report history stop --item --approve-safe --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
+    let sub_hints = "stats list show query gaps candidates proposals confirm reject promote link archive sync compact import run report history stop --item --approve-safe --approve-item --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"{sub_hints}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -3691,6 +3691,7 @@ fn cmd_bench(args: &[String]) -> i32 {
     let mut items: Vec<String> = Vec::new();
     let mut approve_network: Vec<String> = Vec::new();
     let mut approve_writes: Vec<String> = Vec::new();
+    let mut approve_item: Vec<String> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -3716,7 +3717,7 @@ fn cmd_bench(args: &[String]) -> i32 {
                 }
                 i += 2;
             }
-            "--item" | "--approve-network" | "--approve-writes" => {
+            "--item" | "--approve-network" | "--approve-writes" | "--approve-item" => {
                 if i + 1 >= args.len() {
                     ui::err(&format!("option `{a}` requires a value"));
                     return 2;
@@ -3725,7 +3726,8 @@ fn cmd_bench(args: &[String]) -> i32 {
                 match a.as_str() {
                     "--item" => items.push(val),
                     "--approve-network" => approve_network.push(val),
-                    _ => approve_writes.push(val),
+                    "--approve-writes" => approve_writes.push(val),
+                    _ => approve_item.push(val),
                 }
                 i += 2;
             }
@@ -3749,6 +3751,10 @@ fn cmd_bench(args: &[String]) -> i32 {
                 approve_writes.push(other.split_once('=').unwrap().1.to_string());
                 i += 1;
             }
+            other if other.starts_with("--approve-item=") => {
+                approve_item.push(other.split_once('=').unwrap().1.to_string());
+                i += 1;
+            }
             other if other.starts_with('-') && other.len() > 1 => {
                 ui::err(&format!("unknown option `{other}`"));
                 return 2;
@@ -3763,13 +3769,13 @@ fn cmd_bench(args: &[String]) -> i32 {
     let sub = positionals.first().map(|s| s.as_str()).unwrap_or("");
     if sub.is_empty() || (flags.contains("--help") && sub.is_empty()) {
         println!(
-            "USAGE:\n  uh bench import <file|->\n  uh bench list [--json]\n  uh bench run <pack> [--item ID]... [--approve-safe] [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--sandbox MODE] [--json]\n  uh bench report <run-id> [--json]\n  uh bench history [--json]\n  uh bench stop\n\nWorkbench CLI: raw URLs/packs are untrusted input. Nothing runs without approval; --approve-safe covers only read_only/build items, writes/network need their per-item flag (or an interactive prompt). Non-TTY without flags refuses those items. Repairs are code-gated; --approve-repair applies gate-passing repairs, otherwise they wait for a click."
+            "USAGE:\n  uh bench import <file|->\n  uh bench list [--json]\n  uh bench run <pack> [--item ID]... [--approve-safe] [--approve-item ID]... [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--sandbox MODE] [--json]\n  uh bench report <run-id> [--json]\n  uh bench history [--json]\n  uh bench stop\n\nWorkbench CLI: raw URLs/packs are untrusted input. Nothing runs without approval; --approve-safe covers only read_only/build items, writes/network/items need their own flag (or an interactive prompt). With no sandbox backend, batch --approve-safe is disabled (every item needs its own approval) and auto-repair is ignored. Non-TTY without flags refuses unapproved items. Repairs are code-gated; --approve-repair applies gate-passing repairs, otherwise they wait for a click."
         );
         return if flags.contains("--help") { 0 } else { 2 };
     }
     if flags.contains("--help") {
         println!(
-            "USAGE:\n  uh bench import <file|->\n  uh bench list [--json]\n  uh bench run <pack> [--item ID]... [--approve-safe] [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--sandbox MODE] [--json]\n  uh bench report <run-id> [--json]\n  uh bench history [--json]\n  uh bench stop"
+            "USAGE:\n  uh bench import <file|->\n  uh bench list [--json]\n  uh bench run <pack> [--item ID]... [--approve-safe] [--approve-item ID]... [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--sandbox MODE] [--json]\n  uh bench report <run-id> [--json]\n  uh bench history [--json]\n  uh bench stop"
         );
         return 0;
     }
@@ -3898,7 +3904,7 @@ fn cmd_bench(args: &[String]) -> i32 {
         "run" => {
             let Some(pack_id) = positionals.get(1) else {
                 ui::err(
-                    "usage: uh bench run <pack> [--item ID]... [--approve-safe] [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--json]",
+                    "usage: uh bench run <pack> [--item ID]... [--approve-safe] [--approve-item ID]... [--approve-network ID]... [--approve-writes ID]... [--approve-repair] [--json]",
                 );
                 return 2;
             };
@@ -3966,13 +3972,19 @@ fn cmd_bench(args: &[String]) -> i32 {
                     .map(|i| i.id.clone())
                     .collect()
             };
-            for id in approve_network.iter().chain(approve_writes.iter()) {
+            for id in approve_network
+                .iter()
+                .chain(approve_writes.iter())
+                .chain(approve_item.iter())
+            {
                 if !selected.iter().any(|s| s == id) {
                     ui::err(&format!("unknown or unselected bench item `{id}`"));
                     return 1;
                 }
             }
             let mut approvals: crate::bench::run::Approvals = std::collections::BTreeMap::new();
+            let approve_safe_requested = flags.contains("--approve-safe");
+            let mut approve_safe_blocked = false;
             for it in pack
                 .items
                 .iter()
@@ -3984,15 +3996,23 @@ fn cmd_bench(args: &[String]) -> i32 {
                         Err(_) => continue,
                     };
                 let mut approved = false;
-                if flags.contains("--approve-safe")
+                if approve_item.iter().any(|id| id == &it.id) {
+                    approvals.insert(it.id.clone(), vec![class]);
+                    approved = true;
+                }
+                if approve_safe_requested
                     && matches!(
                         class,
                         crate::bench::risk::RiskClass::ReadOnly
                             | crate::bench::risk::RiskClass::Build
                     )
                 {
-                    approvals.insert(it.id.clone(), vec![class]);
-                    approved = true;
+                    if sandbox.backend == SandboxMode::None {
+                        approve_safe_blocked = true;
+                    } else {
+                        approvals.insert(it.id.clone(), vec![class]);
+                        approved = true;
+                    }
                 }
                 if class == crate::bench::risk::RiskClass::Network
                     && approve_network.iter().any(|id| id == &it.id)
@@ -4029,6 +4049,7 @@ fn cmd_bench(args: &[String]) -> i32 {
             } else {
                 Some(user_home.clone())
             };
+            opts.batch_approve_safe_attempted = approve_safe_blocked;
             opts.repair.approve_repairs = flags.contains("--approve-repair");
             if !opts.repair.approve_repairs {
                 use std::io::IsTerminal;

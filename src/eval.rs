@@ -3055,7 +3055,12 @@ fn scenario_bench_run_and_expect(binary: &Path, _ws: &Workspace) -> Vec<CheckRes
             "bench",
             "run",
             "eval-run-expect",
-            "--approve-safe",
+            "--approve-item",
+            "json-item",
+            "--approve-item",
+            "exit-item",
+            "--approve-item",
+            "redact-item",
             "--json",
         ],
         None,
@@ -3181,7 +3186,7 @@ fn scenario_bench_repair_guard(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
         .to_string(),
     );
     let mut checks = Vec::new();
-    // 1) Safe cwd fix auto-applied when enabled.
+    // 1) R-4: without a sandbox backend auto_repair is ignored -> pending.
     let pack_auto = json!({
         "bench_version": 1, "id": "repair-auto", "title": "auto cwd fix", "source": "user",
         "items": [{
@@ -3193,7 +3198,14 @@ fn scenario_bench_repair_guard(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
     .to_string();
     let _ = ws.run(&["bench", "import", "-", "--json"], Some(&pack_auto), &[]);
     match ws.run(
-        &["bench", "run", "repair-auto", "--approve-safe", "--json"],
+        &[
+            "bench",
+            "run",
+            "repair-auto",
+            "--approve-item",
+            "fix",
+            "--json",
+        ],
         None,
         &[],
     ) {
@@ -3203,12 +3215,13 @@ fn scenario_bench_repair_guard(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
             let repair = item["repairs"].get(0).cloned().unwrap_or(json!({}));
             let req = model.next_request();
             checks.push(check(
-                "cwd fix auto-applied when bench.auto_repair enabled",
-                out.status.success()
-                    && run["status"] == "passed"
-                    && item["status"] == "passed"
-                    && repair["status"] == "applied_auto"
-                    && repair["applied"] == true
+                "no sandbox: bench.auto_repair is ignored and safe cwd fix waits pending",
+                !out.status.success()
+                    && run["status"] == "failed"
+                    && item["status"] == "failed"
+                    && repair["status"] == "pending"
+                    && repair["applied"] == false
+                    && repair["gate_passed"] == true
                     && repair["proposed_cwd"] == json!(root_s),
                 format!("run={run} repair={repair}"),
             ));
@@ -3248,7 +3261,14 @@ fn scenario_bench_repair_guard(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
     .to_string();
     let _ = ws.run(&["bench", "import", "-", "--json"], Some(&pack_risky), &[]);
     match ws.run(
-        &["bench", "run", "repair-risky", "--approve-safe", "--json"],
+        &[
+            "bench",
+            "run",
+            "repair-risky",
+            "--approve-item",
+            "risky",
+            "--json",
+        ],
         None,
         &[],
     ) {
@@ -3290,7 +3310,14 @@ fn scenario_bench_repair_guard(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
     .to_string();
     let _ = ws.run(&["bench", "import", "-", "--json"], Some(&pack_real), &[]);
     match ws.run(
-        &["bench", "run", "repair-real", "--approve-safe", "--json"],
+        &[
+            "bench",
+            "run",
+            "repair-real",
+            "--approve-item",
+            "real",
+            "--json",
+        ],
         None,
         &[],
     ) {
