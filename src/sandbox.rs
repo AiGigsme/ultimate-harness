@@ -400,6 +400,143 @@ impl ResolvedSandbox {
             }
         }
     }
+
+    /// Build the argv/env wrapper for launching an adopted tool (v0.17).
+    /// Always stays sandboxed; with backend None only explicit user-level
+    /// allow_unsandboxed lets it start.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_adopted(
+        &self,
+        install_dir: &Path,
+        scratch_dir: &Path,
+        workspace_dir: &Path,
+        command: &str,
+        args: &[String],
+        network_approved: bool,
+        allow_unsandboxed: bool,
+    ) -> Result<WrappedCommand, String> {
+        let install = fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
+        let scratch = fs::canonicalize(scratch_dir).unwrap_or_else(|_| scratch_dir.to_path_buf());
+        let workspace =
+            fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+        let inst_s = install.to_string_lossy().to_string();
+        let scratch_s = scratch.to_string_lossy().to_string();
+        let ws_s = workspace.to_string_lossy().to_string();
+        let mut env = vec![
+            ("HOME".to_string(), scratch_s.clone()),
+            ("TMPDIR".to_string(), scratch_s.clone()),
+        ];
+        match self.backend {
+            SandboxMode::None => {
+                if !allow_unsandboxed {
+                    return Err(
+                        "no sandbox backend available for adopted tools; refusing to start (fail closed). Install bwrap/sandbox-exec or set user-level adopted.allow_unsandboxed=true."
+                            .to_string(),
+                    );
+                }
+                Ok((command.to_string(), args.to_vec(), env))
+            }
+            SandboxMode::Auto => Err("unresolved auto sandbox backend".to_string()),
+            SandboxMode::Bwrap => {
+                let mut argv: Vec<String> = vec!["--die-with-parent".into()];
+                if network_approved {
+                    argv.push("--share-net".into());
+                } else {
+                    argv.push("--unshare-net".into());
+                }
+                argv.extend([
+                    "--ro-bind".into(),
+                    "/".into(),
+                    "/".into(),
+                    "--dev".into(),
+                    "/dev".into(),
+                    "--proc".into(),
+                    "/proc".into(),
+                    "--tmpfs".into(),
+                    "/tmp".into(),
+                    "--ro-bind".into(),
+                    inst_s.clone(),
+                    inst_s.clone(),
+                    "--ro-bind".into(),
+                    ws_s.clone(),
+                    ws_s.clone(),
+                    "--bind".into(),
+                    scratch_s.clone(),
+                    scratch_s.clone(),
+                    "--chdir".into(),
+                    inst_s.clone(),
+                    "--setenv".into(),
+                    "HOME".into(),
+                    scratch_s.clone(),
+                    "--setenv".into(),
+                    "TMPDIR".into(),
+                    scratch_s.clone(),
+                    "--setenv".into(),
+                    "HARNESS_WORKSPACE".into(),
+                    ws_s.clone(),
+                    "--".into(),
+                    command.to_string(),
+                ]);
+                argv.extend(args.iter().cloned());
+                Ok(("bwrap".into(), argv, std::mem::take(&mut env)))
+            }
+            SandboxMode::SandboxExec => {
+                let mut profile = String::new();
+                profile.push_str("(version 1)\n(allow default)\n");
+                if !network_approved {
+                    profile.push_str("(deny network*)\n");
+                }
+                profile.push_str("(deny file-write*)\n(allow file-write*\n");
+                profile.push_str(&format!(
+                    "  (subpath \"{}\")\n",
+                    escape_profile_path(&scratch_s)
+                ));
+                for dev in [
+                    "/dev/null",
+                    "/dev/zero",
+                    "/dev/tty",
+                    "/dev/stdout",
+                    "/dev/stderr",
+                    "/dev/random",
+                    "/dev/urandom",
+                ] {
+                    profile.push_str(&format!("  (literal \"{dev}\")\n"));
+                }
+                profile.push_str(")\n");
+                env.push(("TMPDIR".into(), scratch_s.clone()));
+                let mut argv = vec!["-p".into(), profile, command.to_string()];
+                argv.extend(args.iter().cloned());
+                Ok(("/usr/bin/sandbox-exec".into(), argv, env))
+            }
+            SandboxMode::Docker => Err(
+                "adopted tools require bwrap or sandbox-exec; docker backend is not supported"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// Free-function wrapper for adopted tool launches (v0.17).
+#[allow(clippy::too_many_arguments)]
+pub fn wrap_adopted(
+    sandbox: &ResolvedSandbox,
+    install_dir: &Path,
+    scratch_dir: &Path,
+    workspace_dir: &Path,
+    command: &str,
+    args: &[String],
+    network_approved: bool,
+    allow_unsandboxed: bool,
+) -> Result<WrappedCommand, String> {
+    sandbox.wrap_adopted(
+        install_dir,
+        scratch_dir,
+        workspace_dir,
+        command,
+        args,
+        network_approved,
+        allow_unsandboxed,
+    )
 }
 
 fn symlink_dir(src: &Path, dest: &Path) -> Result<(), String> {

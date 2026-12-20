@@ -44,6 +44,10 @@ pub struct McpTool {
     pub tool_name: String,
     pub description: String,
     pub input_schema: Value,
+    /// For cli-kind adopted tools: the registry slug (handled without a
+    /// persistent MCP server process).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_cli: Option<String>,
 }
 
 fn sanitize(s: &str) -> String {
@@ -122,12 +126,39 @@ impl McpClient {
             cmd.env_remove(key);
         }
         cmd.envs(env);
-        let mut child = cmd
+        let child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("spawn MCP server `{server}` ({command}): {e}"))?;
+        Self::finish_start(server, child)
+    }
+
+    /// Start a server from an already sandbox-wrapped argv/env (adopted tools).
+    pub fn start_program(
+        server: &str,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+    ) -> Result<(Self, Vec<McpTool>), String> {
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(cwd);
+        crate::exec::strip_secret_env(&mut cmd);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn adopted MCP server `{server}` ({program}): {e}"))?;
+        Self::finish_start(server, child)
+    }
+
+    fn finish_start(server: &str, mut child: Child) -> Result<(Self, Vec<McpTool>), String> {
         let stdin = child.stdin.take().ok_or("MCP server missing stdin")?;
         let stdout = child.stdout.take().ok_or("MCP server missing stdout")?;
         let mut client = Self {
@@ -174,6 +205,7 @@ impl McpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                adopted_cli: None,
             });
         }
         Ok((client, tools))
@@ -287,6 +319,82 @@ pub fn start_registry(paths: &HarnessPaths) -> Result<McpRegistry, String> {
         clients.push(client);
         tools.extend(server_tools);
     }
+    // v0.17: load adopted probe/adopted servers in trusted workspaces.
+    let trusted = crate::config::is_trusted(&paths.root);
+    if trusted {
+        let (eff, _) = paths.load_config().effective_for_trust(trusted);
+        let home = crate::util::harness_home();
+        if let Ok(entries) = crate::adopted::load_registry_at(&home) {
+            for entry in entries {
+                if !matches!(entry.status.as_str(), "probation" | "adopted") {
+                    continue;
+                }
+                if eff.adopted.disabled.iter().any(|d| d == &entry.slug) {
+                    continue;
+                }
+                if entry.manifest.kind == "cli" {
+                    tools.push(McpTool {
+                        exposed_name: crate::adopted::adopted_cli_tool_name(&entry.slug),
+                        server: format!("adopted_{}", entry.slug),
+                        tool_name: "run".to_string(),
+                        description: entry.manifest.description.clone(),
+                        input_schema: json!({
+                            "type": "object",
+                            "properties": {"args": {"type": "array", "items": {"type": "string"}}}
+                        }),
+                        adopted_cli: Some(entry.slug.clone()),
+                    });
+                    continue;
+                }
+                let server = format!("adopted_{}", entry.slug);
+                match crate::adopted::prepare_adopted_launch(
+                    &entry,
+                    &eff.sandbox,
+                    &paths.root,
+                    &home,
+                    &[],
+                ) {
+                    Ok(launch) => {
+                        match McpClient::start_program(
+                            &server,
+                            &launch.program,
+                            &launch.args,
+                            &launch.env,
+                            &launch.cwd,
+                        ) {
+                            Ok((client, mut st)) => {
+                                for t in &mut st {
+                                    t.exposed_name = crate::adopted::adopted_exposed_name(
+                                        &entry.slug,
+                                        &t.tool_name,
+                                    );
+                                }
+                                clients.push(client);
+                                tools.extend(st);
+                            }
+                            Err(e) => {
+                                crate::adopted::log_adopted_event(
+                                    paths,
+                                    json!({"type": "adopted_refused", "slug": entry.slug, "detail": e}),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let typ = if e.contains("tampered") {
+                            "adopted_tamper"
+                        } else {
+                            "adopted_refused"
+                        };
+                        crate::adopted::log_adopted_event(
+                            paths,
+                            json!({"type": typ, "slug": entry.slug, "detail": e}),
+                        );
+                    }
+                }
+            }
+        }
+    }
     let mut defs = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for t in &tools {
@@ -300,7 +408,11 @@ pub fn start_registry(paths: &HarnessPaths) -> Result<McpRegistry, String> {
             name: t.exposed_name.clone(),
             description: format!(
                 "[{}] {}{}",
-                t.server,
+                if t.server.starts_with("adopted_") {
+                    "adopted".to_string()
+                } else {
+                    t.server.clone()
+                },
                 if t.description.is_empty() {
                     t.tool_name.clone()
                 } else {

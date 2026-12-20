@@ -238,6 +238,17 @@ impl Default for PromotionConfig {
     }
 }
 
+/// Adopted tool configuration (v0.17); trust-gated.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AdoptedConfig {
+    /// Trusted workspace opt-out list of adopted tool slugs.
+    pub disabled: Vec<String>,
+    /// Only honored from user-level harness_home/config.json (project config
+    /// value is always ignored).
+    pub allow_unsandboxed: bool,
+}
+
 /// Workbench bench configuration (v0.16); trust-gated.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -363,6 +374,9 @@ pub struct Config {
     /// Workbench bench settings (v0.16); trust-gated.
     #[serde(default)]
     pub bench: BenchConfig,
+    /// Adopted tool settings (v0.17); trust-gated.
+    #[serde(default)]
+    pub adopted: AdoptedConfig,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -398,6 +412,7 @@ impl Default for Config {
             mind: MindConfig::default(),
             constructor: ConstructorConfig::default(),
             bench: BenchConfig::default(),
+            adopted: AdoptedConfig::default(),
         }
     }
 }
@@ -469,6 +484,9 @@ impl Config {
         self.mind.attractor.max_degree = self.mind.attractor.max_degree.clamp(1, 1000);
         self.constructor.worker_max_steps = self.constructor.worker_max_steps.clamp(5, 100);
         self.bench.max_repairs = self.bench.max_repairs.clamp(0, 10);
+        self.adopted.disabled.retain(|s| !s.trim().is_empty());
+        self.adopted.disabled.sort();
+        self.adopted.disabled.dedup();
         self
     }
 
@@ -482,10 +500,18 @@ impl Config {
     /// take precedence because the user supplies them.
     pub fn effective_for_trust(self, trusted: bool) -> (Self, Vec<String>) {
         let mut cfg = self.normalized();
-        if trusted {
-            return (cfg, Vec::new());
-        }
         let mut warnings = Vec::new();
+        // Project config can never enable unsandboxed adopted tools.
+        if cfg.adopted.allow_unsandboxed {
+            warnings.push(
+                "Ignoring project adopted.allow_unsandboxed; only user-level config (harness_home/config.json) may opt in."
+                    .to_string(),
+            );
+        }
+        cfg.adopted.allow_unsandboxed = false;
+        if trusted {
+            return (cfg, warnings);
+        }
         let wanted_url = cfg.base_url.trim().trim_end_matches('/').to_string();
         let wanted_model = cfg.model.trim().to_string();
         let wanted_provider = cfg.provider.trim().to_string();
@@ -557,6 +583,13 @@ impl Config {
                     .to_string(),
             );
         }
+        let adopted_default = AdoptedConfig::default();
+        if cfg.adopted != adopted_default {
+            warnings.push(
+                "Ignoring untrusted project adopted config; using default adopted settings."
+                    .to_string(),
+            );
+        }
         let defaults = Config::default();
         cfg.provider.clear();
         cfg.model.clear();
@@ -577,6 +610,7 @@ impl Config {
         cfg.mind = mind_default;
         cfg.constructor = constructor_default;
         cfg.bench = bench_default;
+        cfg.adopted = adopted_default;
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),
             "auto" | "yes" | "allow" | "yolo"

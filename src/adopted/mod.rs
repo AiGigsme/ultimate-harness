@@ -1,6 +1,7 @@
 //! Adopted tools lifecycle (v0.17): manifest validation, snapshot registry,
 //! sandboxed launch, evidence, decisions, and probation/adopt/retire flows.
 
+use crate::config::HarnessPaths;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -112,8 +113,13 @@ pub fn validate_manifest(manifest: &ToolManifest, project_dir: &Path) -> Result<
             "command `{cmd}` is forbidden (sh/bash/zsh/env/sudo cannot launch adopted tools)"
         ));
     }
+    if Path::new(cmd).is_absolute() {
+        return Err(
+            "command must be a runtime name or relative path inside the project".to_string(),
+        );
+    }
     if manifest.kind == "cli" {
-        if is_runtime(cmd) || Path::new(cmd).is_absolute() || has_parent_escape(cmd) {
+        if is_runtime(cmd) || has_parent_escape(cmd) {
             return Err("cli kind command must be a relative path inside the project".to_string());
         }
         let target = project_canon.join(cmd);
@@ -125,15 +131,10 @@ pub fn validate_manifest(manifest: &ToolManifest, project_dir: &Path) -> Result<
             ));
         }
     } else if !is_runtime(cmd) {
-        let raw = Path::new(cmd);
-        let target = if raw.is_absolute() {
-            raw.to_path_buf()
-        } else {
-            if has_parent_escape(cmd) {
-                return Err(format!("command `{cmd}` escapes the project"));
-            }
-            project_canon.join(raw)
-        };
+        if has_parent_escape(cmd) {
+            return Err(format!("command `{cmd}` escapes the project"));
+        }
+        let target = project_canon.join(cmd);
         let canon = fs::canonicalize(&target)
             .map_err(|e| format!("command `{cmd}` does not resolve inside project: {e}"))?;
         if !canon.starts_with(&project_canon) || !canon.is_file() {
@@ -195,6 +196,7 @@ pub fn load_manifest(project_dir: &Path) -> Result<ToolManifest, String> {
 pub fn cli_dispatch(args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("check-manifest") => cli_check_manifest(&args[1..]),
+        Some("smoke") => cli_smoke(&args[1..]),
         Some("--help") | Some("-h") | None => {
             println!(
                 "USAGE: uh adopted check-manifest <dir> [--json]\n\nAdopted tool lifecycle commands (see `uh adopted --help` in v0.17)."
@@ -675,6 +677,370 @@ pub fn verify_snapshot(entry: &RegistryEntry) -> Result<(), String> {
     Ok(())
 }
 
+pub fn allow_unsandboxed_at(home: &Path) -> bool {
+    if std::env::var("HARNESS_ADOPTED_ALLOW_UNSANDBOXED")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        return true;
+    }
+    fs::read_to_string(home.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.pointer("/adopted/allow_unsandboxed")
+                .and_then(|b| b.as_bool())
+        })
+        .unwrap_or(false)
+}
+
+pub fn adopted_exposed_name(slug: &str, tool: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let mut name = format!("adopted_{}_{}", clean(slug), clean(tool));
+    if name.len() > 64 {
+        name.truncate(64);
+    }
+    name
+}
+
+pub fn adopted_cli_tool_name(slug: &str) -> String {
+    adopted_exposed_name(slug, "run")
+}
+
+pub fn log_adopted_event(paths: &HarnessPaths, event: serde_json::Value) {
+    let _ = crate::memory::log_event(paths, "adopted", event);
+}
+
+pub fn tamper_events_in_workspace(paths: &HarnessPaths) -> usize {
+    let mut count = 0usize;
+    if let Ok(rd) = fs::read_dir(&paths.sessions) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&p) {
+                for line in text.lines() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("adopted_tamper") {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+#[derive(Clone, Debug)]
+pub struct AdoptedLaunch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+}
+
+/// Verify the snapshot and build the sandboxed argv/env for an adopted tool.
+/// Fail closed when no sandbox backend is available unless the user-level
+/// opt-in is set.
+pub fn prepare_adopted_launch(
+    entry: &RegistryEntry,
+    policy: &crate::sandbox::SandboxPolicy,
+    workspace: &Path,
+    home: &Path,
+    extra_args: &[String],
+) -> Result<AdoptedLaunch, String> {
+    verify_snapshot(entry)?;
+    let install = PathBuf::from(&entry.install_dir);
+    let scratch = adopted_dir_at(home).join(&entry.slug).join("scratch");
+    private_dir(&scratch)?;
+    let network = entry.manifest.needs.network && entry.network_approved;
+    let sandbox = crate::sandbox::ResolvedSandbox::resolve(policy, None, Some(network), workspace)?;
+    let allow = allow_unsandboxed_at(home);
+    let cmd = entry.manifest.command.trim();
+    let resolved_cmd = if matches!(cmd, "node" | "python3" | "deno" | "bun") {
+        cmd.to_string()
+    } else {
+        install.join(cmd).to_string_lossy().to_string()
+    };
+    let mut inner_args = entry.manifest.args.clone();
+    inner_args.extend(extra_args.iter().cloned());
+    let (program, args, env) = crate::sandbox::wrap_adopted(
+        &sandbox,
+        &install,
+        &scratch,
+        workspace,
+        &resolved_cmd,
+        &inner_args,
+        network,
+        allow,
+    )?;
+    Ok(AdoptedLaunch {
+        program,
+        args,
+        env,
+        cwd: install,
+    })
+}
+
+fn run_launch(launch: &AdoptedLaunch, timeout_secs: u64) -> Result<crate::exec::CmdOutput, String> {
+    use std::process::{Command, Stdio};
+    let start = std::time::Instant::now();
+    let mut cmd = Command::new(&launch.program);
+    cmd.args(&launch.args)
+        .current_dir(&launch.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::exec::strip_secret_env(&mut cmd);
+    for (k, v) in &launch.env {
+        cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn adopted tool: {e}"))?;
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = child.wait_with_output().map_err(|e| e.to_string())?;
+                let _ = status;
+                return Ok(crate::exec::CmdOutput {
+                    exit_code: status.code(),
+                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                    timed_out: false,
+                    duration_ms: start.elapsed().as_millis(),
+                });
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(crate::exec::CmdOutput {
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: "adopted tool timed out".to_string(),
+                        timed_out: true,
+                        duration_ms: start.elapsed().as_millis(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("wait adopted tool: {e}")),
+        }
+    }
+}
+
+/// `uh adopted smoke <slug>`: launch the frozen snapshot under the sandbox,
+/// perform MCP initialize + tools/list (or `--help` for cli kind), and return
+/// the exposed tools.
+pub fn smoke_at(home: &Path, workspace_root: &Path, slug: &str) -> Result<Vec<String>, String> {
+    let entries = load_registry_at(home)?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
+    if !matches!(entry.status.as_str(), "probation" | "adopted") {
+        return Err(format!(
+            "adopted tool `{slug}` is {} (not active)",
+            entry.status
+        ));
+    }
+    let paths = HarnessPaths::new(workspace_root);
+    if let Err(e) = verify_snapshot(&entry) {
+        log_adopted_event(
+            &paths,
+            serde_json::json!({"type": "adopted_tamper", "slug": slug, "detail": e}),
+        );
+        return Err(e);
+    }
+    let trusted = crate::config::is_trusted_at(home, &paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    let launch = match prepare_adopted_launch(&entry, &cfg.sandbox, &paths.root, home, &[]) {
+        Ok(l) => l,
+        Err(e) => {
+            log_adopted_event(
+                &paths,
+                serde_json::json!({"type": "adopted_refused", "slug": slug, "detail": e}),
+            );
+            return Err(e);
+        }
+    };
+    if entry.manifest.kind == "cli" {
+        let help_launch = prepare_adopted_launch(
+            &entry,
+            &cfg.sandbox,
+            &paths.root,
+            home,
+            &["--help".to_string()],
+        )?;
+        let out = run_launch(&help_launch, 60)?;
+        if out.timed_out {
+            return Err("adopted cli --help timed out".to_string());
+        }
+        Ok(vec![adopted_cli_tool_name(&entry.slug)])
+    } else {
+        let server = format!("adopted_{}", entry.slug);
+        let (_client, tools) = crate::mcp_client::McpClient::start_program(
+            &server,
+            &launch.program,
+            &launch.args,
+            &launch.env,
+            &launch.cwd,
+        )?;
+        Ok(tools
+            .into_iter()
+            .map(|t| adopted_exposed_name(&entry.slug, &t.tool_name))
+            .collect())
+    }
+}
+
+pub fn cli_smoke(args: &[String]) -> i32 {
+    let mut json_out = false;
+    let mut workspace: Option<String> = None;
+    let mut slug: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "USAGE: uh adopted smoke <slug> [--json] [--workspace PATH]\n\nLaunch the frozen sandboxed snapshot, perform MCP initialize + tools/list (or --help for cli kind), print the tools, and exit."
+                );
+                return 0;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--workspace" | "-C" => {
+                if i + 1 >= args.len() {
+                    crate::ui::err("--workspace requires a value");
+                    return 2;
+                }
+                workspace = Some(args[i + 1].clone());
+                i += 2;
+            }
+            a if a.starts_with('-') => {
+                crate::ui::err(&format!("unknown option `{a}`"));
+                return 2;
+            }
+            other => {
+                if slug.is_none() {
+                    slug = Some(other.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+    let Some(slug) = slug else {
+        crate::ui::err("usage: uh adopted smoke <slug>");
+        return 2;
+    };
+    let root = match crate::util::workspace_root(workspace.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::ui::err(&e);
+            return 1;
+        }
+    };
+    let home = crate::util::harness_home();
+    match smoke_at(&home, &root, &slug) {
+        Ok(tools) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"ok": true, "slug": slug, "tools": tools})
+                    )
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                crate::ui::ok(&format!(
+                    "Adopted tool `{slug}` smoke OK: {} tool(s)",
+                    tools.len()
+                ));
+                for t in tools {
+                    println!("- {t}");
+                }
+            }
+            0
+        }
+        Err(e) => {
+            crate::ui::err(&e);
+            1
+        }
+    }
+}
+
+/// Run a cli-kind adopted tool with argv (never a shell) and return neutralized,
+/// size-capped output for the model.
+pub fn run_cli_tool_at(
+    home: &Path,
+    workspace_root: &Path,
+    slug: &str,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    let entries = load_registry_at(home)?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
+    if !matches!(entry.status.as_str(), "probation" | "adopted") {
+        return Err(format!("adopted tool `{slug}` is not active"));
+    }
+    let paths = HarnessPaths::new(workspace_root);
+    if let Err(e) = verify_snapshot(&entry) {
+        log_adopted_event(
+            &paths,
+            serde_json::json!({"type": "adopted_tamper", "slug": slug, "detail": e}),
+        );
+        return Err(e);
+    }
+    let mut extra: Vec<String> = Vec::new();
+    if let Some(arr) = args.get("args").and_then(|v| v.as_array()) {
+        for v in arr {
+            let Some(s) = v.as_str() else {
+                return Err("adopted cli tool args must be strings".to_string());
+            };
+            extra.push(s.to_string());
+        }
+    }
+    let trusted = crate::config::is_trusted_at(home, &paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    let launch = prepare_adopted_launch(&entry, &cfg.sandbox, &paths.root, home, &extra)?;
+    let out = run_launch(&launch, 60)?;
+    if out.timed_out {
+        return Err(format!("adopted cli `{slug}` timed out after 60s"));
+    }
+    if out.exit_code != Some(0) {
+        return Err(format!(
+            "adopted cli `{slug}` failed: {} — {}",
+            out.summary_line(),
+            crate::util::truncate_chars(out.combined().trim(), 2000)
+        ));
+    }
+    let text = crate::mind::neutralize_for_prompt(&out.combined());
+    Ok(crate::util::truncate_chars(text.trim_end(), 12_000))
+}
+
 #[cfg(test)]
 mod manifest_tests {
     use super::*;
@@ -1016,5 +1382,266 @@ mod registry_tests {
         assert_eq!(loaded.len(), 6);
         fs::write(registry_path_at(&home), "{not json").unwrap();
         assert!(load_registry_at(&home).is_err());
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use crate::config::{AdoptedConfig, Config, HarnessPaths};
+    use crate::sandbox::{ResolvedSandbox, SandboxMode, SandboxPolicy};
+
+    fn fixture_project(tmp: &Path) -> PathBuf {
+        let root = tmp.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("server.py"),
+            r#"import sys, json
+for line in sys.stdin:
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc":"2.0","id":req.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc":"2.0","id":req.get("id"),"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}
+    else:
+        continue
+    print(json.dumps(resp), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("uh-tool.json"),
+            serde_json::json!({
+                "manifest_version": 1,
+                "name": "pdf-text",
+                "kind": "mcp_stdio",
+                "command": "python3",
+                "args": ["server.py"],
+                "needs": {"network": false},
+                "test_command": "true",
+                "description": "Fixture adopted MCP server"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        root
+    }
+
+    fn make_entry(home: &Path, project: &Path, slug: &str) -> RegistryEntry {
+        let manifest = load_manifest(project).unwrap();
+        let info = install_snapshot_at(home, slug, project).unwrap();
+        let entry = RegistryEntry {
+            slug: slug.into(),
+            candidate_id: "n_cand".into(),
+            gap_ids: vec!["g1".into()],
+            status: "probation".into(),
+            tree_sha: info.tree_sha,
+            install_dir: info.install_dir.to_string_lossy().to_string(),
+            manifest,
+            network_approved: false,
+            started_at: "2026-12-20T00:00:00Z".into(),
+            decided_at: String::new(),
+            decision_reason: String::new(),
+            extended: false,
+        };
+        save_registry_at(home, std::slice::from_ref(&entry)).unwrap();
+        entry
+    }
+
+    #[test]
+    fn smoke_fails_closed_without_sandbox_and_tamper_is_refused_logged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let workspace = tmp.path().join("ws");
+        fs::create_dir_all(workspace.join(".harness")).unwrap();
+        let ws_canon = fs::canonicalize(&workspace).unwrap();
+        fs::write(
+            workspace.join(".harness/config.json"),
+            serde_json::json!({"version":1,"sandbox":{"mode":"none"}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join("trust.json"),
+            serde_json::json!({"trusted":[ws_canon],"profiles":{}}).to_string(),
+        )
+        .unwrap();
+        let project = fixture_project(tmp.path());
+        let entry = make_entry(&home, &project, "pdf-text");
+        let err = smoke_at(&home, &workspace, "pdf-text").unwrap_err();
+        assert!(
+            err.contains("no sandbox backend") && err.contains("allow_unsandboxed"),
+            "{err}"
+        );
+        fs::write(
+            home.join("config.json"),
+            serde_json::json!({"adopted":{"allow_unsandboxed":true}}).to_string(),
+        )
+        .unwrap();
+        let tools = smoke_at(&home, &workspace, "pdf-text").unwrap();
+        assert_eq!(tools, vec!["adopted_pdf-text_echo".to_string()]);
+        let snap = PathBuf::from(&entry.install_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut stack = vec![snap.clone()];
+            while let Some(d) = stack.pop() {
+                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o755));
+                if let Ok(rd) = fs::read_dir(&d) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        let md = fs::symlink_metadata(&p).unwrap();
+                        if md.is_dir() {
+                            stack.push(p);
+                        } else if !md.file_type().is_symlink() {
+                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+                        }
+                    }
+                }
+            }
+        }
+        fs::write(snap.join("server.py"), "print('evil')\n").unwrap();
+        let err = smoke_at(&home, &workspace, "pdf-text").unwrap_err();
+        assert!(err.contains("tampered"), "{err}");
+        let paths = HarnessPaths::new(&workspace);
+        assert!(tamper_events_in_workspace(&paths) >= 1);
+        let log = fs::read_to_string(paths.sessions.join("adopted.jsonl")).unwrap_or_default();
+        assert!(log.contains("adopted_tamper"), "{log}");
+    }
+
+    #[test]
+    fn wrapper_rules_and_project_config_allow_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let install = root.join("install");
+        let scratch = root.join("scratch");
+        let ws = root.join("ws");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        assert_eq!(
+            adopted_exposed_name("pdf-text", "read"),
+            "adopted_pdf-text_read"
+        );
+        assert_eq!(adopted_cli_tool_name("pdf-text"), "adopted_pdf-text_run");
+        let policy = SandboxPolicy::default();
+        let none = ResolvedSandbox::resolve(&policy, Some(SandboxMode::None), None, &root).unwrap();
+        let err = crate::sandbox::wrap_adopted(
+            &none,
+            &install,
+            &scratch,
+            &ws,
+            "python3",
+            &["server.py".into()],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("no sandbox backend") && err.contains("allow_unsandboxed"));
+        let (prog, args, env) = crate::sandbox::wrap_adopted(
+            &none,
+            &install,
+            &scratch,
+            &ws,
+            "python3",
+            &["server.py".into()],
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(prog, "python3");
+        assert_eq!(args, vec!["server.py"]);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "HOME" && v == &scratch.to_string_lossy())
+        );
+        let bw = ResolvedSandbox::resolve(&policy, Some(SandboxMode::Bwrap), None, &root);
+        if let Ok(bw) = bw {
+            let (prog, args, _) = crate::sandbox::wrap_adopted(
+                &bw,
+                &install,
+                &scratch,
+                &ws,
+                "python3",
+                &["server.py".into()],
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(prog, "bwrap");
+            let joined = args.join(" ");
+            for needle in [
+                "--die-with-parent",
+                "--unshare-net",
+                &format!("--ro-bind {} {}", install.display(), install.display()),
+                &format!("--bind {} {}", scratch.display(), scratch.display()),
+                &format!("--ro-bind {} {}", ws.display(), ws.display()),
+                &format!("--chdir {}", install.display()),
+                &format!("--setenv HOME {}", scratch.display()),
+            ] {
+                assert!(joined.contains(needle), "missing {needle}: {joined}");
+            }
+            let (_, args2, _) = crate::sandbox::wrap_adopted(
+                &bw,
+                &install,
+                &scratch,
+                &ws,
+                "python3",
+                &[],
+                true,
+                false,
+            )
+            .unwrap();
+            assert!(args2.iter().any(|a| a == "--share-net"));
+            assert!(!args2.iter().any(|a| a == "--unshare-net"));
+        }
+        let se = ResolvedSandbox::resolve(&policy, Some(SandboxMode::SandboxExec), None, &root);
+        if let Ok(se) = se {
+            let (prog, args, _) = crate::sandbox::wrap_adopted(
+                &se,
+                &install,
+                &scratch,
+                &ws,
+                "python3",
+                &["server.py".into()],
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(prog, "/usr/bin/sandbox-exec");
+            let profile = &args[1];
+            assert!(profile.contains("(deny file-write*)"));
+            assert!(profile.contains(&format!("(subpath \"{}\")", scratch.display())));
+            assert!(profile.contains("(deny network*)"));
+            let (_, args2, _) = crate::sandbox::wrap_adopted(
+                &se,
+                &install,
+                &scratch,
+                &ws,
+                "python3",
+                &[],
+                true,
+                false,
+            )
+            .unwrap();
+            assert!(!args2[1].contains("(deny network*)"));
+        }
+        let raw = Config {
+            adopted: AdoptedConfig {
+                disabled: vec!["pdf-text".into()],
+                allow_unsandboxed: true,
+            },
+            ..Default::default()
+        };
+        let (eff, warnings) = raw.clone().effective_for_trust(true);
+        assert!(!eff.adopted.allow_unsandboxed);
+        assert_eq!(eff.adopted.disabled, vec!["pdf-text".to_string()]);
+        assert!(warnings.iter().any(|w| w.contains("allow_unsandboxed")));
+        let (untrusted, _) = raw.effective_for_trust(false);
+        assert_eq!(untrusted.adopted, AdoptedConfig::default());
     }
 }

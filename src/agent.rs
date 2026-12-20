@@ -1512,6 +1512,20 @@ impl AgentSession {
                 ));
             }
         }
+        if let Some(slug) = &meta.adopted_cli {
+            let home = crate::util::harness_home();
+            return match crate::adopted::run_cli_tool_at(&home, &self.paths.root, slug, args) {
+                Ok(text) => tools::ToolResult::ok(format!(
+                    "[adopted {}:run]\n{}",
+                    slug,
+                    crate::mind::neutralize_for_prompt(&text)
+                )),
+                Err(e) => tools::ToolResult::err(format!(
+                    "adopted cli `{slug}` error: {}",
+                    crate::mind::neutralize_for_prompt(&e)
+                )),
+            };
+        }
         let Some(client) = self
             .mcp
             .clients
@@ -1520,12 +1534,22 @@ impl AgentSession {
         else {
             return tools::ToolResult::err(format!("MCP server `{}` is not running", meta.server));
         };
+        let adopted = meta.server.starts_with("adopted_");
         match client.call_tool(&meta.tool_name, args) {
-            Ok(text) => tools::ToolResult::ok(format!(
-                "[mcp {}:{}]
-{}",
-                meta.server, meta.tool_name, text
-            )),
+            Ok(text) => {
+                let text = if adopted {
+                    crate::util::truncate_chars(&crate::mind::neutralize_for_prompt(&text), 12_000)
+                } else {
+                    text
+                };
+                tools::ToolResult::ok(format!(
+                    "[{} {}:{}]\n{}",
+                    if adopted { "adopted" } else { "mcp" },
+                    meta.server,
+                    meta.tool_name,
+                    text
+                ))
+            }
             Err(e) => tools::ToolResult::err(e),
         }
     }
