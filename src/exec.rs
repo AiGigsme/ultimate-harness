@@ -25,6 +25,8 @@ pub const SECRET_ENV_VARS: &[&str] = &[
     "TOGETHER_API_KEY",
     "FIREWORKS_API_KEY",
     "GEMINI_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
 ];
 
 /// Strip harness/provider credentials from a child command's environment.

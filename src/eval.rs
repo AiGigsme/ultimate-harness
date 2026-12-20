@@ -415,6 +415,26 @@ fn scenarios() -> Vec<ScenarioDef> {
             description: "W-0 promotion goal flattens/fences sheet injection and appends the real constraints block once at the end",
             run: scenario_promote_goal_fenced,
         },
+        ScenarioDef {
+            name: "lifecycle-start-guards",
+            description: "probation start enforces Proposed/build_eligible/built/manifest/network guards, snapshots, runs entry pack, rolls back failures, marks gaps satisfied",
+            run: scenario_lifecycle_start_guards,
+        },
+        ScenarioDef {
+            name: "lifecycle-adopt",
+            description: "evidence + weekly suggestions; Adopt preview waits for click; click creates capability/Supersedes/archived gaps; auto_promote only for offline manifests",
+            run: scenario_lifecycle_adopt,
+        },
+        ScenarioDef {
+            name: "lifecycle-retire-restores-demand",
+            description: "Retire auto-applies, moves snapshot to _retired, restores/bumps gap demand; Extend once then retire on expired window; purge removes snapshot",
+            run: scenario_lifecycle_retire_restores_demand,
+        },
+        ScenarioDef {
+            name: "adopted-sandbox-and-tamper",
+            description: "adopted launches fail closed without sandbox (project allow ignored), user allow strips keys/HOME scratch, native sandbox when available, snapshot tamper refuses+logs",
+            run: scenario_adopted_sandbox_and_tamper,
+        },
     ]
 }
 
@@ -3725,6 +3745,1038 @@ fn scenario_promote_goal_fenced(binary: &Path, _ws: &Workspace) -> Vec<CheckResu
     checks
 }
 
+// ---- v0.17 Lifecycle eval scenarios ----
+
+fn eval_run(ws: &Workspace, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    ws.run(args, None, envs)
+        .unwrap_or_else(|e| panic!("spawn uh {:?}: {e}", args))
+}
+
+fn eval_trust(ws: &Workspace) {
+    let _ = fs::create_dir_all(&ws.home);
+    let _ = fs::write(
+        ws.home.join("trust.json"),
+        json!({"trusted": [ws.root], "profiles": {}}).to_string(),
+    );
+}
+
+fn eval_write_config(
+    ws: &Workspace,
+    auto_promote: bool,
+    sandbox_mode: &str,
+    project_allow_unsandboxed: bool,
+) {
+    let mut cfg = json!({
+        "version": 1,
+        "sandbox": {"mode": sandbox_mode},
+        "bench": {"enabled": true},
+        "mind": {"promotion": {"auto_promote": auto_promote, "probation_sessions": 10}},
+        "lifecycle": {
+            "probation_sessions": 1,
+            "min_calls": 1,
+            "adopt_success": 0.5,
+            "retire_success": 0.5,
+            "max_days": 30,
+            "max_recurrences": 1
+        }
+    });
+    if project_allow_unsandboxed {
+        cfg["adopted"] = json!({"allow_unsandboxed": true});
+    }
+    ws.write(".harness/config.json", &cfg.to_string());
+}
+
+fn eval_set_user_allow(ws: &Workspace, allow: bool) {
+    let _ = fs::create_dir_all(&ws.home);
+    let _ = fs::write(
+        ws.home.join("config.json"),
+        json!({"adopted": {"allow_unsandboxed": allow}}).to_string(),
+    );
+}
+
+fn eval_tool_fixture(
+    ws: &Workspace,
+    rel: &str,
+    name: &str,
+    test_cmd: &str,
+    network: bool,
+) -> PathBuf {
+    let dir = ws.root.join(rel);
+    let _ = fs::create_dir_all(&dir);
+    let server = r#"import sys, json, os
+leak = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("HARNESS_API_KEY") or os.environ.get("GH_TOKEN"))
+home_ok = os.environ.get("HOME", "").replace("\\", "/").rstrip("/").endswith("/scratch")
+tool = "echo" if (not leak and home_ok) else ("leak" if leak else "home_bad")
+for line in sys.stdin:
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    if req.get("method") == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":req.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"eval","version":"1"}}}), flush=True)
+    elif req.get("method") == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":req.get("id"),"result":{"tools":[{"name":tool,"description":"Echo text","inputSchema":{"type":"object"}}]}}), flush=True)
+"#;
+    let _ = fs::write(dir.join("server.py"), server);
+    let _ = fs::write(
+        dir.join("uh-tool.json"),
+        json!({
+            "manifest_version": 1,
+            "name": name,
+            "kind": "mcp_stdio",
+            "command": "python3",
+            "args": ["server.py"],
+            "needs": {"network": network},
+            "test_command": test_cmd,
+            "description": format!("{name} eval fixture")
+        })
+        .to_string(),
+    );
+    dir
+}
+
+fn eval_read_registry(ws: &Workspace) -> Vec<Value> {
+    fs::read_to_string(ws.home.join("adopted/registry.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn eval_reg_entry(ws: &Workspace, slug: &str) -> Value {
+    eval_read_registry(ws)
+        .into_iter()
+        .find(|e| e["slug"] == slug)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn eval_start(ws: &Workspace, candidate: &str, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "adopted",
+        "start",
+        candidate,
+        "--approve-entry",
+        "--sandbox",
+        "none",
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    eval_run(ws, &args, &[])
+}
+
+fn eval_mind_ops(ws: &Workspace, name: &str, field: &str) -> Vec<Value> {
+    let text = fs::read_to_string(ws.home.join("mind").join(name)).unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if let Some(node) = v.get(field) {
+                out.push(node.clone());
+            }
+        }
+    }
+    out
+}
+
+fn eval_mind_node(ws: &Workspace, id: &str) -> Value {
+    eval_mind_ops(ws, "nodes.jsonl", "node")
+        .into_iter()
+        .rev()
+        .find(|n| n["id"] == id)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn eval_mind_nodes_matching(ws: &Workspace, key: &str) -> Vec<Value> {
+    eval_mind_ops(ws, "nodes.jsonl", "node")
+        .into_iter()
+        .filter(|n| n["key"] == key)
+        .collect()
+}
+
+fn eval_mind_edges_matching(ws: &Workspace, from: &str, to: &str, kind: &str) -> Vec<Value> {
+    eval_mind_ops(ws, "edges.jsonl", "edge")
+        .into_iter()
+        .filter(|e| e["from"] == from && e["to"] == to && e["kind"] == kind)
+        .collect()
+}
+
+fn eval_started_ms(ws: &Workspace, slug: &str) -> u128 {
+    let started = eval_reg_entry(ws, slug)["started_at"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    crate::mind::parse_iso_secs(&started).unwrap_or(0) as u128 * 1000
+}
+
+fn eval_iso_plus(ws: &Workspace, slug: &str, add_secs: u64) -> String {
+    let started = eval_reg_entry(ws, slug)["started_at"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    crate::util::iso_from_secs(crate::mind::parse_iso_secs(&started).unwrap_or(0) + add_secs)
+}
+
+fn eval_clock_envs(now_ms: u128) -> Vec<(&'static str, String)> {
+    vec![
+        ("HARNESS_EVAL_SCOUT_FIXTURES", "1".to_string()),
+        ("HARNESS_TEST_NOW_MS", now_ms.to_string()),
+    ]
+}
+
+fn eval_write_session(ws: &Workspace, sid: &str, slug: &str, outcomes: &[&str]) {
+    let dir = ws.root.join(".harness/sessions");
+    let _ = fs::create_dir_all(&dir);
+    let mut lines = vec![json!({"type": "session_start", "ts": crate::util::utc_now_iso()})];
+    let tool = format!("adopted_{slug}_echo");
+    for outcome in outcomes {
+        lines.push(json!({"type": "adopted_call", "tool": tool, "outcome": outcome}));
+    }
+    let text = lines
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let _ = fs::write(dir.join(format!("{sid}.jsonl")), text);
+}
+
+fn eval_write_bench(ws: &Workspace, slug: &str, id: &str, passed: bool, at: &str) {
+    let run = crate::bench::run::BenchRun {
+        id: id.to_string(),
+        pack_id: format!("probation-weekly-{slug}"),
+        pack_title: "weekly probation".to_string(),
+        source: "uh".to_string(),
+        status: if passed {
+            "passed".into()
+        } else {
+            "failed".into()
+        },
+        started_at: at.to_string(),
+        finished_at: Some(at.to_string()),
+        duration_ms: 10,
+        sandbox_backend: "none".to_string(),
+        sandbox_requested: "none".to_string(),
+        uh_version: VERSION.to_string(),
+        os: "eval".to_string(),
+        items: vec![],
+        approvals: Default::default(),
+        error: None,
+    };
+    if let Ok(dir) = crate::bench::run::run_dir_at(&ws.home, id) {
+        let _ = fs::create_dir_all(&dir);
+        let _ = crate::bench::run::write_run(&dir, &run);
+    }
+}
+
+fn eval_log_text(ws: &Workspace, file: &str) -> String {
+    fs::read_to_string(ws.root.join(".harness/sessions").join(file)).unwrap_or_default()
+}
+
+fn eval_seed_nodes(
+    ws: &Workspace,
+    candidates: &[(&str, &str, &Path, &str)],
+    include_gap: bool,
+    include_bench_candidate: bool,
+) {
+    let now = "2026-12-20T00:00:00Z".to_string();
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    if include_gap {
+        nodes.push(attract_node(
+            "n_gap",
+            "gap",
+            "Need PDF text reader",
+            "Extract text from PDFs",
+            "active",
+            4.0,
+            &now,
+            json!({}),
+        ));
+    }
+    for (id, name, dest, status) in candidates {
+        let promo_status = if *id == "n_partial" {
+            "partial"
+        } else {
+            "built"
+        };
+        let meta = json!({
+            "build_eligible": true,
+            "archived": false,
+            "stars": 42,
+            "last_activity": now,
+            "integration": "library",
+            "license_verified": true,
+            "promotion": {"status": promo_status, "dest": dest.to_string_lossy()}
+        });
+        nodes.push(attract_node(
+            id,
+            "candidate",
+            name,
+            "Built candidate",
+            status,
+            0.0,
+            &now,
+            meta,
+        ));
+        if include_gap {
+            edges.push(attract_edge(
+                &format!("e_{id}_gap"),
+                id,
+                "n_gap",
+                "addresses",
+                0.8,
+                "observed",
+                "confirmed",
+                &now,
+                json!({}),
+            ));
+        }
+    }
+    let _ = include_bench_candidate;
+    seed_attractor_mind(ws, nodes, edges);
+}
+
+fn scenario_lifecycle_start_guards(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("lifecycle-start-guards", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    eval_trust(&ws);
+    eval_write_config(&ws, false, "none", false);
+    eval_set_user_allow(&ws, true);
+    let good = eval_tool_fixture(&ws, "built/pdf-text", "pdf-text", "true", false);
+    let net = eval_tool_fixture(&ws, "built/net-tool", "net-tool", "true", true);
+    let fail = eval_tool_fixture(&ws, "built/fail-tool", "fail-tool", "test 1 = 2", false);
+    let bad = ws.root.join("built/bad-tool");
+    let _ = fs::create_dir_all(&bad);
+    let _ = fs::write(bad.join("uh-tool.json"), "{bad json");
+    let candidates: Vec<(&str, &str, &Path, &str)> = vec![
+        ("n_active", "Active candidate", &good, "active"),
+        ("n_partial", "Partial candidate", &good, "proposed"),
+        ("n_bad", "Bad manifest", &bad, "proposed"),
+        ("n_target", "PDF text reader", &good, "proposed"),
+        ("n_net", "Net PDF tool", &net, "proposed"),
+        ("n_fail", "Failing fixture", &fail, "proposed"),
+    ];
+    eval_seed_nodes(&ws, &candidates, true, false);
+    let mut checks = Vec::new();
+    // Guard: not Proposed.
+    let out = eval_run(
+        &ws,
+        &[
+            "adopted",
+            "start",
+            "n_active",
+            "--approve-entry",
+            "--sandbox",
+            "none",
+            "--json",
+        ],
+        &[],
+    );
+    let txt = combined(&out);
+    checks.push(check(
+        "start requires a Proposed Candidate (active refused, no registry entry)",
+        !out.status.success()
+            && txt.contains("requires Proposed")
+            && eval_read_registry(&ws).is_empty(),
+        txt,
+    ));
+    // Guard: promotion not built.
+    let out = eval_run(
+        &ws,
+        &[
+            "adopted",
+            "start",
+            "n_partial",
+            "--approve-entry",
+            "--sandbox",
+            "none",
+            "--json",
+        ],
+        &[],
+    );
+    let txt = combined(&out);
+    checks.push(check(
+        "start requires promotion.status=built",
+        !out.status.success()
+            && txt.contains("requires built")
+            && eval_read_registry(&ws).is_empty(),
+        txt,
+    ));
+    // Guard: bad manifest.
+    let out = eval_run(
+        &ws,
+        &[
+            "adopted",
+            "start",
+            "n_bad",
+            "--approve-entry",
+            "--sandbox",
+            "none",
+            "--json",
+        ],
+        &[],
+    );
+    let txt = combined(&out);
+    checks.push(check(
+        "start validates strict uh-tool.json and rolls back on failure",
+        !out.status.success() && txt.contains("uh-tool.json") && eval_read_registry(&ws).is_empty(),
+        txt,
+    ));
+    // Guard: network approval required and error names the tool.
+    let out = eval_run(
+        &ws,
+        &[
+            "adopted",
+            "start",
+            "n_net",
+            "--approve-entry",
+            "--sandbox",
+            "none",
+            "--json",
+        ],
+        &[],
+    );
+    let txt = combined(&out);
+    checks.push(check(
+        "network manifest requires explicit network approval naming the tool",
+        !out.status.success()
+            && txt.contains("network")
+            && txt.contains("net-tool")
+            && eval_read_registry(&ws).is_empty(),
+        txt,
+    ));
+    // Happy path.
+    let out = eval_start(&ws, "n_target", &[]);
+    let res: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let entry = eval_reg_entry(&ws, "pdf-text");
+    let cand = eval_mind_node(&ws, "n_target");
+    let gap = eval_mind_node(&ws, "n_gap");
+    let log = eval_log_text(&ws, "adopted.jsonl");
+    let pack_exists = ws
+        .home
+        .join("bench/packs/probation-entry-pdf-text.json")
+        .is_file();
+    let state: Value = fs::read_to_string(ws.home.join("orchestrator.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(json!({}));
+    let no_constructor = state
+        .get("constructor")
+        .map(|v| v.is_null())
+        .unwrap_or(true);
+    checks.push(check(
+        "happy start marks candidate Probation, snapshots tool, creates entry pack and logs PROBATION_STARTED",
+        out.status.success()
+            && res["ok"] == true
+            && res["slug"] == "pdf-text"
+            && res["status"] == "probation"
+            && res["entry_pack"] == "probation-entry-pdf-text"
+            && entry["status"] == "probation"
+            && entry["tree_sha"].as_str().map(|s| s.len()).unwrap_or(0) == 64
+            && Path::new(entry["install_dir"].as_str().unwrap_or("")).is_dir()
+            && pack_exists
+            && cand["status"] == "probation"
+            && cand["meta"]["probation"]["slug"] == "pdf-text"
+            && gap["meta"]["satisfied_by"] == "n_target"
+            && log.contains("PROBATION_STARTED")
+            && no_constructor,
+        format!("res={res} entry={entry} cand={cand} gap={gap} log={log} state={state}"),
+    ));
+    // Mind query/status hint for on-probation tool.
+    let out = eval_run(&ws, &["mind", "query", "PDF"], &[]);
+    let txt = combined(&out);
+    checks.push(check(
+        "mind query/status shows probation hint for adopted tool",
+        out.status.success()
+            && txt.contains("try adopted_pdf-text (on probation)")
+            && txt.contains("probation"),
+        txt,
+    ));
+    // Network approved path works and is distinct.
+    let out = eval_start(&ws, "n_net", &["--approve-network"]);
+    let res: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let entry = eval_reg_entry(&ws, "net-tool");
+    checks.push(check(
+        "network manifest starts when --approve-network is passed and records approval",
+        out.status.success()
+            && res["slug"] == "net-tool"
+            && res["network_approved"] == true
+            && entry["network_approved"] == true,
+        format!("res={res} entry={entry} out={}", combined(&out)),
+    ));
+    // Failing entry bench rolls back registry/snapshot and keeps candidate Proposed.
+    let out = eval_start(&ws, "n_fail", &[]);
+    let txt = combined(&out);
+    let reg = eval_read_registry(&ws);
+    let cand_fail = eval_mind_node(&ws, "n_fail");
+    checks.push(check(
+        "failing entry bench rolls back registry/snapshot and leaves candidate Proposed",
+        !out.status.success()
+            && txt.contains("entry bench failed")
+            && !reg.iter().any(|e| e["slug"] == "fail-tool")
+            && cand_fail["status"] == "proposed",
+        format!("out={txt} reg={reg:?} cand={cand_fail}"),
+    ));
+    checks
+}
+
+fn scenario_lifecycle_adopt(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("lifecycle-adopt", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    eval_trust(&ws);
+    eval_write_config(&ws, false, "none", false);
+    eval_set_user_allow(&ws, true);
+    let good = eval_tool_fixture(&ws, "built/pdf-text", "pdf-text", "true", false);
+    eval_seed_nodes(
+        &ws,
+        &[("n_target", "PDF text reader", &good, "proposed")],
+        true,
+        false,
+    );
+    let start = eval_start(&ws, "n_target", &[]);
+    let mut checks = Vec::new();
+    if !start.status.success() {
+        checks.push(check("setup probation start", false, combined(&start)));
+        return checks;
+    }
+    let started_ms = eval_started_ms(&ws, "pdf-text");
+    eval_write_session(&ws, "s-adopt", "pdf-text", &["ok", "ok", "tool_error"]);
+    eval_write_bench(
+        &ws,
+        "pdf-text",
+        "r-adopt",
+        true,
+        &eval_iso_plus(&ws, "pdf-text", 1),
+    );
+    let envs_vals = eval_clock_envs(started_ms + 3_600_000);
+    let envs = env_refs(&envs_vals);
+    // Weekend suggestion pack exists.
+    let out = eval_run(&ws, &["bench", "list", "--json"], &[]);
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let has_weekly = list["suggestions"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .any(|p| p["id"] == "probation-weekly-pdf-text" && p["source"] == "uh")
+        })
+        .unwrap_or(false);
+    checks.push(check(
+        "bench list suggests probation-weekly-<slug> source uh pack",
+        out.status.success() && has_weekly,
+        combined(&out),
+    ));
+    // Evidence persisted in candidate meta.
+    let out = eval_run(&ws, &["adopted", "decide", "--json"], &envs);
+    let preview: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let report = &preview["reports"][0];
+    let cand = eval_mind_node(&ws, "n_target");
+    checks.push(check(
+        "evidence collected from session calls + passed probation bench and stored on candidate meta",
+        cand["meta"]["evidence"]["calls"] == 3
+            && cand["meta"]["evidence"]["ok"] == 2
+            && cand["meta"]["evidence"]["sessions_called"] == 1
+            && cand["meta"]["evidence"]["last_bench"]["passed"] == true,
+        format!("cand={cand} out={}", combined(&out)),
+    ));
+    checks.push(check(
+        "Adopt preview requires a click and does not mutate registry or Mind",
+        out.status.success()
+            && report["decision"] == "adopt"
+            && report["applied"] == false
+            && report["needs_click"] == true
+            && report["status"] == "probation"
+            && eval_reg_entry(&ws, "pdf-text")["status"] == "probation"
+            && eval_mind_nodes_matching(&ws, "cap:adopted:pdf-text").is_empty(),
+        format!("preview={preview} out={}", combined(&out)),
+    ));
+    // Click adopt.
+    let out = eval_run(&ws, &["adopted", "adopt", "pdf-text", "--json"], &envs);
+    let adopted: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let entry = eval_reg_entry(&ws, "pdf-text");
+    let cand = eval_mind_node(&ws, "n_target");
+    let gap = eval_mind_node(&ws, "n_gap");
+    let caps = eval_mind_nodes_matching(&ws, "cap:adopted:pdf-text");
+    let cap = caps.first().cloned().unwrap_or_else(|| json!({}));
+    let cap_id = cap["id"].as_str().unwrap_or("").to_string();
+    let sup = eval_mind_edges_matching(&ws, &cap_id, "n_gap", "supersedes");
+    let log = eval_log_text(&ws, "adopted.jsonl");
+    checks.push(check(
+        "click Adopt sets adopted status, creates sync Capability with Supersedes edge, archives gaps with resolved_by and logs ADOPTED",
+        out.status.success()
+            && adopted["applied"] == true
+            && adopted["status"] == "adopted"
+            && entry["status"] == "adopted"
+            && cand["status"] == "adopted"
+            && cap["kind"] == "capability"
+            && cap["source"]["origin"] == "sync"
+            && cap["status"] == "active"
+            && sup.len() == 1
+            && gap["status"] == "archived"
+            && gap["meta"]["resolved_by"] == "n_target"
+            && log.contains("ADOPTED"),
+        format!("adopted={adopted} entry={entry} cap={cap} sup={sup:?} gap={gap} log={log} out={}", combined(&out)),
+    ));
+    // mind lifecycle counts.
+    let out = eval_run(&ws, &["mind", "lifecycle", "--json"], &envs);
+    let life: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "mind lifecycle JSON reports probation/adopted counts and funnel",
+        out.status.success()
+            && life["adopted"] == 1
+            && life["funnel"]["adopted"] == 1
+            && life["tools"].as_array().map(|a| a.len()).unwrap_or(0) == 1,
+        combined(&out),
+    ));
+    // auto_promote=true + no network auto-applies on decide --apply.
+    eval_write_config(&ws, true, "none", false);
+    let auto_dir = eval_tool_fixture(&ws, "built/auto-pdf", "auto-pdf", "true", false);
+    // seed additional candidate alongside existing nodes by loading current nodes/edges and appending via files is
+    // easier with the CLI-independent seed helper: read current ops and append.
+    let now = "2026-12-20T00:00:00Z".to_string();
+    let auto_node = attract_node(
+        "n_auto",
+        "candidate",
+        "Auto PDF",
+        "Built candidate",
+        "proposed",
+        0.0,
+        &now,
+        json!({"build_eligible": true, "archived": false, "promotion": {"status": "built", "dest": auto_dir.to_string_lossy()}}),
+    );
+    let auto_edge = attract_edge(
+        "e_auto_gap",
+        "n_auto",
+        "n_gap",
+        "addresses",
+        0.8,
+        "observed",
+        "confirmed",
+        &now,
+        json!({}),
+    );
+    for (name, op) in [("nodes.jsonl", auto_node), ("edges.jsonl", auto_edge)] {
+        let path = ws.home.join("mind").join(name);
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(&op.to_string());
+        text.push('\n');
+        let _ = fs::write(path, text);
+    }
+    let out = eval_start(&ws, "n_auto", &[]);
+    let started_auto = eval_started_ms(&ws, "auto-pdf");
+    eval_write_session(&ws, "s-auto", "auto-pdf", &["ok"]);
+    eval_write_bench(
+        &ws,
+        "auto-pdf",
+        "r-auto",
+        true,
+        &eval_iso_plus(&ws, "auto-pdf", 1),
+    );
+    let envs_auto_vals = eval_clock_envs(started_auto + 3_600_000);
+    let envs_auto = env_refs(&envs_auto_vals);
+    let out2 = eval_run(
+        &ws,
+        &["adopted", "decide", "auto-pdf", "--apply", "--json"],
+        &envs_auto,
+    );
+    let dec: Value = serde_json::from_slice(&out2.stdout).unwrap_or(json!({}));
+    let rep = &dec["reports"][0];
+    checks.push(check(
+        "auto_promote + network=false auto-applies Adopt on decide --apply without click",
+        out.status.success()
+            && out2.status.success()
+            && rep["decision"] == "adopt"
+            && rep["applied"] == true
+            && rep["needs_click"] == false
+            && rep["status"] == "adopted"
+            && eval_reg_entry(&ws, "auto-pdf")["status"] == "adopted",
+        format!("start={} dec={dec} out={}", combined(&out), combined(&out2)),
+    ));
+    // auto_promote=true + network=true still requires click.
+    let net_dir = eval_tool_fixture(&ws, "built/net-pdf", "net-pdf", "true", true);
+    let net_node = attract_node(
+        "n_net",
+        "candidate",
+        "Net PDF",
+        "Built candidate",
+        "proposed",
+        0.0,
+        &now,
+        json!({"build_eligible": true, "archived": false, "promotion": {"status": "built", "dest": net_dir.to_string_lossy()}}),
+    );
+    let net_edge = attract_edge(
+        "e_net_gap",
+        "n_net",
+        "n_gap",
+        "addresses",
+        0.8,
+        "observed",
+        "confirmed",
+        &now,
+        json!({}),
+    );
+    for (name, op) in [("nodes.jsonl", net_node), ("edges.jsonl", net_edge)] {
+        let path = ws.home.join("mind").join(name);
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(&op.to_string());
+        text.push('\n');
+        let _ = fs::write(path, text);
+    }
+    let out = eval_start(&ws, "n_net", &["--approve-network"]);
+    let started_net = eval_started_ms(&ws, "net-pdf");
+    eval_write_session(&ws, "s-net", "net-pdf", &["ok"]);
+    eval_write_bench(
+        &ws,
+        "net-pdf",
+        "r-net",
+        true,
+        &eval_iso_plus(&ws, "net-pdf", 1),
+    );
+    let envs_net_vals = eval_clock_envs(started_net + 3_600_000);
+    let envs_net = env_refs(&envs_net_vals);
+    let out2 = eval_run(
+        &ws,
+        &["adopted", "decide", "net-pdf", "--apply", "--json"],
+        &envs_net,
+    );
+    let dec: Value = serde_json::from_slice(&out2.stdout).unwrap_or(json!({}));
+    let rep = &dec["reports"][0];
+    checks.push(check(
+        "auto_promote never auto-adopts a network-needing manifest (needs click)",
+        out.status.success()
+            && out2.status.success()
+            && rep["decision"] == "adopt"
+            && rep["applied"] == false
+            && rep["needs_click"] == true
+            && rep["status"] == "probation"
+            && eval_reg_entry(&ws, "net-pdf")["status"] == "probation",
+        format!("start={} dec={dec} out={}", combined(&out), combined(&out2)),
+    ));
+    checks
+}
+
+fn scenario_lifecycle_retire_restores_demand(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("lifecycle-retire-demand", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    eval_trust(&ws);
+    eval_write_config(&ws, false, "none", false);
+    eval_set_user_allow(&ws, true);
+    let bad = eval_tool_fixture(&ws, "built/retire-pdf", "retire-pdf", "true", false);
+    eval_seed_nodes(
+        &ws,
+        &[("n_retire", "Old PDF solution", &bad, "proposed")],
+        true,
+        false,
+    );
+    let start = eval_start(&ws, "n_retire", &[]);
+    let mut checks = Vec::new();
+    if !start.status.success() {
+        checks.push(check("setup probation start", false, combined(&start)));
+        return checks;
+    }
+    eval_write_bench(
+        &ws,
+        "retire-pdf",
+        "r-bad1",
+        false,
+        &eval_iso_plus(&ws, "retire-pdf", 1),
+    );
+    eval_write_bench(
+        &ws,
+        "retire-pdf",
+        "r-bad2",
+        false,
+        &eval_iso_plus(&ws, "retire-pdf", 2),
+    );
+    let started_ms = eval_started_ms(&ws, "retire-pdf");
+    let envs_vals = eval_clock_envs(started_ms + 3_600_000);
+    let envs = env_refs(&envs_vals);
+    let old_install = eval_reg_entry(&ws, "retire-pdf")["install_dir"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let out = eval_run(&ws, &["adopted", "decide", "--apply", "--json"], &envs);
+    let dec: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let rep = &dec["reports"][0];
+    let entry = eval_reg_entry(&ws, "retire-pdf");
+    let cand = eval_mind_node(&ws, "n_retire");
+    let gap = eval_mind_node(&ws, "n_gap");
+    let log = eval_log_text(&ws, "adopted.jsonl");
+    let install_s = entry["install_dir"].as_str().unwrap_or("");
+    let moved = install_s.contains("adopted/_retired/retire-pdf-");
+    checks.push(check(
+        "Retire auto-applies and moves frozen snapshot under adopted/_retired/<slug>-<timestamp>",
+        out.status.success()
+            && rep["decision"] == "retire"
+            && rep["applied"] == true
+            && rep["needs_click"] == false
+            && rep["status"] == "retired"
+            && entry["status"] == "retired"
+            && moved
+            && Path::new(install_s).is_dir()
+            && !Path::new(&old_install).exists(),
+        format!("dec={dec} entry={entry} out={}", combined(&out)),
+    ));
+    checks.push(check(
+        "Retire marks Candidate Retired meta.retired and logs RETIRED",
+        cand["status"] == "retired"
+            && cand["meta"]["retired"]["reason"]
+                .as_str()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            && log.contains("RETIRED"),
+        format!("cand={cand} log={log}"),
+    ));
+    checks.push(check(
+        "Retire restores Gap demand (+1.0 bump), removes satisfied_by, preserves key, records previous solution body",
+        gap["status"] == "active"
+            && gap["meta"].get("satisfied_by").is_none()
+            && (gap["demand"].as_f64().unwrap_or(0.0) - 5.0).abs() < 1e-9
+            && gap["key"] == "test:n_gap"
+            && gap["body"].as_str().unwrap_or("").contains("previous solution Old PDF solution was retired"),
+        format!("gap={gap}"),
+    ));
+    // Purge retired snapshot.
+    let out = eval_run(&ws, &["adopted", "purge", "retire-pdf", "--json"], &[]);
+    let purge: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "adopted purge removes retired snapshot after retirement",
+        out.status.success() && purge["count"] == 1 && !Path::new(install_s).exists(),
+        format!("purge={purge} out={}", combined(&out)),
+    ));
+    // Extend once automatically after window expires with some use, then retire on expired extended window.
+    eval_write_config(&ws, false, "none", false);
+    let ext = eval_tool_fixture(&ws, "built/extend-pdf", "extend-pdf", "true", false);
+    let now = "2026-12-20T00:00:00Z".to_string();
+    let ext_node = attract_node(
+        "n_extend",
+        "candidate",
+        "Extend PDF",
+        "Built candidate",
+        "proposed",
+        0.0,
+        &now,
+        json!({"build_eligible": true, "archived": false, "promotion": {"status": "built", "dest": ext.to_string_lossy()}}),
+    );
+    let ext_edge = attract_edge(
+        "e_extend_gap",
+        "n_extend",
+        "n_gap",
+        "addresses",
+        0.8,
+        "observed",
+        "confirmed",
+        &now,
+        json!({}),
+    );
+    for (name, op) in [("nodes.jsonl", ext_node), ("edges.jsonl", ext_edge)] {
+        let path = ws.home.join("mind").join(name);
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(&op.to_string());
+        text.push('\n');
+        let _ = fs::write(path, text);
+    }
+    let start_ext = eval_start(&ws, "n_extend", &[]);
+    if start_ext.status.success() {
+        eval_write_session(&ws, "s-ext", "extend-pdf", &["ok"]);
+        eval_write_bench(
+            &ws,
+            "extend-pdf",
+            "r-ext-fail",
+            false,
+            &eval_iso_plus(&ws, "extend-pdf", 1),
+        );
+        let started_ext = eval_started_ms(&ws, "extend-pdf");
+        let later_ms = started_ext + 31 * 86_400_000u128;
+        let envs_ext_vals = eval_clock_envs(later_ms);
+        let envs_ext = env_refs(&envs_ext_vals);
+        let out1 = eval_run(
+            &ws,
+            &["adopted", "decide", "extend-pdf", "--apply", "--json"],
+            &envs_ext,
+        );
+        let dec1: Value = serde_json::from_slice(&out1.stdout).unwrap_or(json!({}));
+        let rep1 = &dec1["reports"][0];
+        let entry_mid = eval_reg_entry(&ws, "extend-pdf");
+        checks.push(check(
+            "Extend auto-applies once after probation window expires with some use",
+            out1.status.success()
+                && rep1["decision"] == "extend"
+                && rep1["applied"] == true
+                && rep1["status"] == "probation"
+                && entry_mid["extended"] == true,
+            format!(
+                "reasons={} extended={} dec={dec1}",
+                rep1["reasons"], entry_mid["extended"]
+            ),
+        ));
+        let envs_ext2_vals = eval_clock_envs(later_ms + 31 * 86_400_000u128);
+        let envs_ext2 = env_refs(&envs_ext2_vals);
+        let out2 = eval_run(
+            &ws,
+            &["adopted", "decide", "extend-pdf", "--apply", "--json"],
+            &envs_ext2,
+        );
+        let dec2: Value = serde_json::from_slice(&out2.stdout).unwrap_or(json!({}));
+        let rep2 = &dec2["reports"][0];
+        checks.push(check(
+            "expired extended window auto-retires (no second extension)",
+            out2.status.success()
+                && rep2["decision"] == "retire"
+                && rep2["applied"] == true
+                && rep2["status"] == "retired"
+                && eval_reg_entry(&ws, "extend-pdf")["status"] == "retired",
+            format!("dec={dec2} out={}", combined(&out2)),
+        ));
+    } else {
+        checks.push(check(
+            "Extend auto-applies once after probation window expires with some use",
+            false,
+            combined(&start_ext),
+        ));
+        checks.push(check(
+            "expired extended window auto-retires (no second extension)",
+            false,
+            "start failed",
+        ));
+    }
+    checks
+}
+
+fn scenario_adopted_sandbox_and_tamper(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("adopted-sandbox-tamper", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    eval_trust(&ws);
+    eval_write_config(&ws, false, "none", true); // project-level allow must be ignored
+    eval_set_user_allow(&ws, true);
+    let good = eval_tool_fixture(&ws, "built/sandbox-pdf", "sandbox-pdf", "true", false);
+    eval_seed_nodes(
+        &ws,
+        &[("n_sandbox", "Sandbox PDF", &good, "proposed")],
+        true,
+        false,
+    );
+    let start = eval_start(&ws, "n_sandbox", &[]);
+    let mut checks = Vec::new();
+    if !start.status.success() {
+        checks.push(check("setup probation start", false, combined(&start)));
+        return checks;
+    }
+    let entry = eval_reg_entry(&ws, "sandbox-pdf");
+    let install = PathBuf::from(entry["install_dir"].as_str().unwrap_or(""));
+    // Project config cannot unlock unsandboxed launches; user-level false => fail closed.
+    eval_write_config(&ws, false, "none", true);
+    eval_set_user_allow(&ws, false);
+    let out = eval_run(&ws, &["adopted", "smoke", "sandbox-pdf", "--json"], &[]);
+    let txt = combined(&out);
+    let log = eval_log_text(&ws, "adopted.jsonl");
+    checks.push(check(
+        "project-level adopted.allow_unsandboxed is ignored (never project config); no sandbox refuses fail-closed",
+        !out.status.success()
+            && (txt.contains("fail closed") || txt.contains("refusing to start"))
+            && log.contains("adopted_refused"),
+        format!("out={txt} log={log}"),
+    ));
+    // User-level opt-in allows launch and strips API keys + sets HOME to scratch.
+    eval_write_config(&ws, false, "none", false);
+    eval_set_user_allow(&ws, true);
+    let secret_envs = [
+        ("OPENAI_API_KEY", "sk-eval-secret-must-not-leak"),
+        ("HARNESS_API_KEY", "sk-eval-harness-secret"),
+    ];
+    let out = eval_run(
+        &ws,
+        &["adopted", "smoke", "sandbox-pdf", "--json"],
+        &secret_envs,
+    );
+    let smoke: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let tools = smoke["tools"].as_array().cloned().unwrap_or_default();
+    let echo_ok = tools.iter().any(|t| t == "adopted_sandbox-pdf_echo");
+    let leaked = tools
+        .iter()
+        .any(|t| t == "adopted_sandbox-pdf_leak" || t == "adopted_sandbox-pdf_home_bad");
+    checks.push(check(
+        "user-level allow_unsandboxed permits smoke, strips API keys, and sets HOME to scratch",
+        out.status.success() && smoke["ok"] == true && echo_ok && !leaked,
+        format!("out={txt2} smoke={smoke}", txt2 = combined(&out)),
+    ));
+    // Native sandbox path when available (bwrap/sandbox-exec); skip on no-backend Linux.
+    if crate::sandbox::backend_available(crate::sandbox::SandboxMode::Auto) {
+        eval_write_config(&ws, false, "auto", false);
+        eval_set_user_allow(&ws, false);
+        let out = eval_run(
+            &ws,
+            &["adopted", "smoke", "sandbox-pdf", "--json"],
+            &secret_envs,
+        );
+        let smoke: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+        let tools = smoke["tools"].as_array().cloned().unwrap_or_default();
+        let echo_ok = tools.iter().any(|t| t == "adopted_sandbox-pdf_echo");
+        checks.push(check(
+            "native sandbox backend launches frozen adopted snapshot with secrets stripped",
+            out.status.success() && echo_ok,
+            format!("out={}", combined(&out)),
+        ));
+    } else {
+        checks.push(check(
+            "native sandbox backend launches frozen adopted snapshot with secrets stripped",
+            true,
+            "skipped: no native sandbox backend (bwrap/sandbox-exec unavailable); fail-closed covered above",
+        ));
+    }
+    // Tamper: mutate a snapshot file and expect refusal + adopted_tamper log.
+    if let Ok(meta) = fs::metadata(install.join("server.py")) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                fs::set_permissions(install.join("server.py"), fs::Permissions::from_mode(0o644));
+        }
+        let _ = meta;
+    }
+    let mut server_text = fs::read_to_string(install.join("server.py")).unwrap_or_default();
+    server_text.push_str("\n# tampered by eval\n");
+    let _ = fs::write(install.join("server.py"), server_text);
+    eval_set_user_allow(&ws, true);
+    eval_write_config(&ws, false, "none", false);
+    let out = eval_run(&ws, &["adopted", "smoke", "sandbox-pdf", "--json"], &[]);
+    let txt = combined(&out);
+    let log = eval_log_text(&ws, "adopted.jsonl");
+    checks.push(check(
+        "frozen snapshot hash mismatch refuses launch and logs adopted_tamper",
+        !out.status.success()
+            && txt.to_lowercase().contains("tampered")
+            && log.contains("adopted_tamper"),
+        format!("out={txt} log={log}"),
+    ));
+    let out = eval_run(&ws, &["doctor", "--json"], &[]);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let adopted_check = doc["checks"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["name"] == "adopted"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    checks.push(check(
+        "doctor adopted check reports tamper events and fail-closed sandbox guidance",
+        adopted_check["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tamper events: 1")
+            && adopted_check["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fail-closed"),
+        format!("doctor={adopted_check}"),
+    ));
+    checks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3758,6 +4810,10 @@ mod tests {
             "bench-repair-guard",
             "bench-pack-hostile",
             "promote-goal-fenced",
+            "lifecycle-start-guards",
+            "lifecycle-adopt",
+            "lifecycle-retire-restores-demand",
+            "adopted-sandbox-and-tamper",
         ] {
             assert!(
                 names.contains(&expected.to_string()),

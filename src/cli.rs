@@ -1415,7 +1415,7 @@ fn handle_slash(session: &mut AgentSession, line: &str) -> ReplAction {
                             "node_ids": ids,
                         }),
                     );
-                    print_mind_nodes(&nodes, arg.trim());
+                    print_mind_nodes(&nodes, arg.trim(), Some(&m));
                 }
             }
             Err(e) => ui::err(&format!("mind: {e}")),
@@ -2676,7 +2676,7 @@ fn mind_kind_arg(raw: Option<&str>) -> Result<Option<mind::NodeKind>, String> {
     }
 }
 
-fn print_mind_nodes(nodes: &[&mind::Node], query: &str) {
+fn print_mind_nodes(nodes: &[&mind::Node], query: &str, ctx_mind: Option<&mind::Mind>) {
     if nodes.is_empty() {
         if query.is_empty() {
             println!("{}", ui::dim("Mind is empty."));
@@ -2699,6 +2699,11 @@ fn print_mind_nodes(nodes: &[&mind::Node], query: &str) {
             n.id,
             eff
         );
+        if let Some(hm) = ctx_mind {
+            if let Some(hint) = mind::probation_hint_for(hm, n) {
+                println!("    {}", hint.trim());
+            }
+        }
         if let Some(k) = &n.key {
             println!("    key: {k}");
         }
@@ -3041,7 +3046,7 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                     } else if nodes.is_empty() {
                         println!("{}", ui::dim("No matching mind nodes."));
                     } else {
-                        print_mind_nodes(&nodes, "");
+                        print_mind_nodes(&nodes, "", Some(&m));
                     }
                 }
                 Err(e) => {
@@ -3154,7 +3159,7 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                             .unwrap_or_else(|_| "{}".into())
                         );
                     } else {
-                        print_mind_nodes(&nodes, &query);
+                        print_mind_nodes(&nodes, &query, Some(&m));
                     }
                 }
                 Err(e) => {

@@ -120,8 +120,10 @@ proptest! {
     fn score_pull_is_nonnegative_finite_and_adding_confirmed_address_never_lowers_demand(
         demand in 0.0f64..100.0,
         conf in 0.0f64..1.0,
-        title in "[a-zA-Z0-9 é漢_-]{1,30}",
     ) {
+        // Fixed title: score_pull is independent of title text, and random
+        // strings could accidentally match credential-looking markers.
+        let title = "candidate title";
         let tmp = tempfile::tempdir().unwrap();
         let mut m = Mind::load_at(tmp.path()).unwrap();
         let now = harness::mind::parse_iso_secs("2026-12-20T00:00:00Z").unwrap() as u128 * 1000;
@@ -147,8 +149,8 @@ proptest! {
             meta: serde_json::Map::new(),
         };
         m.upsert_node(node("g0", NodeKind::Gap, "need pdf", demand.max(0.0))).unwrap();
-        m.upsert_node(node("g1", NodeKind::Gap, &title, 0.0)).unwrap();
-        let mut cand = node("c1", NodeKind::Candidate, &title, 0.0);
+        m.upsert_node(node("g1", NodeKind::Gap, title, 0.0)).unwrap();
+        let mut cand = node("c1", NodeKind::Candidate, title, 0.0);
         cand.meta.insert("build_eligible".into(), json!(true));
         cand.meta.insert("stars".into(), json!(100));
         cand.meta.insert("last_activity".into(), json!("2026-11-01T00:00:00Z"));

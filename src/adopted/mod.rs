@@ -826,15 +826,11 @@ pub fn preview_decision_at(
         .find(|e| e.slug == slug)
         .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
     let cfg = load_lifecycle_cfg(home, workspace_root);
-    let entry = if entry.evidence.is_none() {
-        let _ = evidence::collect_evidence_at(home, workspace_root, slug)?;
-        load_registry_at(home)?
-            .into_iter()
-            .find(|e| e.slug == slug)
-            .unwrap_or(entry)
-    } else {
-        entry
-    };
+    let _ = evidence::collect_evidence_at(home, workspace_root, slug)?;
+    let entry = load_registry_at(home)?
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .unwrap_or(entry);
     let ev = entry.evidence.clone().unwrap_or_default();
     let (decision, reasons) = decide(
         &ev,
@@ -843,6 +839,7 @@ pub fn preview_decision_at(
         now_ms,
         entry_started_ms(&entry),
     );
+    let auto = cfg.mind.promotion.auto_promote && !entry.manifest.needs.network;
     Ok(DecisionReport {
         ok: true,
         slug: entry.slug.clone(),
@@ -850,7 +847,7 @@ pub fn preview_decision_at(
         decision,
         reasons,
         applied: false,
-        needs_click: decision == Decision::Adopt,
+        needs_click: decision == Decision::Adopt && !auto,
         evidence: ev,
     })
 }
@@ -1041,6 +1038,14 @@ pub fn apply_retire_at(
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&retired_root, fs::Permissions::from_mode(0o700));
+            // A frozen snapshot is 0555; on macOS renaming a read-only directory
+            // across parents returns EACCES, so make the snapshot root writable
+            // before moving it into _retired (retired snapshots are not launchable).
+            if let Ok(md) = fs::metadata(&old_dir) {
+                if md.is_dir() {
+                    let _ = fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o755));
+                }
+            }
         }
         fs::rename(&old_dir, &target)
             .map_err(|e| format!("move retired snapshot {}: {e}", old_dir.display()))?;

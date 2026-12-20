@@ -82,6 +82,16 @@ fn addr_gap_ids(m: &Mind, candidate_id: &str) -> Vec<String> {
     ids
 }
 
+/// Synthetic lifecycle/bench/scout/attractor/orchestrator logs are not user
+/// work sessions and must not inflate sessions_available/called evidence.
+fn is_synthetic_session_stem(sid: &str) -> bool {
+    sid == "adopted"
+        || sid.starts_with("bench-")
+        || sid.starts_with("scout-")
+        || sid.starts_with("attract-")
+        || sid.starts_with("orchestrator-")
+}
+
 fn tamper_for_slug(paths: &HarnessPaths, slug: &str) -> bool {
     if let Ok(rd) = fs::read_dir(&paths.sessions) {
         for entry in rd.flatten() {
@@ -200,6 +210,9 @@ pub fn collect_for_entry(
             let Some(sid) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
                 continue;
             };
+            if is_synthetic_session_stem(&sid) {
+                continue;
+            }
             let Ok(text) = fs::read_to_string(&p) else {
                 continue;
             };
