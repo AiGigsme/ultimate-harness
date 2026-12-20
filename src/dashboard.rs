@@ -1886,8 +1886,9 @@ fn bench_roots_for(ctx: &Ctx, eff: &Config) -> bench::AllowedRoots {
 fn bench_packs_view(ctx: &Ctx) -> (u16, Value) {
     let home = harness_home();
     let (_, trusted, profile, eff) = ctx.settings();
-    let packs = bench::list_packs_at(&home).unwrap_or_default();
     let allowed = bench_roots_for(ctx, &eff);
+    let _ = bench::suggest::refresh_gap_packs(&home, &allowed);
+    let packs = bench::list_packs_at(&home).unwrap_or_default();
     let mut views = Vec::new();
     for pack in &packs {
         let mut v = serde_json::to_value(pack).unwrap_or_else(|_| json!({}));

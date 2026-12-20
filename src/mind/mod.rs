@@ -1900,13 +1900,40 @@ pub fn observe_failure(
     session: Option<&str>,
 ) -> Result<Option<(Node, f64)>, String> {
     let dir = harness_home().join("mind");
-    observe_failure_at(&dir, stack, check, output, workspace_root, session)
+    observe_failure_with_command_at(&dir, stack, check, None, output, workspace_root, session)
+}
+
+/// Like [`observe_failure`], also remembering the last full failing command
+/// and cwd in the repeated-failure Gap meta (secret-looking commands are
+/// skipped) so the Workbench can suggest re-running it (v0.16 bench-7).
+pub fn observe_failure_with_command(
+    stack: &str,
+    check: &str,
+    command: Option<&str>,
+    output: &str,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Option<(Node, f64)>, String> {
+    let dir = harness_home().join("mind");
+    observe_failure_with_command_at(&dir, stack, check, command, output, workspace_root, session)
 }
 
 pub fn observe_failure_at(
     dir: &Path,
     stack: &str,
     check: &str,
+    output: &str,
+    workspace_root: &Path,
+    session: Option<&str>,
+) -> Result<Option<(Node, f64)>, String> {
+    observe_failure_with_command_at(dir, stack, check, None, output, workspace_root, session)
+}
+
+pub fn observe_failure_with_command_at(
+    dir: &Path,
+    stack: &str,
+    check: &str,
+    command: Option<&str>,
     output: &str,
     workspace_root: &Path,
     session: Option<&str>,
@@ -1935,7 +1962,7 @@ pub fn observe_failure_at(
             })
             .unwrap_or("")
             .trim();
-        let node = record_gap_on(
+        let mut node = record_gap_on(
             mind,
             GapSignal {
                 key,
@@ -1947,6 +1974,21 @@ pub fn observe_failure_at(
             workspace_root,
             session,
         )?;
+        if let Some(cmd) = command.map(str::trim).filter(|c| !c.is_empty()) {
+            if !crate::util::looks_like_secret(cmd) {
+                node.meta
+                    .insert("last_failing_command".to_string(), serde_json::json!(cmd));
+                node.meta.insert(
+                    "last_failing_cwd".to_string(),
+                    serde_json::json!(workspace_root.to_string_lossy().to_string()),
+                );
+                node.meta.insert(
+                    "last_failing_at".to_string(),
+                    serde_json::json!(crate::util::utc_now_iso()),
+                );
+                node = mind.upsert_node(node)?;
+            }
+        }
         Ok(Some((node, delta)))
     })
 }
@@ -3328,5 +3370,80 @@ mod untrusted_inline_tests {
         assert_eq!(got.lines().count(), 1);
         let truncated = untrusted_inline(&"a ".repeat(200), 20);
         assert!(truncated.chars().count() <= 20, "{truncated}");
+    }
+}
+
+#[cfg(test)]
+mod failure_meta_tests {
+    use super::*;
+
+    #[test]
+    fn observe_failure_with_command_stores_cwd_and_skips_secret_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let dir = home.path().join("mind");
+        // First occurrence no gap; second stores last failing command+cwd.
+        assert!(
+            observe_failure_with_command_at(
+                &dir,
+                "rust",
+                "test",
+                Some("cargo test"),
+                "error: boom at 12 /tmp/a",
+                &root,
+                Some("s1")
+            )
+            .unwrap()
+            .is_none()
+        );
+        let (node, _) = observe_failure_with_command_at(
+            &dir,
+            "rust",
+            "test",
+            Some("cargo test --all"),
+            "error: boom at 99 /home/b",
+            &root,
+            Some("s2"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            node.meta
+                .get("last_failing_command")
+                .and_then(|v| v.as_str()),
+            Some("cargo test --all")
+        );
+        assert_eq!(
+            node.meta.get("last_failing_cwd").and_then(|v| v.as_str()),
+            Some(root.to_string_lossy().as_ref())
+        );
+        // Secret-looking command: gap still recorded, command meta skipped.
+        assert!(
+            observe_failure_with_command_at(
+                &dir,
+                "python",
+                "lint",
+                Some("echo ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+                "error: lint at 12 /tmp/a",
+                &root,
+                Some("s1")
+            )
+            .unwrap()
+            .is_none()
+        );
+        let (node2, _) = observe_failure_with_command_at(
+            &dir,
+            "python",
+            "lint",
+            Some("echo ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            "error: lint at 99 /home/b",
+            &root,
+            Some("s2"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!node2.meta.contains_key("last_failing_command"));
+        assert!(!node2.meta.contains_key("last_failing_cwd"));
     }
 }

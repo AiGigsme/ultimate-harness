@@ -13,6 +13,7 @@ pub mod repair;
 pub mod report;
 pub mod risk;
 pub mod run;
+pub mod suggest;
 
 use crate::config::BenchConfig;
 use crate::util::{harness_home, write_atomic};

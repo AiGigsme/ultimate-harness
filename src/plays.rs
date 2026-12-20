@@ -715,9 +715,10 @@ pub fn run_play(
                                 .map(|s| s.kind.clone())
                                 .unwrap_or_else(|| "play".to_string());
                             let check = format!("{}.{}", play.name, step.id);
-                            if let Err(e) = crate::mind::observe_failure(
+                            if let Err(e) = crate::mind::observe_failure_with_command(
                                 &stack,
                                 &check,
+                                Some(&command),
                                 &output_tail,
                                 &paths.root,
                                 None,

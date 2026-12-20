@@ -1774,6 +1774,7 @@ fn run_constructor_job(
             dest.display()
         ),
     );
+    let mut built_candidate: Option<String> = None;
     if let Some(origin) = &plan.origin {
         let promo_status = if failed == 0
             && empty == 0
@@ -1795,6 +1796,9 @@ fn run_constructor_job(
                 .map(|j| j.id.clone())
                 .unwrap_or_default()
         };
+        if promo_status == "built" {
+            built_candidate = Some(origin.candidate_id.clone());
+        }
         let mind_dir = harness_home().join("mind");
         let _ = crate::mind::with_mind_lock(&mind_dir, |m| {
             if let Some(mut node) = m.get(&origin.candidate_id).cloned() {
@@ -1827,6 +1831,50 @@ fn run_constructor_job(
             job.updated_at = utc_now_iso();
         }
         persist_locked(&st);
+    }
+    // v0.16 bench-7: suggest Workbench packs (source uh) after a job ends.
+    // Nothing here runs any check; packs are only stored for later approval.
+    let final_job_id = {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.constructor
+            .as_ref()
+            .map(|j| j.id.clone())
+            .unwrap_or_default()
+    };
+    if !final_job_id.is_empty() {
+        let home = harness_home();
+        let user_home = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(PathBuf::from);
+        let allowed = crate::bench::allowed_roots(
+            &dest,
+            &crate::config::BenchConfig::default(),
+            &home,
+            user_home.as_deref(),
+        );
+        // bench-8 will pass the full pluggable verify chain here.
+        let steps: Vec<(String, String)> = detect_test_command(&dest)
+            .map(|c| vec![("test".to_string(), c)])
+            .unwrap_or_default();
+        if !steps.is_empty() {
+            let _ = crate::bench::suggest::save_constructor_job_pack(
+                &home,
+                &allowed,
+                &final_job_id,
+                &dest,
+                &steps,
+            );
+        }
+        if let Some(cid) = built_candidate {
+            if let Some(cmd) = detect_test_command(&dest) {
+                let title = crate::mind::Mind::load_at(&home.join("mind"))
+                    .ok()
+                    .and_then(|m| m.get(&cid).map(|n| n.title.clone()))
+                    .unwrap_or_else(|| cid.clone());
+                let _ = crate::bench::suggest::save_try_pack(&home, &allowed, &title, &dest, &cmd);
+            }
+        }
     }
 }
 

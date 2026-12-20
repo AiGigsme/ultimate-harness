@@ -1457,9 +1457,15 @@ impl AgentSession {
                 "run_test" => "test",
                 _ => "lint",
             };
-            match crate::mind::observe_failure(
+            let failing_command = self.project.primary().and_then(|s| match name {
+                "run_build" => s.build.clone(),
+                "run_test" => s.test.clone(),
+                _ => s.lint.clone(),
+            });
+            match crate::mind::observe_failure_with_command(
                 &stack,
                 check,
+                failing_command.as_deref(),
                 &result.content,
                 &self.paths.root,
                 Some(&self.session_id),
