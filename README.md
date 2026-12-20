@@ -780,6 +780,77 @@ uh scout schedule --print --hour 4 # prints launchd plist (macOS) / crontab line
   link) and a token-gated **Run scout (dry run)** button (`POST /api/scout/dry-run` in a background
   thread, polled via `GET /api/scout/status`; no non-dry run is exposed from the dashboard).
 
+## Workbench (v0.16.0)
+
+The Workbench replaces copying commands into a terminal and pasting output back: import a **bench
+pack** (small JSON files or markdown specs with a ```` ```bench ```` block), approve checks by code
+risk class, run them in UH's resolved sandbox, watch streamed output in the dashboard terminal,
+let code judge expectations, and copy a redacted markdown report back to a reviewer.
+
+```bash
+uh bench import spec.md              # path or `-` (stdin), JSON or fenced ```bench markdown
+uh bench list [--json]
+uh bench run v016-review --approve-safe --item fmt --item clippy --approve-network net-gh --json
+uh bench report <run-id>             # compact markdown (redacts secret-looking lines, cap 8 KB)
+uh bench history [--json]
+uh bench stop                        # request stop for the active run
+```
+
+Pack example:
+
+```json
+{
+  "bench_version": 1,
+  "id": "review-checks",
+  "title": "review checks",
+  "source": "claude",
+  "items": [
+    {"id": "fmt", "title": "rustfmt check", "why": "Style gate", "cwd": "~/ultimate-harness",
+     "command": "cargo fmt --check", "timeout_secs": 300, "expect": {"exit_code": 0}},
+    {"id": "eval", "title": "offline evals", "why": "Scenario suite", "cwd": "~/ultimate-harness",
+     "command": "cargo run --release --locked -- eval --json", "timeout_secs": 1800,
+     "expect": {"exit_code": 0, "json": [
+       {"path": "ok", "op": "eq", "value": true},
+       {"path": "passed", "op": "eq", "value": 22}
+     ]}}
+  ]
+}
+```
+
+- **Threat model:** a pack is untrusted input. Nothing in it runs without approval; "Approve all
+  safe" covers only items code classifies as `read_only`/`build`; a declared risk can only *raise*
+  the effective class (`max(declared, classified)`); every command passes `tools::command_risk`
+  and runs via `exec::run_shell_sandboxed` with the resolved session sandbox. With auto→none only
+  `read_only` items may run unless `--sandbox none` is explicit. Working folders are confined to
+  allowed roots (the workspace root, `~/uh-constructs`, trusted `bench.roots`) and reject `/`, `~`,
+  HOME, harness home, and secret directories; cwd/class are re-validated at run time.
+- **Config (trusted `.harness/config.json`, untrusted config resets):**
+  `"bench": {"enabled": true, "roots": [], "auto_repair": false, "max_repairs": 2, "suggest": true}`.
+  The dashboard Workbench tab has a Bench ON/OFF toggle (writes `bench.enabled`), pack selector,
+  Import/Delete, item checkboxes with code risk chips, Approve all safe, per-item confirm Approve
+  for writes/network, Run/Stop, a dark auto-scrolling terminal streaming the item log every 500 ms,
+  repair cards, Copy report, History, and Suggested packs (source `uh`, never auto-run).
+- **Repair:** only code-detected environmental failures (exit 127, messages like command not found/
+  could not find Cargo.toml/not a git repository/ENOENT/unexpected argument, missing cwd) are sent
+  to the connected model with a fixed no-tools prompt and last-2KB output neutralized inside
+  `<untrusted>`. The strict JSON proposal is re-gated in code: confined cwd, `command_risk`,
+  single-line ≤2000, `classify(new) <= effective(original)`, not identical to original/previous.
+  It auto-applies only when `bench.auto_repair` is true, the gate passes, and the new class is
+  `read_only`/`build`; otherwise it waits for a click or `--approve-repair`. At most `max_repairs`
+  per item per run; real test failures are never repaired.
+- **Reports:** compact markdown (pack, UH version, OS, sandbox backend, summary table, failed items'
+  expectation failures + last 30 output lines, repairs applied), lines matching
+  `util::looks_like_secret` replaced with `[redacted]`, capped at 8 KB.
+- **Pluggable Constructor verify gate:** verify chain precedence is plan `verify` steps →
+  trusted `.harness/verify.json` (array or `{steps|verify:[...]}`; ignored untrusted) → detected test
+  command. Each chain runs through the bench runner inside the task worktree as run
+  `job-<id>-t<n>`, attached to the job; Network steps are refused, Writes/Build steps are allowed
+  inside the worktree, and every step must pass or the merge is blocked with feedback naming the
+  failing step. The director may propose extra stack-appropriate verify steps (validated like pack
+  items). Sources for suggestions: job end (`job-<id>` verify chain), built Promote plan
+  (`try-<candidate-slug>` test command), and `repeated_failure:*` gaps (`gap-<id>` last failing
+  command/cwd stored in Gap meta when not secret-looking).
+
 ## Attractor (v0.15.0)
 
 The Mind now **pulls**: each Candidate gets a deterministic pull score and a background Attractor
@@ -815,18 +886,19 @@ uh mind promote <candidate-id> [--dest PATH] [--force] [--json]
   Candidate → Confirmed (user or independent scout observation) or Decayed (decay_days or reject);
   Proposed Candidate → Active demotion when pull < threshold×demote_ratio and no promotion recorded.
   Proposed edges are shown for user Confirm/Reject; Promote stores plan origin/require_tests with
-  a neutralized goal template and does not start Construction. Next release (v0.16) will cover
+  a neutralized goal template and does not start Construction. Next release (v0.17) will cover
   probation/adoption/retirement and registering built tools; `promotion.auto_promote` remains inert.
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **18 scenarios / 90 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **22 scenarios / 104 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
 `compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
 `scout-gap-to-candidate`, `scout-thinking-model`, `scout-injection`,
 `scout-dry-run-and-network-policy`, `attractor-pull-and-proposal`,
-`attractor-edges-propose-decay-reject`, `attractor-promote-handoff`. `--json` emits a stable report
+`attractor-edges-propose-decay-reject`, `attractor-promote-handoff`, `bench-run-and-expect`,
+`bench-repair-guard`, `bench-pack-hostile`, `promote-goal-fenced`. `--json` emits a stable report
 (version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
@@ -1006,21 +1078,22 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.15.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.15.0)
-  — **Attractor:** deterministic Candidate pull scoring, background pass (decay stale proposals,
-  lexical/model edge proposals, pull recompute, Proposed promotion/demotion), edge review
-  (`proposals/confirm/reject`), Promote → Constructor plan with origin/require_tests and
-  neutralized constraints (never auto-starts Construction), dashboard Attractor panel/APIs,
-  status/doctor/context/query surfaces, plus v0.14.1 Scout/Constructor hardening (including H-1
-  sensitive source rejection, H-2 fail-closed installs, H-3 no install scripts by default).
+- **Latest release:** [`v0.16.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.16.0)
+  — **Workbench:** bench packs (JSON / fenced markdown), code risk classes with approval by class,
+  sandboxed sequential runner with streamed logs and code-evaluated expectations, code-gated
+  repair for environmental failures, dashboard Workbench tab + token-gated APIs, pluggable
+  Constructor verify chain (`job-<id>-t<n>`), UH-generated suggestions, redacted 8 KB reports,
+  CLI `uh bench ...`, proptest property tests, and v0.15 W-0 promotion-goal fence fix. Builds on
+  v0.15.0 Attractor, v0.14.1 Scout/Constructor hardening, and v0.14.0 Scout.
   `uh-macos-aarch64` (Developer ID signed), `uh-linux-x86_64`, `SHA256SUMS`; verified live
   self-update with SHA-256 verification.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 174 unit + 57 end-to-end CLI tests (**231 total**); offline `uh eval` = **18 scenarios /
-  90 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; full suite
-  passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN` both set and unset.
+- **Tests:** 192 unit + 60 end-to-end CLI + 5 property tests (**257 total**); offline `uh eval` =
+  **22 scenarios / 104 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+  clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
+  both set and unset.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
   rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,
@@ -1028,8 +1101,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   per-user secret store (`uh keys`, macOS Keychain / 0600 file); autonomy profiles (`plan` /
   `developer` / `locked`); worktree delegation + concurrent campaigns + merge gate; visual Control
   Room (`uh dashboard`) with **PC Mind Map**, **Orchestrator**, **Constructor Manager** (sequential
-  tasks, director direction, verification gate, feedback retries, automatic merge), **Sandbox**,
-  and unified **Live Trace**; Constructor Manager hardening (require-tests gate, configurable
+  tasks, director direction, pluggable verification chain, feedback retries, automatic merge),
+  **Workbench** (approval-gated bench packs, streamed sandbox runs, gated repairs, reports),
+  **Sandbox**, and unified **Live Trace**; Constructor Manager hardening (require-tests gate, configurable
   worker steps, path sanity checks, read-only source folders, scoped dependency installs, stale
   dashboard warning); persistent user-level **Mind** graph (gap capture, capability sync,
   read-only context injection, tools/CLI/REPL/dashboard surfaces); **Attractor** (deterministic

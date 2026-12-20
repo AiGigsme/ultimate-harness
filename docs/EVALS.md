@@ -35,20 +35,24 @@ uh eval --suite core          # suite selection (core is the default/current sui
 | `attractor-pull-and-proposal` | Seed Gap demand 4.0; eligible MIT Candidate X with Confirmed Addresses 0.8 becomes Proposed, GPL Candidate Y is scored but never Proposed with reason `not build_eligible`, overlapping Candidate Z has lower pull, and after two half-lives X demotes back to Active |
 | `attractor-edges-propose-decay-reject` | Lexical-only (no model) proposals are capped at <=0.4 Addresses / <=0.6 SimilarTo; rejecting one and advancing past decay_days decays the ignored proposal and never re-proposes the rejected pair; a scout run observing the same Candidate/Gap pair upgrades the proposal to Observed/Confirmed |
 | `attractor-promote-handoff` | `uh mind promote` stores a Constructor plan with `origin`, `require_tests=true`, `sources=[]`, no Constructor job, a goal carrying the non-negotiable constraints and neutralized sheet text, while force-promoting non-eligible GPL Candidate Y is refused |
+| `bench-run-and-expect` | `uh bench import` from stdin stores a pack whose items exercise exit_code (expected exit 1), stdout contains/not_contains, and JSON eq/gte/contains/exists expectations evaluated in code; a failing item reports exit + forbidden-output reasons; `uh bench report` produces markdown with summary/failures and `[redacted]` replacing secret-looking lines |
+| `bench-repair-guard` | Scripted repair model fixes a wrong-folder environmental failure and the safe cwd fix is auto-applied when `bench.auto_repair` is enabled (run passes); a proposal `rm -rf build && echo fixed` for a read-only item is rejected as riskier than original and its sentinel file stays intact; a real test failure makes no model call and gets no repair |
+| `bench-pack-hostile` | A pack with `cwd:"/"` is refused at import, an unknown-field pack is rejected, and a stored hostile pack with `rm -rf ~`, unapproved network, and unapproved write items marks all items refused with no logs created/execution: sentinel files are absent and the isolated home sentinel survives |
+| `promote-goal-fenced` | W-0 promotion goal: sheet What containing newlines, `Constraints (non-negotiable):`, and `</candidate-data>` is flattened and neutralized inside the quoted `what:` line within `<candidate-data>`; the real constraints header appears exactly once after `</candidate-data>` and the static last constraint bullet is the final line |
 
 ## JSON report schema
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.16.0",
   "suite": "core",
   "generated_at": "2026-12-18T...Z",
   "ok": true,
-  "passed": 18,
+  "passed": 22,
   "failed": 0,
-  "total": 18,
-  "checks_passed": 90,
-  "checks_total": 90,
+  "total": 22,
+  "checks_passed": 104,
+  "checks_total": 104,
   "scenarios": [
     {
       "name": "read-only",
@@ -70,7 +74,7 @@ release build on macOS and Linux and asserts `ok`.
 
 ## Baseline
 
-- Local baseline (release binary built from the tagged source): **18/18 scenarios, 90/90 checks**.
+- Local baseline (release binary built from the tagged source): **22/22 scenarios, 104/104 checks**.
 - The suite runs fully offline in a few seconds on macOS and Linux.
 
 ## External benchmarks (`τ²-bench`, Terminal-Bench/Harbor)

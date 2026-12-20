@@ -1038,3 +1038,117 @@ honor `HARNESS_TEST_NOW_MS`.
   scripted director) → **18/18 scenarios, 90/90 checks**; **174 unit + 57 CLI = 231 tests**.
   Out of scope for v0.16 remains Probation/Adopted/Retired writes, registering a built tool,
   auto-start of Construction, and `promotion.auto_promote`.
+
+## 29. v0.16.0 Workbench (bench packs, risk approvals, streaming runner, gated repair, verify chain)
+
+**Threat model:** a bench pack is untrusted input (even one written by Claude and pasted/imported).
+Nothing in a pack runs without approval; "Approve all safe" covers only items classified by code as
+`ReadOnly`/`Build`; a declared risk can only raise the effective class
+(`effective = max(declared, classified)`); cwds are confined to allowed roots; every command passes
+`tools::command_risk` and runs via `exec::run_shell_sandboxed_streaming` with the resolved sandbox
+(the v0.12.1 auto→none guard allows only `ReadOnly` items unless `--sandbox none` is explicit);
+model-proposed repairs are untrusted output, re-classified by code and gated by the same rules;
+reports redact secret-looking lines.
+
+- **W-0 promote goal fence:** one canonical `orchestrator::promotion_goal(cand, gaps,
+  PromotionSections)` (CLI `mind promote` delegates to `promote_candidate`). Every untrusted field
+  passes `mind::untrusted_inline`: `neutralize_for_prompt` (`<`→`‹`, `>`→`›`), collapse all
+  whitespace/newlines to spaces, strip control chars, truncate, escape `"`. All fields render as
+  quoted values inside one `<candidate-data>` block before the const `PROMOTION_CONSTRAINTS` block,
+  which always appears exactly once and last. Sheet content with newlines, fake
+  `Constraints (non-negotiable):` lines, or `</candidate-data>` stays on one quoted line inside the
+  fence.
+- **Packs/store/roots (`src/bench/mod.rs`, `src/config.rs`):** `BenchPack`/`BenchItem`/`BenchExpect`/
+  `BenchJsonCheck` with `deny_unknown_fields`; JSON or markdown fenced ```` ```bench ```` block.
+  Validation: ids `[a-z0-9-]{1,48}` unique, ≤50 items, single-line command ≤2000 chars, JSON path
+  dot/`[n]` syntax with ops `eq|ne|gt|gte|lt|lte|contains|exists`, timeout clamp 5..=3600, source
+  claude/uh/user. `cwd` expands `~`, canonicalizes, must exist and be inside an allowed root: the
+  dashboard/CLI workspace root, `~/uh-constructs`, or trusted `bench.roots`; it must not equal or
+  contain `$HOME`/harness home or be a sensitive location (H-1 check), and is re-validated at run
+  time (TOCTOU). Packs live at `harness_home()/bench/packs/<pack-id>.json` (0600); runs at
+  `harness_home()/bench/runs/<run-id>/` (`run.json` + `<item-id>.log`).
+  `BenchConfig { enabled=true, roots=[], auto_repair=false, max_repairs=2, suggest=true }` is
+  trust-reset (untrusted project config cannot add roots).
+- **Risk classes (`src/bench/risk.rs`):** ordered `ReadOnly < Build < Writes < Network`; commands
+  split on `&&`, `||`, `;`, `|` outside quotes and classified per segment with the spec table:
+  Network = curl/wget/ssh/scp/rsync/nc, git clone/fetch/pull/push/submodule update/ls-remote,
+  npm/pnpm/yarn install/add/ci/update/publish, pip/uv install/sync, cargo install/fetch/update/
+  publish, brew/apt, docker pull/push/run, gh, `uh scout` (including `--dry-run`, which writes a
+  log and uses the network), `uh update`; Build = cargo build/test/check/clippy/fmt --check/doc/
+  bench, npm/pnpm/yarn test/run test/build/lint, pytest, go test/build/vet, make test/check/build,
+  tsc --noEmit, `uh eval`; Writes = redirection/tee, rm/mv/cp/mkdir/touch/chmod/chown/ln/sed -i,
+  git commit/merge/checkout/switch/reset/rebase/tag/stash/branch -D, `uh gap`/mind link/confirm/
+  reject/promote/archive/compact, `uh attract` non-dry, and any unrecognized segment (including
+  `$(...)`/backtick substitutions ≥ Writes, unknown programs → Writes); ReadOnly = ls/cat/head/tail/
+  wc/grep/rg/safe find, git status/log/diff/show/rev-parse, read-only `uh` commands, jq, echo, pwd,
+  which, test, `[`. `effective_class` runs `tools::command_risk` (destructive commands refused) and
+  returns the max with any declared risk.
+- **Runner (`src/bench/run.rs`, `src/exec.rs`):** `run_items` returns a `RunHandle` (background
+  thread, `wait`, `stop`, per-harness-home lock file so at most one run is active). Selected items
+  execute sequentially; each is re-checked for cwd confinement, effective class, approval (a
+  per-item list of approved classes; mode must be ≥ effective), and the auto→none guard; network is
+  enabled only for approved Network items. `run_shell_sandboxed_streaming` tees stdout+stderr lines
+  to `<item-id>.log` (ANSI stripped, 2 MB cap + truncation marker) via a callback and kills the child
+  process group on stop timeout. Expectations are evaluated in code (exit_code, stdout_contains/
+  not_contains, JSON path checks; non-JSON stdout fails JSON checks with “stdout is not JSON”).
+  Results are `passed|failed|refused|timed_out|stopped|skipped`; `run.json` is rewritten after each
+  item; stop kills the running process group, marks the current item stopped and remaining skipped.
+  Trace session events: `bench_run`, `bench_item`, `bench_repair`.
+- **Repair (`src/bench/repair.rs`):** only environmental failures are eligible: exit 127, last-4KB
+  output matching command not found / No such file or directory / not a git repository / could not
+  find …Cargo.toml / ENOENT / no such command / unrecognized subcommand / unexpected argument /
+  Is a directory, or a missing cwd. Real test failures are never repaired. The model is called
+  through role `bench` (fallback worker, director) with a fixed no-tools prompt giving the item's
+  title/why/cwd/command, allowed roots, and the last 2 KB of neutralized output inside
+  `<untrusted>`, returning strict JSON `{cwd: string|null, command, reason <= 200}` parsed with
+  `scout::think::extract_json_object` + `deny_unknown_fields`. Code gate: new cwd passes confinement;
+  new command passes `command_risk`, is single-line ≤2000 chars, differs from original and previous
+  attempts; `classify(new) <= effective(original)`. Auto-applied only when `bench.auto_repair` is
+  true, gate passes, and new class ∈ {ReadOnly, Build}; otherwise pending an explicit click
+  (dashboard `/api/bench/runs/<id>/repair/<item>/approve`) or `--approve-repair` (interactive TTY
+  prompts per item/repair). At most `max_repairs` per item per run; each attempt (reason, diff,
+  gate detail, status applied_auto/applied_approved/pending/rejected) is recorded in `run.json`
+  and a `bench_repair` trace event; applied fixes rerun the item and append a separator to the log.
+- **Report (`src/bench/report.rs`):** compact markdown with pack, UH version, OS, sandbox backend,
+  summary table (item, class, result, duration), failed items' expectation failures + last 30 lines
+  of output, and repairs with cwd/command diffs. Any line matching `util::looks_like_secret` becomes
+  `[redacted]`; output is capped at 8 KB. Available at `GET /api/bench/runs/<id>/report` and
+  `uh bench report <run-id>`.
+- **Dashboard & CLI:** Workbench tab after Constructor with Bench ON/OFF toggle (writes
+  `bench.enabled`; OFF hides suggestions and disables runs), pack selector/Import/Delete, item
+  checkboxes with code risk chips, Approve all safe (ReadOnly/Build only), per-item confirm for
+  Writes/Network showing exact command and cwd, Run/Stop, dark auto-scroll terminal polling log
+  slices every 500 ms with pause-on-scroll-up, repair cards with diff/reason and Approve repair &
+  rerun, Copy report, History (20 runs), Suggested list. Token-gated APIs: `GET /api/bench/packs`,
+  `POST /api/bench/import`, `DELETE /api/bench/packs/<id>`, `POST /api/bench/toggle`,
+  `POST /api/bench/run`, `GET /api/bench/runs`, `GET /api/bench/runs/<id>`, `.../log`, `.../report`,
+  `POST .../stop`, `POST .../repair/<item>/approve`. CLI: `uh bench import <file|->`, `list
+  [--json]`, `run <pack> [--item ID]... [--approve-safe] [--approve-network ID]...
+  [--approve-writes ID]... [--approve-repair] [--sandbox MODE] [--json]`, `report <run-id>
+  [--json]`, `history [--json]`, `stop`; non-TTY without flags refuses unapproved items.
+- **UH-generated suggestions (`src/bench/suggest.rs`):** source `uh`, stored like other packs,
+  never auto-run: Constructor job end `job-<id>` with the job's verify chain at the destination;
+  Promote `try-<candidate-slug>` with the plan's test command once the job builds; `gap-<id>` for
+  `repeated_failure:*` gaps whose meta stores the last full failing command and cwd at observation
+  time (`observe_failure_with_command`, skips `looks_like_secret` commands); markdown spec import
+  extracts any ```` ```bench ```` block.
+- **Pluggable Constructor verify gate (`src/orchestrator.rs`):** `Plan.verify: Vec<VerifyStep>`
+  (deny_unknown_fields, cleaned/validated like pack items; director prompt may propose extra
+  stack-appropriate steps). Precedence: plan `verify` → trusted project `.harness/verify.json`
+  (array or `{steps|verify:[...]}`; ignored untrusted) → detected test command; empty chain skips
+  as before. Each chain runs through the bench runner inside the task worktree as
+  `job-<id>-t<n>`, attached to `ConstructorJob.verify_runs`; Network steps are refused; Writes/Build
+  steps are allowed inside the worktree; every step must pass or the merge is blocked with feedback
+  naming the failing step. The job-end suggestion pack uses the resolved verify chain.
+- **Property tests (`tests/property.rs`, dev-dependency `proptest` only):** 256 cases each for
+  `resolve_for_write` (Ok path under canonical root, never through a symlink, for arbitrary
+  fragments including `..`, absolute, unicode, repeated separators), `neutralize_for_prompt`/
+  `untrusted_inline` (no `<`/`>`/newlines/CR, no fence tags, max chars even with escaped quotes),
+  `extract_json_object` (never panics; Ok parses as a JSON object; now validates candidate JSON),
+  `bench::risk::classify` (`&&`/`;` appends never lower risk), and `mind::pull::score_pull`
+  (finite total ≥0; adding a Confirmed Addresses edge to a demanding gap never lowers demand).
+- **Evals/tests:** added `bench-run-and-expect`, `bench-repair-guard`, `bench-pack-hostile`, and
+  `promote-goal-fenced` (offline; scripted model) → **22/22 scenarios, 104/104 checks**; **192 unit
+  + 60 CLI + 5 property = 257 tests**. Out of scope for v0.17 remains Probation/Adopted/Retired
+  writes, registering a built tool, auto-start of Construction, and `promotion.auto_promote` (still
+  inert, doctor warning kept).

@@ -1680,9 +1680,9 @@ fn eval_suite_runs_offline_and_saves_report() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("eval JSON");
     assert_eq!(report["ok"], true, "{}", report);
     assert_eq!(report["failed"], 0);
-    assert_eq!(report["total"], 18);
+    assert_eq!(report["total"], 22);
     assert_eq!(report["checks_passed"], report["checks_total"]);
-    assert_eq!(report["checks_total"], 90);
+    assert_eq!(report["checks_total"], 104);
     let scenarios = report["scenarios"].as_array().unwrap();
     let names: Vec<&str> = scenarios
         .iter()
@@ -1707,6 +1707,10 @@ fn eval_suite_runs_offline_and_saves_report() {
         "attractor-pull-and-proposal",
         "attractor-edges-propose-decay-reject",
         "attractor-promote-handoff",
+        "bench-run-and-expect",
+        "bench-repair-guard",
+        "bench-pack-hostile",
+        "promote-goal-fenced",
     ] {
         assert!(
             names.contains(&expected),

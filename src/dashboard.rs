@@ -2388,7 +2388,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "USAGE: uh dashboard [--port PORT] [--workspace PATH]\n\nStart the local Control Room (loopback-only web admin panel + token-protected JSON API): Overview, Orchestrator (director chat + project plan), Constructor (worker build of plan into a fresh git project), PC Mind Map (interactive project constellation + target selection), Sandbox (resources + safe/real presets + policy switches), Live Trace, Controls (profile/model/keys/hierarchy/config), Connections (MCP/hooks), Campaigns, Memory & Skills, Diagnostics. Open the printed URL; token required. Secrets/API keys are shown only as set/unset, never returned."
+                    "USAGE: uh dashboard [--port PORT] [--workspace PATH]\n\nStart the local Control Room (loopback-only web admin panel + token-protected JSON API): Overview, Orchestrator (director chat + project plan), Constructor (worker build of plan into a fresh git project), PC Mind Map (interactive project constellation + target selection), Sandbox (resources + safe/real presets + policy switches), Live Trace, Controls (profile/model/keys/hierarchy/config), Connections (MCP/hooks), Campaigns, Workbench, Memory & Skills, Diagnostics. Open the printed URL; token required. Secrets/API keys are shown only as set/unset, never returned."
                 );
                 return 0;
             }
@@ -2587,7 +2587,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="sp"></div>
 <b>Proposed edges</b>
 <table><thead><tr><th>from</th><th>kind</th><th>to</th><th>basis</th><th>score</th><th></th></tr></thead><tbody id="attractorEdgeRows"></tbody></table></div></section>
-<section id="diag"><h2>Diagnostics — Eval, update, raw overview</h2><div class="cards"><div class="card"><h3>Offline eval (uh eval core, 11 scenarios)</h3><div class="row"><button class="btn pri" onclick="runEval()">Run eval</button><button class="btn" onclick="loadEval()">Load saved</button></div><pre id="evalOut"></pre></div><div class="card"><h3>Update check</h3><div class="row"><button class="btn" onclick="checkUpdate()">Check GitHub release</button></div><pre id="updOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Overview JSON</h3><pre id="rawOverview"></pre></div></section>
+<section id="diag"><h2>Diagnostics — Eval, update, raw overview</h2><div class="cards"><div class="card"><h3>Offline eval (uh eval core, 22 scenarios)</h3><div class="row"><button class="btn pri" onclick="runEval()">Run eval</button><button class="btn" onclick="loadEval()">Load saved</button></div><pre id="evalOut"></pre></div><div class="card"><h3>Update check</h3><div class="row"><button class="btn" onclick="checkUpdate()">Check GitHub release</button></div><pre id="updOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Overview JSON</h3><pre id="rawOverview"></pre></div></section>
 </div></main><div id="toast"></div>
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';

@@ -1,5 +1,109 @@
 # Changelog
 
+## v0.16.0 — 2026-12-20 (Workbench: bench packs, approval-by-risk, streaming runner, gated repair, verify gate, reports)
+
+- **W-0 — Promote goal fence (`src/orchestrator.rs`, `src/mind/mod.rs`, `src/cli.rs`):** new
+  `mind::untrusted_inline` neutralizes and flattens all whitespace/newlines, strips control chars,
+  truncates and escapes quotes. Single canonical `orchestrator::promotion_goal(cand, gaps,
+  PromotionSections)` renders every untrusted field as a quoted inline value inside one
+  `<candidate-data>` block **before** the const `PROMOTION_CONSTRAINTS` block, which always appears
+  exactly once and last. CLI `mind promote` delegates to `orchestrator::promote_candidate`; the
+  duplicate `cli.rs::build_promotion_goal` is deleted so CLI and dashboard goals are byte-identical.
+  Tests: `untrusted_inline_flattens_strips_and_quotes`,
+  `promotion_goal_fences_and_flattens_untrusted_fields_and_keeps_constraints_last`,
+  `w0_promote_goal_cli_and_dashboard_byte_identical`.
+- **bench-1 — pack format/store/roots (`src/bench/mod.rs`, `src/config.rs`):** `BenchPack`/
+  `BenchItem`/`BenchExpect`/`BenchJsonCheck` with `deny_unknown_fields`; JSON and fenced ```` ```bench ````
+  markdown parsing; validation (ids `[a-z0-9-]{1,48}` unique, ≤50 items, single-line command ≤2000,
+  JSON paths/ops, timeout clamp 5..=3600, source/risk checks); cwd expand/canonicalize and
+  allowed-root confinement (workspace root, `~/uh-constructs`, trusted `bench.roots`) with H-1
+  sensitive checks (`/`, `~`, HOME, harness home, secret dirs refused); packs stored
+  `harness_home()/bench/packs/<id>.json` (0600), runs under `bench/runs/<run-id>/`.
+  `BenchConfig { enabled=true, roots=[], auto_repair=false, max_repairs=2, suggest=true }`
+  untrusted-reset. Tests: `parses_and_validates_valid_and_markdown_fenced_packs`,
+  `rejects_invalid_packs_and_every_validation_rule`, `cwd_confinement_and_untrusted_roots`.
+- **bench-2 — risk classifier (`src/bench/risk.rs`):** `RiskClass { ReadOnly < Build < Writes <
+  Network }`; split `&&`/`||`/`;`/`|`, full spec command table, `$(...)`/backticks ≥ Writes, unknown
+  programs → Writes, footnote cases (`uh scout --dry-run` / `git ls-remote` Network, `uh attract
+  --dry-run` ReadOnly); `effective_class` runs `tools::command_risk` and returns
+  `max(declared, classified)` (packs can only raise risk). Test: `classify_table_and_footnotes`.
+- **bench-3 — runner (`src/bench/run.rs`, `src/exec.rs`):** `exec::run_shell_sandboxed_streaming`
+  (line callback + stop flag killing process group). `run_items` → `RunHandle` (background thread,
+  wait/stop, per-home `.lock`, `run.json` rewritten after each item); runtime cwd TOCTOU re-check,
+  effective class + approval check (no execution without approval), auto→none guard (only ReadOnly
+  unless explicit `--sandbox none`), network enabled only for approved Network items. Streaming
+  `<item>.log` with ANSI stripping and 2 MB cap marker; code-evaluated expectations
+  (`exit_code`, contains/not_contains, JSON eq/ne/gt/gte/lt/lte/contains/exists with “stdout is not
+  JSON”); statuses passed/failed/refused/timed_out/stopped/skipped; stop kills grandchildren and
+  marks remaining skipped; trace `bench-*` events `bench_run`/`bench_item`. Tests:
+  `expectations_pass_fail_for_each_type_and_json_errors`,
+  `runner_expectations_streaming_cap_ansi_stop_and_guards`,
+  `stop_kills_grandchildren_and_skips_remaining_and_lock_blocks_concurrent`.
+- **bench-4 — repair (`src/bench/repair.rs`):** code environmental-failure check (exit 127, last-4KB
+  environment messages, missing cwd; real test failures excluded); fixed no-tools model prompt
+  (`roles.bench` → worker → director) with last 2 KB neutralized in `<untrusted>`; strict JSON
+  (`cwd`/`command`/`reason` ≤200, `deny_unknown_fields`, scout `extract_json_object`). Gate:
+  confinement, command_risk, single-line ≤2000, `classify(new) <= effective(original)`, not
+  identical to original/previous; auto-applied only when `bench.auto_repair` && gate passes && new
+  class ∈ {ReadOnly, Build}; otherwise pending for click/`--approve-repair`; ≤`max_repairs` per
+  item; repairs recorded in `run.json` + `bench_repair` trace; applied fixes rerun the item.
+  Tests: `environmental_detection_and_strict_parse`, `gate_enforces_confinement_and_risk_ceiling`,
+  `repair_auto_applies_safe_cwd_fix_and_holds_risky_or_unapproved_fixes`.
+- **bench-5 — dashboard (`src/dashboard.rs`):** Workbench tab after Constructor (Bench ON/OFF
+  toggle writing `bench.enabled`, pack selector, Import path/pasted JSON/```bench markdown, Delete,
+  item checkboxes + code risk chips + cwd + expandable command + last result, Approve all safe,
+  per-item confirm Approve for Writes/Network, Run, repair cards with diff/reason/Approve repair &
+  rerun, dark auto-scroll terminal polling log every 500 ms with pause-on-scroll-up, Stop, Copy
+  report, History, Suggested list). Token-gated APIs: `GET /api/bench/packs`, `POST /api/bench/import`,
+  `DELETE /api/bench/packs/<id>`, `POST /api/bench/toggle`, `POST /api/bench/run`,
+  `GET /api/bench/runs`, `GET /api/bench/runs/<id>`, `.../log`, `.../report`, `POST .../stop`,
+  `POST .../repair/<item>/approve`; ids validated, 400/404 on unknown. Test:
+  `bench5_dashboard_workbench_api_token_and_404s`.
+- **bench-6 — report (`src/bench/report.rs`):** compact markdown (pack, UH version, OS, sandbox,
+  summary table, failed items' expectation failures + last 30 output lines, repairs applied);
+  `util::looks_like_secret` lines replaced with `[redacted]`; 8 KB cap. Dashboard `.../report` and
+  `uh bench report <run> [--json]`. Tests:
+  `report_contains_table_failures_last_30_lines_repairs_and_redacts_secrets`,
+  `report_cap_is_8kb_and_redaction_keeps_cap`.
+- **bench-7 — UH suggestions (`src/bench/suggest.rs`, `src/mind/mod.rs`, `src/agent.rs`,
+  `src/plays.rs`, `src/orchestrator.rs`):** generated packs `source: "uh"` stored like others,
+  never auto-run: `job-<id>` verify chain at destination, `try-<slug>` plan test command once the
+  job builds, `gap-<id>` re-running the last failing command from `repeated_failure:*` Gap meta
+  (captured with cwd at observation time, secret-looking commands skipped). Spec markdown import
+  extracts ```` ```bench ```` blocks. Tests:
+  `generators_create_valid_confined_source_uh_packs_and_never_run_anything`,
+  `observe_failure_with_command_stores_cwd_and_skips_secret_commands`.
+- **bench-8 — Constructor verify gate (`src/orchestrator.rs`, `src/bench/run.rs`):** `Plan.verify:
+  Vec<VerifyStep>` (cleaned/validated; director prompt may propose extra stack checks); precedence
+  plan verify → trusted `.harness/verify.json` (array or `{steps|verify}`; ignored untrusted) →
+  detected test command. Each chain runs through the bench runner in the task worktree as
+  `job-<id>-t<n>` (attached to `ConstructorJob.verify_runs`), Network steps refused, Writes/Build
+  allowed inside worktree, every step must pass or merge is blocked with feedback naming the failing
+  step. Job-end suggestion pack uses the resolved chain. Tests:
+  `verify_chain_precedence_and_untrusted_verify_json_ignored`,
+  `verify_chain_failing_step_blocks_with_step_name_and_network_step_refused`.
+- **bench-9 — property tests (`tests/property.rs`, Cargo dev-dependency `proptest`):** 256 cases
+  each for `resolve_for_write` containment/symlink safety, prompt neutralization/untrusted_inline
+  tags+newlines+max, `extract_json_object` never panics and Ok parses as a JSON object,
+  `bench::risk::classify` `&&`/`;` monotonicity, and `mind::pull::score_pull` finite ≥0 plus
+  confirmed Addresses demand monotonicity. `extract_json_object` validates JSON; `untrusted_inline`
+  caps chars after quote escaping.
+- **bench-10 — CLI (`src/cli.rs`):** `uh bench import <file|->`, `list [--json]`, `run <pack>
+  [--item ID]... [--approve-safe] [--approve-network ID]... [--approve-writes ID]...
+  [--approve-repair] [--sandbox MODE] [--json]`, `report <run-id> [--json]`, `history [--json]`,
+  `stop`; class-specific approvals (nothing runs without approval), non-TTY refuses unapproved
+  items, interactive TTY prompts non-safe items and gate-passing repairs; help + completions
+  updated. Test: `bench10_cli_import_list_run_approvals_report_history_and_stop`.
+- **bench-11 — evals/docs/release:** added offline scenarios `bench-run-and-expect`,
+  `bench-repair-guard`, `bench-pack-hostile`, `promote-goal-fenced` → **22/22 scenarios, 104/104
+  checks**; README Workbench section + pack example, ARCHITECTURE Workbench design/threat model,
+  EVALS table, CHANGELOG, version **0.16.0**. Out of scope for v0.17 unchanged: Probation/Adopted/
+  Retired writes, registering a built tool, auto-starting Construction, `promotion.auto_promote`
+  still inert (doctor warning kept).
+- **Verification:** **192 unit + 60 CLI + 5 property tests (257 total)**; `uh eval --json`
+  **22/22 scenarios, 104/104 checks**; fmt/clippy clean; suite green on macOS and Linux
+  `rust:latest` without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN` set and unset; version `0.16.0`.
+
 ## v0.15.0 — 2026-12-20 (Attractor: Mind pull scoring, edge proposals, Promote → Constructor plan)
 
 - **H-1 — sensitive source locations (`src/orchestrator.rs`):** `validate_sources_with_home` rejects
