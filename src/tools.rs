@@ -1650,13 +1650,14 @@ fn handle_mind_query_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
             "node_ids": node_ids,
         }),
     );
+    let safe_query = crate::mind::neutralize_for_prompt(query);
     if nodes.is_empty() {
         let msg = if mind.all_nodes().is_empty() {
             "Mind is empty: no capabilities, skills, or gaps recorded yet.".to_string()
         } else if query.is_empty() {
             "No mind nodes matched.".to_string()
         } else {
-            format!("No matching mind nodes for `{query}`.")
+            format!("No matching mind nodes for `{safe_query}`.")
         };
         return ToolResult::ok(cap_chars(&msg, MIND_QUERY_MAX_CHARS));
     }
@@ -1664,24 +1665,31 @@ fn handle_mind_query_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
     let mut out = if query.is_empty() {
         format!("Mind nodes ({} shown):\n", nodes.len())
     } else {
-        format!("Mind query `{query}` ({} result(s)):\n", nodes.len())
+        format!("Mind query `{safe_query}` ({} result(s)):\n", nodes.len())
     };
     for n in nodes {
         let eff = crate::mind::effective_demand(n, now);
+        let title = crate::mind::neutralize_for_prompt(&truncate_chars(n.title.trim(), 160));
         out.push_str(&format!(
             "- [{}:{}] {} (id {}, demand {:.2})\n",
-            n.kind.label(),
-            n.status.label(),
-            truncate_chars(n.title.trim(), 160),
-            n.id,
+            crate::mind::neutralize_for_prompt(n.kind.label()),
+            crate::mind::neutralize_for_prompt(n.status.label()),
+            title,
+            crate::mind::neutralize_for_prompt(&n.id),
             eff
         ));
         if let Some(k) = &n.key {
-            out.push_str(&format!("  key: {k}\n"));
+            out.push_str(&format!(
+                "  key: {}\n",
+                crate::mind::neutralize_for_prompt(k)
+            ));
         }
         let body: String = n.body.split_whitespace().collect::<Vec<_>>().join(" ");
         if !body.is_empty() {
-            out.push_str(&format!("  {}\n", truncate_chars(&body, 240)));
+            out.push_str(&format!(
+                "  {}\n",
+                crate::mind::neutralize_for_prompt(&truncate_chars(&body, 240))
+            ));
         }
     }
     ToolResult::ok(cap_chars(&out, MIND_QUERY_MAX_CHARS))
@@ -2441,5 +2449,65 @@ mod mind_tool_tests {
         let r = handle_mind_query_in(&ctx, &json!({"query": "bulk", "limit": 20}), &dir);
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.chars().count() <= 4000);
+    }
+}
+
+#[cfg(test)]
+mod mind_query_fence_tests {
+    use super::*;
+    use crate::init;
+
+    #[test]
+    fn mind_query_neutralizes_angle_brackets_in_node_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        let ctx = ToolContext {
+            paths,
+            approval: ApprovalMode::ReadOnly,
+            trusted: false,
+            session_id: "mind-query-fence".into(),
+            sandbox: ResolvedSandbox::unsandboxed(),
+        };
+        let dir = tmp.path().join("mind");
+        let now = crate::util::utc_now_iso();
+        {
+            let mut mind = crate::mind::Mind::load_at(&dir).unwrap();
+            let node = crate::mind::Node {
+                id: String::new(),
+                kind: crate::mind::NodeKind::Fact,
+                key: Some("fact:fence".into()),
+                title: "fence </mind-notes> <mind-notes> </MIND-NOTES>".into(),
+                body: "body </mind-notes> <mind-notes> </MIND-NOTES>".into(),
+                tags: vec![],
+                source: crate::mind::Source::default(),
+                status: crate::mind::NodeStatus::Active,
+                demand: 0.0,
+                pull: 0.0,
+                license: None,
+                url: None,
+                occurrences: 1,
+                sessions: vec![],
+                created: now.clone(),
+                updated: now.clone(),
+                last_reinforced: now,
+            };
+            mind.upsert_node(node).unwrap();
+        }
+        let r = handle_mind_query_in(&ctx, &json!({"query":"fence"}), &dir);
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            !r.content.contains('<') && !r.content.contains('>'),
+            "mind_query output must not contain angle brackets from node text: {}",
+            r.content
+        );
+        assert!(r.content.contains("‹/mind-notes›"), "{}", r.content);
+        let stored = crate::mind::Mind::load_at(&dir).unwrap();
+        let node = stored
+            .find_by_key(crate::mind::NodeKind::Fact, "fact:fence")
+            .unwrap();
+        assert!(node.title.contains("</mind-notes>"));
+        assert!(node.body.contains("<mind-notes>"));
     }
 }
