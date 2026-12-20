@@ -19,6 +19,17 @@ pub struct PullBreakdown {
     pub reasons: Vec<String>,
 }
 
+fn gap_resolved_for_other(m: &Mind, gap: &Node, candidate_id: &str) -> bool {
+    if let Some(sid) = gap.meta.get("satisfied_by").and_then(|v| v.as_str()) {
+        if sid != candidate_id {
+            if let Some(n) = m.get(sid) {
+                return matches!(n.status, NodeStatus::Probation | NodeStatus::Adopted);
+            }
+        }
+    }
+    false
+}
+
 fn edge_weight(e: &Edge, cfg: &AttractorConfig) -> f64 {
     match e.status {
         EdgeStatus::Confirmed => 1.0,
@@ -119,7 +130,10 @@ pub fn score_pull(
             continue;
         }
         let Some(gap) = m.get(&e.to) else { continue };
-        if gap.kind != NodeKind::Gap || gap.status == NodeStatus::Archived {
+        if gap.kind != NodeKind::Gap
+            || gap.status == NodeStatus::Archived
+            || gap_resolved_for_other(m, gap, candidate_id)
+        {
             continue;
         }
         let w = edge_weight(e, cfg);
@@ -159,6 +173,7 @@ pub fn score_pull(
             if other.kind != NodeKind::Gap
                 || other.status == NodeStatus::Archived
                 || other.id == *gid
+                || gap_resolved_for_other(m, other, candidate_id)
             {
                 continue;
             }

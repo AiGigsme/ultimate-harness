@@ -1029,13 +1029,50 @@ fn run_one_item(
                 sandbox.network = current_class == RiskClass::Network;
                 sandbox.build_network = false;
                 let exec_start = std::time::Instant::now();
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .map(|p| {
+                        // Prefer the directory of a `uh` executable in the
+                        // current exe's ancestor chain (cargo test binaries
+                        // live under target/debug/build/.../out).
+                        let mut dirs: Vec<String> = Vec::new();
+                        let mut cur = p.parent().map(|d| d.to_path_buf());
+                        for _ in 0..8 {
+                            let Some(d) = cur else { break };
+                            if d.join("uh").is_file() {
+                                let ds = d.to_string_lossy().to_string();
+                                if !dirs.contains(&ds) {
+                                    dirs.push(ds);
+                                }
+                                break;
+                            }
+                            cur = d.parent().map(|x| x.to_path_buf());
+                        }
+                        if dirs.is_empty() {
+                            if let Some(d) = p.parent() {
+                                dirs.push(d.to_string_lossy().to_string());
+                            }
+                        }
+                        dirs.join(":")
+                    })
+                    .unwrap_or_default();
+                let old_path = std::env::var("PATH").unwrap_or_default();
+                let path_env = if exe_dir.is_empty() {
+                    old_path
+                } else {
+                    format!("{exe_dir}:{old_path}")
+                };
+                let home_env = opts.home.to_string_lossy().to_string();
+                let mut exec_env: Vec<(&str, &str)> = HARDENED_GIT_ENV.to_vec();
+                exec_env.push(("PATH", path_env.as_str()));
+                exec_env.push(("HARNESS_HOME", home_env.as_str()));
                 let cmd_out = crate::exec::run_shell_sandboxed_streaming(
                     &root,
                     &current_command,
                     item.timeout_secs,
                     false,
                     None,
-                    HARDENED_GIT_ENV,
+                    &exec_env,
                     &sandbox,
                     Some(Arc::clone(&cb)),
                     Some(Arc::clone(stop_flag)),

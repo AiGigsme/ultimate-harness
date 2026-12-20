@@ -193,10 +193,483 @@ pub fn load_manifest(project_dir: &Path) -> Result<ToolManifest, String> {
     parse_manifest(&text, project_dir)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StartOptions {
+    pub approve_entry: bool,
+    pub approve_network: bool,
+    pub sandbox_mode: Option<crate::sandbox::SandboxMode>,
+}
+
+pub fn fit_probation_pack_id(prefix: &str, slug: &str) -> String {
+    let mut s = format!("{prefix}{slug}");
+    if s.len() > 48 {
+        s.truncate(48);
+        while s.ends_with('-') {
+            s.pop();
+        }
+    }
+    s
+}
+
+fn prompt_yes(question: &str) -> bool {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn remove_snapshot_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o755));
+            if let Ok(rd) = fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if let Ok(md) = fs::symlink_metadata(&p) {
+                        if md.is_dir() && !md.file_type().is_symlink() {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn rollback_probation_start(home: &Path, slug: &str, install_dir: &Path) {
+    let _ = with_registry_lock(home, |reg| {
+        reg.retain(|e| e.slug != slug);
+        Ok(())
+    });
+    remove_snapshot_dir(install_dir);
+}
+
+/// Start probation for a built, promoted Proposed Candidate (life-4).
+/// Validates preconditions in code, snapshots the built project, runs the
+/// generated `probation-entry-<slug>` bench pack with explicit approvals, and
+/// only on success flips the candidate to Probation and marks addressed Gaps
+/// satisfied_by it. Rolls back the registry/snapshot on entry failure.
+pub fn start_probation_at(
+    home: &Path,
+    workspace_root: &Path,
+    candidate_id: &str,
+    opts: &StartOptions,
+) -> Result<serde_json::Value, String> {
+    use crate::mind::{EdgeKind, EdgeStatus, Mind, NodeKind, NodeStatus};
+    let mind_dir = home.join("mind");
+    let m = Mind::load_at(&mind_dir).map_err(|e| format!("mind: {e}"))?;
+    let cand = m
+        .get(candidate_id)
+        .or_else(|| m.find_by_key(NodeKind::Candidate, candidate_id))
+        .cloned()
+        .ok_or_else(|| format!("candidate not found: {candidate_id}"))?;
+    if cand.kind != NodeKind::Candidate {
+        return Err(format!("node {} is not a Candidate", cand.id));
+    }
+    if cand.status != NodeStatus::Proposed {
+        return Err(format!(
+            "candidate {} status is {}; start probation requires Proposed",
+            cand.id,
+            cand.status.label()
+        ));
+    }
+    let build_eligible = cand.meta.get("build_eligible").and_then(|v| v.as_bool()) == Some(true);
+    let archived = cand.meta.get("archived").and_then(|v| v.as_bool()) == Some(true);
+    if !build_eligible {
+        return Err(format!(
+            "candidate {} is not build_eligible; refusing start probation",
+            cand.id
+        ));
+    }
+    if archived {
+        return Err(format!(
+            "candidate {} is archived; refusing start probation",
+            cand.id
+        ));
+    }
+    let promo = cand.meta.get("promotion").and_then(|v| v.as_object());
+    let promo_status = promo
+        .and_then(|o| o.get("status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if promo_status != "built" {
+        return Err(format!(
+            "candidate {} promotion status is `{}`; start probation requires built",
+            cand.id,
+            if promo_status.is_empty() {
+                "missing"
+            } else {
+                promo_status
+            }
+        ));
+    }
+    let dest_str = promo
+        .and_then(|o| o.get("dest"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("promotion destination missing for candidate {}", cand.id))?;
+    let dest = PathBuf::from(dest_str);
+    if !dest.is_dir() {
+        return Err(format!(
+            "promoted destination does not exist: {}",
+            dest.display()
+        ));
+    }
+    let manifest = load_manifest(&dest)?;
+    let slug = manifest.name.clone();
+    if manifest.needs.network && !opts.approve_network {
+        return Err(format!(
+            "manifest for tool `{slug}` requires network approval; network access needs explicit approval at probation start (--approve-network)"
+        ));
+    }
+    let mut gap_ids: Vec<String> = Vec::new();
+    for e in m.all_edges() {
+        if e.kind != EdgeKind::Addresses || e.status == EdgeStatus::Decayed || e.from != cand.id {
+            continue;
+        }
+        if let Some(g) = m.get(&e.to) {
+            if g.kind == NodeKind::Gap
+                && g.status != NodeStatus::Archived
+                && !gap_ids.contains(&g.id)
+            {
+                gap_ids.push(g.id.clone());
+            }
+        }
+    }
+    if load_registry_at(home)?
+        .iter()
+        .any(|e| e.slug == slug && matches!(e.status.as_str(), "probation" | "adopted"))
+    {
+        return Err(format!("adopted tool `{slug}` is already active"));
+    }
+    let paths = HarnessPaths::new(workspace_root);
+    let trusted = crate::config::is_trusted_at(home, &paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    // Generate + save the entry bench pack.
+    let pack_id = fit_probation_pack_id("probation-entry-", &slug);
+    let dest_s = dest.to_string_lossy().to_string();
+    let pack = crate::bench::BenchPack {
+        bench_version: 1,
+        id: pack_id.clone(),
+        title: format!("Probation entry checks for {slug}"),
+        source: "uh".to_string(),
+        items: vec![
+            crate::bench::BenchItem {
+                id: "test-command".to_string(),
+                title: "manifest test command".to_string(),
+                why: "uh-tool.json test_command must pass in the built project".to_string(),
+                cwd: dest_s.clone(),
+                command: manifest.test_command.clone(),
+                risk: None,
+                timeout_secs: 1800,
+                expect: crate::bench::BenchExpect::default(),
+            },
+            crate::bench::BenchItem {
+                id: "check-manifest".to_string(),
+                title: "check uh-tool.json".to_string(),
+                why: "Strict manifest validation (paths/runtime/no shell)".to_string(),
+                cwd: dest_s.clone(),
+                command: "uh adopted check-manifest .".to_string(),
+                risk: None,
+                timeout_secs: 300,
+                expect: crate::bench::BenchExpect::default(),
+            },
+            crate::bench::BenchItem {
+                id: "smoke".to_string(),
+                title: "smoke adopted server".to_string(),
+                why: "Launch fresh frozen snapshot under sandbox (MCP initialize/tools/list or cli --help)".to_string(),
+                cwd: dest_s,
+                command: format!("uh adopted smoke {slug}"),
+                risk: None,
+                timeout_secs: 300,
+                expect: crate::bench::BenchExpect::default(),
+            },
+        ],
+    };
+    let mut pack_check = pack.clone();
+    crate::bench::validate_pack_structure(&mut pack_check)?;
+    crate::bench::save_pack_at(home, &pack)?;
+    // Fresh frozen snapshot + provisional registry entry so smoke can launch it.
+    let snapshot = install_snapshot_at(home, &slug, &dest)?;
+    let started_at = crate::util::utc_now_iso();
+    let network_approved = manifest.needs.network && opts.approve_network;
+    let entry = RegistryEntry {
+        slug: slug.clone(),
+        candidate_id: cand.id.clone(),
+        gap_ids: gap_ids.clone(),
+        status: "probation".to_string(),
+        tree_sha: snapshot.tree_sha.clone(),
+        install_dir: snapshot.install_dir.to_string_lossy().to_string(),
+        manifest: manifest.clone(),
+        network_approved,
+        started_at: started_at.clone(),
+        decided_at: String::new(),
+        decision_reason: String::new(),
+        extended: false,
+    };
+    if let Err(e) = with_registry_lock(home, |reg| {
+        reg.retain(|x| x.slug != slug || x.status == "retired");
+        reg.push(entry.clone());
+        Ok(())
+    }) {
+        rollback_probation_start(home, &slug, &snapshot.install_dir);
+        return Err(e);
+    }
+    // Run entry bench pack.
+    let mut bench_cfg = cfg.bench.clone();
+    bench_cfg.enabled = true;
+    bench_cfg.auto_repair = false;
+    let sandbox = match crate::sandbox::ResolvedSandbox::resolve(
+        &cfg.sandbox,
+        opts.sandbox_mode,
+        None,
+        &paths.root,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            rollback_probation_start(home, &slug, &snapshot.install_dir);
+            return Err(e);
+        }
+    };
+    let requested = opts.sandbox_mode.unwrap_or(cfg.sandbox.mode);
+    let mut run_opts =
+        crate::bench::run::RunOptions::new(&paths.root, &bench_cfg, sandbox, requested);
+    run_opts.home = home.to_path_buf();
+    run_opts.user_home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from);
+    let mut approvals: crate::bench::run::Approvals = std::collections::BTreeMap::new();
+    if opts.approve_entry
+        || prompt_yes(&format!(
+            "Approve and run probation entry bench pack `{pack_id}` for tool `{slug}`?"
+        ))
+    {
+        for it in &pack.items {
+            if let Ok(class) = crate::bench::risk::effective_class(&it.command, it.risk.as_deref())
+            {
+                approvals.insert(it.id.clone(), vec![class]);
+            }
+        }
+    }
+    let run_id = match crate::bench::run::run_items(&pack, &[], &approvals, run_opts) {
+        Ok(handle) => {
+            let rid = handle.run_id.clone();
+            match handle.wait() {
+                Ok(run) => {
+                    if run.status != "passed" {
+                        let failed: Vec<String> = run
+                            .items
+                            .iter()
+                            .filter(|i| i.status != "passed")
+                            .map(|i| format!("{}: {} ({})", i.id, i.status, i.reasons.join("; ")))
+                            .collect();
+                        rollback_probation_start(home, &slug, &snapshot.install_dir);
+                        return Err(format!(
+                            "entry bench failed (run {rid}): {}",
+                            failed.join("; ")
+                        ));
+                    }
+                    rid
+                }
+                Err(e) => {
+                    rollback_probation_start(home, &slug, &snapshot.install_dir);
+                    return Err(format!("entry bench failed: {e}"));
+                }
+            }
+        }
+        Err(e) => {
+            rollback_probation_start(home, &slug, &snapshot.install_dir);
+            return Err(format!("entry bench failed: {e}"));
+        }
+    };
+    // Flip candidate to Probation, mark probation meta, gaps satisfied_by.
+    let sessions_window = cfg.mind.promotion.probation_sessions;
+    let mind_res = crate::mind::with_mind_lock(&mind_dir, |mind| {
+        let mut c = mind
+            .get(&cand.id)
+            .cloned()
+            .ok_or_else(|| format!("candidate disappeared: {}", cand.id))?;
+        c.status = NodeStatus::Probation;
+        c.meta.insert(
+            "probation".to_string(),
+            serde_json::json!({
+                "slug": slug,
+                "started_at": started_at,
+                "sessions_window": sessions_window,
+                "entry_run_id": run_id,
+            }),
+        );
+        mind.upsert_node(c)?;
+        for gid in &gap_ids {
+            if let Some(mut g) = mind.get(gid).cloned() {
+                g.meta
+                    .insert("satisfied_by".to_string(), serde_json::json!(cand.id));
+                mind.upsert_node(g)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = mind_res {
+        rollback_probation_start(home, &slug, &snapshot.install_dir);
+        return Err(e);
+    }
+    log_adopted_event(
+        &paths,
+        serde_json::json!({
+            "type": "PROBATION_STARTED",
+            "candidate_id": cand.id,
+            "slug": slug,
+            "started_at": started_at,
+            "entry_run_id": run_id,
+            "gap_ids": gap_ids,
+        }),
+    );
+    Ok(serde_json::json!({
+        "ok": true,
+        "candidate_id": cand.id,
+        "slug": slug,
+        "status": "probation",
+        "tree_sha": snapshot.tree_sha,
+        "install_dir": snapshot.install_dir.to_string_lossy(),
+        "scratch_dir": snapshot.scratch_dir.to_string_lossy(),
+        "entry_run_id": run_id,
+        "entry_pack": pack_id,
+        "network_approved": network_approved,
+        "started_at": started_at,
+        "gap_ids": gap_ids,
+    }))
+}
+
+pub fn cli_start(args: &[String]) -> i32 {
+    let mut json_out = false;
+    let mut workspace: Option<String> = None;
+    let mut candidate: Option<String> = None;
+    let mut approve_entry = false;
+    let mut approve_network = false;
+    let mut sandbox_mode: Option<crate::sandbox::SandboxMode> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "USAGE: uh adopted start <candidate-id> [--approve-entry|--yes] [--approve-network] [--sandbox MODE] [--json] [--workspace PATH]\\n\\nStart probation for a built, promoted Proposed Candidate: validates preconditions + uh-tool.json, snapshots the built project, runs the generated probation-entry-<slug> bench pack (interactive prompt or --approve-entry; network needs separate --approve-network), then marks the candidate Probation and its Gaps satisfied."
+                );
+                return 0;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--approve-entry" | "--yes" | "-y" => {
+                approve_entry = true;
+                i += 1;
+            }
+            "--approve-network" => {
+                approve_network = true;
+                i += 1;
+            }
+            "--workspace" | "-C" => {
+                if i + 1 >= args.len() {
+                    crate::ui::err("--workspace requires a value");
+                    return 2;
+                }
+                workspace = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--sandbox" => {
+                if i + 1 >= args.len() {
+                    crate::ui::err("--sandbox requires a value");
+                    return 2;
+                }
+                match crate::sandbox::SandboxMode::parse(&args[i + 1]) {
+                    Ok(m) => sandbox_mode = Some(m),
+                    Err(e) => {
+                        crate::ui::err(&e);
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            a if a.starts_with('-') => {
+                crate::ui::err(&format!("unknown option `{a}`"));
+                return 2;
+            }
+            other => {
+                if candidate.is_none() {
+                    candidate = Some(other.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+    let Some(candidate) = candidate else {
+        crate::ui::err("usage: uh adopted start <candidate-id>");
+        return 2;
+    };
+    let root = match crate::util::workspace_root(workspace.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::ui::err(&e);
+            return 1;
+        }
+    };
+    if !approve_network
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && prompt_yes(
+            "If the tool manifest requires network access, approve it for this adopted tool?",
+        )
+    {
+        approve_network = true;
+    }
+    let opts = StartOptions {
+        approve_entry,
+        approve_network,
+        sandbox_mode,
+    };
+    let home = crate::util::harness_home();
+    match start_probation_at(&home, &root, &candidate, &opts) {
+        Ok(v) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                crate::ui::ok(&format!(
+                    "Started probation for `{}` (candidate {}); entry run {}; snapshot {}",
+                    v["slug"].as_str().unwrap_or(""),
+                    v["candidate_id"].as_str().unwrap_or(""),
+                    v["entry_run_id"].as_str().unwrap_or(""),
+                    v["install_dir"].as_str().unwrap_or("")
+                ));
+            }
+            0
+        }
+        Err(e) => {
+            crate::ui::err(&e);
+            1
+        }
+    }
+}
+
 pub fn cli_dispatch(args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("check-manifest") => cli_check_manifest(&args[1..]),
         Some("smoke") => cli_smoke(&args[1..]),
+        Some("start") => cli_start(&args[1..]),
         Some("--help") | Some("-h") | None => {
             println!(
                 "USAGE: uh adopted check-manifest <dir> [--json]\n\nAdopted tool lifecycle commands (see `uh adopted --help` in v0.17)."
@@ -1643,5 +2116,293 @@ for line in sys.stdin:
         assert!(warnings.iter().any(|w| w.contains("allow_unsandboxed")));
         let (untrusted, _) = raw.effective_for_trust(false);
         assert_eq!(untrusted.adopted, AdoptedConfig::default());
+    }
+}
+
+#[cfg(test)]
+mod probation_tests {
+    use super::*;
+    use crate::config::AttractorConfig;
+    use crate::mind::{
+        Edge, EdgeKind, EdgeOrigin, EdgeStatus, Mind, Node, NodeKind, NodeStatus, Origin, Source,
+        pull::score_pull,
+    };
+
+    fn fixture_project(root: &Path, test_cmd: &str, network: bool) {
+        fs::create_dir_all(root).unwrap();
+        fs::write(
+            root.join("server.py"),
+            r#"import sys, json
+for line in sys.stdin:
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    if req.get("method") == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":req.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"f","version":"1"}}}), flush=True)
+    elif req.get("method") == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":req.get("id"),"result":{"tools":[{"name":"echo","description":"e","inputSchema":{"type":"object"}}]}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("uh-tool.json"),
+            serde_json::json!({
+                "manifest_version": 1,
+                "name": "pdf-text",
+                "kind": "mcp_stdio",
+                "command": "python3",
+                "args": ["server.py"],
+                "needs": {"network": network},
+                "test_command": test_cmd,
+                "description": "PDF text fixture"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn node(id: &str, kind: NodeKind, key: &str, status: NodeStatus) -> Node {
+        let now = crate::util::utc_now_iso();
+        Node {
+            id: id.into(),
+            kind,
+            key: Some(key.into()),
+            title: format!("{kind:?} {id}"),
+            body: "body".into(),
+            tags: vec![],
+            source: Source {
+                origin: Origin::Scout,
+                reference: None,
+            },
+            status,
+            demand: 0.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: now.clone(),
+            updated: now.clone(),
+            last_reinforced: now,
+            meta: serde_json::Map::new(),
+        }
+    }
+
+    fn edge(id: &str, from: &str, to: &str, kind: EdgeKind) -> Edge {
+        Edge {
+            id: id.into(),
+            from: from.into(),
+            to: to.into(),
+            kind,
+            confidence: 0.8,
+            origin: EdgeOrigin::Observed,
+            status: EdgeStatus::Confirmed,
+            created: String::new(),
+            last_reinforced: String::new(),
+            meta: Default::default(),
+        }
+    }
+
+    fn candidate_node(id: &str, status: NodeStatus, meta: serde_json::Value) -> Node {
+        let mut n = node(id, NodeKind::Candidate, &format!("candidate:{id}"), status);
+        n.title = "acme/mit-pdf".into();
+        let mut base = serde_json::json!({
+            "build_eligible": true,
+            "archived": false,
+            "stars": 100,
+            "last_activity": crate::util::utc_now_iso()
+        });
+        if let (Some(b), Some(m)) = (base.as_object_mut(), meta.as_object()) {
+            for (k, v) in m {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        if let serde_json::Value::Object(m) = base {
+            n.meta = m;
+        }
+        n
+    }
+
+    #[test]
+    fn start_preconditions_entry_failure_rollback_happy_path_and_competitor_pull_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(ws.join(".harness")).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        fs::write(
+            ws.join(".harness/config.json"),
+            serde_json::json!({"version":1,"sandbox":{"mode":"none"},"bench":{"enabled":true}})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join("trust.json"),
+            serde_json::json!({"trusted":[ws_canon],"profiles":{}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join("config.json"),
+            serde_json::json!({"adopted":{"allow_unsandboxed":true}}).to_string(),
+        )
+        .unwrap();
+        let dest = ws.join("built-tool");
+        fixture_project(&dest, "true", false);
+        let dest_bad = ws.join("bad-tool");
+        fs::create_dir_all(&dest_bad).unwrap();
+        fs::write(dest_bad.join("uh-tool.json"), "{bad").unwrap();
+        let dest_net = ws.join("net-tool");
+        fixture_project(&dest_net, "true", true);
+        let dest_fail = ws.join("fail-tool");
+        fixture_project(&dest_fail, "test 1 = 2", false);
+        let dest_s = dest.to_string_lossy().to_string();
+
+        let mind_dir = home.join("mind");
+        let mut m = Mind::load_at(&mind_dir).unwrap();
+        let mut gap = node("n_gap", NodeKind::Gap, "user:pdf", NodeStatus::Active);
+        gap.demand = 4.0;
+        gap.title = "Need PDF reader".into();
+        m.upsert_node(gap).unwrap();
+        let mut comp = candidate_node("n_comp", NodeStatus::Active, serde_json::json!({}));
+        comp.title = "other-pdf".into();
+        m.upsert_node(comp).unwrap();
+        m.upsert_edge(edge("e_comp", "n_comp", "n_gap", EdgeKind::Addresses))
+            .unwrap();
+
+        let built =
+            |dest: &Path| serde_json::json!({"status":"built","dest":dest.to_string_lossy()});
+        // Precondition failure candidates.
+        m.upsert_node(candidate_node(
+            "c_active",
+            NodeStatus::Active,
+            serde_json::json!({"promotion": built(&dest)}),
+        ))
+        .unwrap();
+        m.upsert_node(candidate_node(
+            "c_partial",
+            NodeStatus::Proposed,
+            serde_json::json!({"promotion": {"status":"partial","dest":dest_s}}),
+        ))
+        .unwrap();
+        m.upsert_node(candidate_node(
+            "c_gpl",
+            NodeStatus::Proposed,
+            serde_json::json!({"build_eligible":false,"promotion": built(&dest)}),
+        ))
+        .unwrap();
+        m.upsert_node(candidate_node(
+            "c_arch",
+            NodeStatus::Proposed,
+            serde_json::json!({"archived":true,"promotion": built(&dest)}),
+        ))
+        .unwrap();
+        m.upsert_node(candidate_node("c_nodest", NodeStatus::Proposed, serde_json::json!({"promotion": {"status":"built","dest": ws.join("nope").to_string_lossy()}}))).unwrap();
+        m.upsert_node(candidate_node(
+            "c_badman",
+            NodeStatus::Proposed,
+            serde_json::json!({"promotion": built(&dest_bad)}),
+        ))
+        .unwrap();
+        m.upsert_node(candidate_node(
+            "c_net",
+            NodeStatus::Proposed,
+            serde_json::json!({"promotion": built(&dest_net)}),
+        ))
+        .unwrap();
+        m.upsert_node(candidate_node(
+            "c_fail",
+            NodeStatus::Proposed,
+            serde_json::json!({"promotion": built(&dest_fail)}),
+        ))
+        .unwrap();
+        let target = candidate_node(
+            "n_target",
+            NodeStatus::Proposed,
+            serde_json::json!({"promotion": built(&dest)}),
+        );
+        m.upsert_node(target).unwrap();
+        m.upsert_edge(edge("e_target", "n_target", "n_gap", EdgeKind::Addresses))
+            .unwrap();
+        let before = score_pull(
+            &m,
+            "n_comp",
+            &AttractorConfig::default(),
+            crate::util::effective_now_ms(),
+        )
+        .unwrap();
+        drop(m);
+
+        let base = StartOptions {
+            approve_entry: true,
+            approve_network: false,
+            sandbox_mode: None,
+        };
+        let pairs: Vec<(&str, &str)> = vec![
+            ("c_active", "Proposed"),
+            ("c_partial", "built"),
+            ("c_gpl", "build_eligible"),
+            ("c_arch", "archived"),
+            ("c_nodest", "does not exist"),
+            ("c_badman", "uh-tool.json"),
+            ("c_net", "network"),
+        ];
+        for (cid, needle) in pairs {
+            let err = start_probation_at(&home, &ws, cid, &base).unwrap_err();
+            assert!(
+                err.to_lowercase().contains(&needle.to_lowercase()),
+                "{cid}: {err}"
+            );
+        }
+        // Failing entry bench -> rollback, candidate stays Proposed, no registry entry.
+        let err = start_probation_at(&home, &ws, "c_fail", &base).unwrap_err();
+        assert!(err.contains("entry bench failed"), "{err}");
+        assert!(load_registry_at(&home).unwrap().is_empty());
+        let m = Mind::load_at(&mind_dir).unwrap();
+        assert_eq!(m.get("c_fail").unwrap().status, NodeStatus::Proposed);
+        // Happy path.
+        let out = start_probation_at(&home, &ws, "n_target", &base).unwrap();
+        assert_eq!(out["slug"], "pdf-text");
+        let entry_run = out["entry_run_id"].as_str().unwrap_or("");
+        assert!(!entry_run.is_empty());
+        let reg = load_registry_at(&home).unwrap();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg[0].status, "probation");
+        assert_eq!(reg[0].slug, "pdf-text");
+        assert_eq!(reg[0].candidate_id, "n_target");
+        verify_snapshot(&reg[0]).unwrap();
+        let m = Mind::load_at(&mind_dir).unwrap();
+        let cand = m.get("n_target").unwrap();
+        assert_eq!(cand.status, NodeStatus::Probation);
+        assert_eq!(cand.meta["probation"]["slug"], "pdf-text");
+        assert_eq!(cand.meta["probation"]["sessions_window"], 10);
+        assert!(cand.meta["probation"]["started_at"].as_str().is_some());
+        let gap = m.get("n_gap").unwrap();
+        assert_eq!(gap.meta["satisfied_by"], "n_target");
+        // Competitor pull demand drops to satisfied-away zero.
+        let after = score_pull(
+            &m,
+            "n_comp",
+            &AttractorConfig::default(),
+            crate::util::effective_now_ms(),
+        )
+        .unwrap();
+        assert!(before.demand > 1.0, "{before:?}");
+        assert!(after.demand.abs() < 1e-9, "after={after:?}");
+        assert!(
+            after.total < before.total,
+            "before={before:?} after={after:?}"
+        );
+        assert!(
+            home.join("bench/packs/probation-entry-pdf-text.json")
+                .is_file()
+        );
+        let paths = HarnessPaths::new(&ws);
+        let log = fs::read_to_string(paths.sessions.join("adopted.jsonl")).unwrap();
+        assert!(log.contains("PROBATION_STARTED"), "{log}");
+        // Network manifest needs separate approval naming the tool.
+        let err = start_probation_at(&home, &ws, "c_net", &base).unwrap_err();
+        assert!(err.contains("network") && err.contains("pdf-text"), "{err}");
     }
 }
