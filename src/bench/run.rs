@@ -607,6 +607,19 @@ pub fn run_items(
     approvals: &Approvals,
     opts: RunOptions,
 ) -> Result<RunHandle, String> {
+    run_items_named(pack, item_ids, approvals, opts, None)
+}
+
+/// Like [`run_items`], with an optional explicit run id (used by Constructor
+/// verify chains, e.g. `job-<id>-t<n>`). Existing run dirs for that id are
+/// replaced while holding the per-home run lock.
+pub fn run_items_named(
+    pack: &BenchPack,
+    item_ids: &[String],
+    approvals: &Approvals,
+    opts: RunOptions,
+    run_id_override: Option<&str>,
+) -> Result<RunHandle, String> {
     let mut validated_pack = pack.clone();
     validate_pack_structure(&mut validated_pack)?;
     let pack = &validated_pack;
@@ -629,9 +642,20 @@ pub fn run_items(
             .collect()
     };
     let run_base = runs_dir_at(&opts.home);
-    let run_id = new_run_id(&run_base);
+    let run_id = match run_id_override {
+        Some(id) => {
+            if !valid_run_id(id) {
+                return Err(format!("invalid run id `{id}`"));
+            }
+            id.to_string()
+        }
+        None => new_run_id(&run_base),
+    };
     let lock = acquire_lock(&opts.home, &run_id)?;
     let run_dir = run_base.join(&run_id);
+    if run_id_override.is_some() && run_dir.exists() {
+        let _ = fs::remove_dir_all(&run_dir);
+    }
     fs::create_dir_all(&run_dir).map_err(|e| format!("create run dir: {e}"))?;
     let run_items: Vec<RunItem> = selected
         .iter()

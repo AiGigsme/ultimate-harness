@@ -86,6 +86,20 @@ pub struct Plan {
     pub require_tests: Option<bool>,
     #[serde(default)]
     pub sources: Vec<String>,
+    /// Optional Constructor verify chain (v0.16 bench-8). Empty -> trusted
+    /// .harness/verify.json -> detected test command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify: Vec<VerifyStep>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyStep {
+    #[serde(default)]
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub risk: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -135,6 +149,9 @@ pub struct ConstructorJob {
     pub sources: Vec<ConstructorSource>,
     #[serde(default)]
     pub note: String,
+    /// Workbench verify run ids attached to this job (`job-<id>-t<n>`).
+    #[serde(default)]
+    pub verify_runs: Vec<String>,
 }
 
 /// Overrides accepted by the Constructor start API.
@@ -451,9 +468,11 @@ const ORCH_SYSTEM: &str = "You are the Orchestrator for Ultimate Harness on the 
 You analyze the selected PC Mind Map targets and help design a new project plan. \
 Be concise and practical. When asked for a plan, return ONLY strict JSON with this shape: \
 {\"project_name\":\"short-kebab-name\",\"summary\":\"2-4 sentences\",\"stack\":[\"language/tools\"],\
-\"tasks\":[{\"title\":\"short task title\",\"description\":\"self-contained coding task for a worker agent\"}]}. \
+\"tasks\":[{\"title\":\"short task title\",\"description\":\"self-contained coding task for a worker agent\"}],\
+\"verify\":[{\"name\":\"optional extra check name\",\"command\":\"one-line command\",\"risk\":\"build\"}]}. \
 Provide 2-6 concrete, independent tasks suitable for a local worker coding agent in a fresh git repo. \
 The first task must create a minimal runnable test command for the chosen stack (e.g. npm test with one smoke test, cargo test, pytest) unless the destination already has one. \
+You may propose extra stack-appropriate verify steps (e.g. tsc --noEmit, cargo clippy -- -D warnings); they go through validation like any pack item. \
 Do not assume sibling source repositories exist on disk. \
 No markdown fences, no extra keys outside the JSON.";
 
@@ -502,6 +521,115 @@ struct RawPlan {
     stack: Vec<String>,
     #[serde(default)]
     tasks: Vec<RawTask>,
+    #[serde(default)]
+    verify: Vec<VerifyStep>,
+}
+
+fn clean_verify_steps(raw: Vec<VerifyStep>) -> Vec<VerifyStep> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, step) in raw.into_iter().take(20).enumerate() {
+        let name = step.name.trim();
+        let command = step.command.trim();
+        if name.is_empty()
+            || command.is_empty()
+            || command.contains('\n')
+            || command.contains('\r')
+            || command.chars().count() > 2000
+        {
+            continue;
+        }
+        if let Some(risk) = &step.risk {
+            if !crate::bench::valid_declared_risk(risk) {
+                continue;
+            }
+        }
+        let mut key = crate::util::slugify(name);
+        if key.is_empty() {
+            key = format!("step-{}", i + 1);
+        }
+        if key.len() > 48 {
+            key.truncate(48);
+            while key.ends_with('-') {
+                key.pop();
+            }
+        }
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(VerifyStep {
+            name: name.to_string(),
+            command: command.to_string(),
+            risk: step.risk.map(|r| r.trim().to_ascii_lowercase()),
+        });
+    }
+    out
+}
+
+/// Load the trusted project `.harness/verify.json` (array or {"steps":[...]} /
+/// {"verify":[...]}). Untrusted workspaces always ignore it.
+pub fn load_project_verify(root: &Path, trusted: bool) -> Result<Option<Vec<VerifyStep>>, String> {
+    if !trusted {
+        return Ok(None);
+    }
+    let path = root.join(".harness").join("verify.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let val: Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid .harness/verify.json: {e}"))?;
+    let arr = if let Some(a) = val.as_array() {
+        a.clone()
+    } else if let Some(obj) = val.as_object() {
+        obj.get("steps")
+            .or_else(|| obj.get("verify"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .ok_or_else(|| {
+                "invalid .harness/verify.json: expected an array or {steps:[...]}".to_string()
+            })?
+    } else {
+        return Err("invalid .harness/verify.json: expected an array or object".to_string());
+    };
+    let steps: Vec<VerifyStep> = serde_json::from_value(Value::Array(arr))
+        .map_err(|e| format!("invalid .harness/verify.json steps: {e}"))?;
+    let cleaned = clean_verify_steps(steps);
+    Ok(if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    })
+}
+
+/// Verify chain precedence: plan verify -> trusted project verify.json ->
+/// detected test command. Empty result means verification is skipped.
+pub fn resolve_verify_chain(
+    plan: &Plan,
+    project_verify: Option<&[VerifyStep]>,
+    wt: &Path,
+) -> Vec<VerifyStep> {
+    if !plan.verify.is_empty() {
+        let c = clean_verify_steps(plan.verify.clone());
+        if !c.is_empty() {
+            return c;
+        }
+    }
+    if let Some(steps) = project_verify {
+        let c = clean_verify_steps(steps.to_vec());
+        if !c.is_empty() {
+            return c;
+        }
+    }
+    detect_test_command(wt)
+        .map(|cmd| {
+            vec![VerifyStep {
+                name: "test".to_string(),
+                command: cmd,
+                risk: None,
+            }]
+        })
+        .unwrap_or_default()
 }
 
 fn parse_plan(text: &str) -> Result<RawPlan, String> {
@@ -613,6 +741,7 @@ pub fn generate_plan(
         origin: None,
         require_tests: None,
         sources: Vec::new(),
+        verify: clean_verify_steps(raw.verify.clone()),
     };
     Ok((plan, route.info))
 }
@@ -891,9 +1020,16 @@ pub fn planned_path_conflict(worktree: &Path, plan: &Plan) -> Option<String> {
 }
 
 enum VerifyOutcome {
-    Passed { cmd: String },
+    Passed {
+        cmd: String,
+        run_id: String,
+    },
     Skipped,
-    Failed { cmd: String, detail: String },
+    Failed {
+        cmd: String,
+        detail: String,
+        run_id: String,
+    },
 }
 
 fn detect_test_command(root: &Path) -> Option<String> {
@@ -904,31 +1040,169 @@ fn detect_test_command(root: &Path) -> Option<String> {
         .filter(|c| !c.trim().is_empty())
 }
 
-fn verify_worktree(wt: &Path, sandbox_mode: Option<SandboxMode>) -> VerifyOutcome {
-    let Some(cmd) = detect_test_command(wt) else {
+fn sanitize_run_part(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "job".to_string()
+    } else {
+        out
+    }
+}
+
+/// Run the resolved verify chain for one task through the bench runner inside
+/// the task worktree. Produces Workbench run `job-<job-id>-t<task-index>` and a
+/// Failed detail naming the failing step. Network steps are refused.
+#[allow(clippy::too_many_arguments)]
+fn verify_worktree_at(
+    home: &Path,
+    wt: &Path,
+    sandbox_mode: Option<SandboxMode>,
+    job_id: &str,
+    task_index: usize,
+    plan: &Plan,
+    project_verify: Option<&[VerifyStep]>,
+    bench_cfg: &crate::config::BenchConfig,
+) -> VerifyOutcome {
+    use crate::bench::risk::effective_class;
+    let chain = resolve_verify_chain(plan, project_verify, wt);
+    if chain.is_empty() {
         return VerifyOutcome::Skipped;
+    }
+    let run_id = format!("job-{}-t{}", sanitize_run_part(job_id), task_index);
+    let chain_cmd = chain
+        .iter()
+        .map(|s| s.command.as_str())
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut approvals: std::collections::BTreeMap<String, Vec<crate::bench::risk::RiskClass>> =
+        std::collections::BTreeMap::new();
+    for (i, step) in chain.iter().enumerate() {
+        let mut id = crate::util::slugify(&step.name);
+        if id.is_empty() {
+            id = format!("step-{}", i + 1);
+        }
+        if id.len() > 48 {
+            id.truncate(48);
+            while id.ends_with('-') {
+                id.pop();
+            }
+        }
+        if !seen.insert(id.clone()) {
+            id = format!("{}-{}", id, i + 1);
+            if !seen.insert(id.clone()) {
+                id = format!("step-{}", i + 1);
+                seen.insert(id.clone());
+            }
+        }
+        if let Ok(class) = effective_class(&step.command, step.risk.as_deref()) {
+            // Network steps are never approved in the verify chain (install is separate).
+            if class != crate::bench::risk::RiskClass::Network {
+                approvals.insert(id.clone(), vec![class]);
+            }
+        }
+        items.push(crate::bench::BenchItem {
+            id,
+            title: step.name.clone(),
+            why: "Constructor verify chain step".to_string(),
+            cwd: wt.to_string_lossy().to_string(),
+            command: step.command.clone(),
+            risk: step.risk.clone(),
+            timeout_secs: 900,
+            expect: crate::bench::BenchExpect::default(),
+        });
+    }
+    let pack = crate::bench::BenchPack {
+        bench_version: 1,
+        id: format!("verify-{}", sanitize_run_part(job_id)),
+        title: format!("Constructor verify chain for job {job_id} task {task_index}"),
+        source: "uh".to_string(),
+        items,
     };
     let policy = Config::default().sandbox;
     let sandbox = ResolvedSandbox::resolve(&policy, sandbox_mode, None, wt)
         .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
-    let out = exec::run_shell_sandboxed(
-        wt,
-        &cmd,
-        180,
-        false,
-        None,
-        &[("PYTHONDONTWRITEBYTECODE", "1")],
-        &sandbox,
-    );
-    if out.success() {
-        VerifyOutcome::Passed { cmd }
-    } else {
-        let detail = format!(
-            "{} — {}",
-            out.summary_line(),
-            crate::util::head_tail_chars(out.combined().trim(), 1000, 1600)
-        );
-        VerifyOutcome::Failed { cmd, detail }
+    let requested = sandbox_mode.unwrap_or(policy.mode);
+    let mut internal_bench = bench_cfg.clone();
+    internal_bench.enabled = true;
+    internal_bench.auto_repair = false;
+    internal_bench.max_repairs = 0;
+    let opts = crate::bench::run::RunOptions {
+        home: home.to_path_buf(),
+        workspace_root: wt.to_path_buf(),
+        bench: internal_bench,
+        sandbox,
+        sandbox_requested: requested,
+        user_home: std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(PathBuf::from),
+        repair: crate::bench::repair::RepairHooks::default(),
+    };
+    match crate::bench::run::run_items_named(&pack, &[], &approvals, opts, Some(&run_id)) {
+        Ok(handle) => match handle.wait() {
+            Ok(run) => {
+                if let Some(item) = run.items.iter().find(|i| i.status != "passed") {
+                    let detail = format!(
+                        "verify step `{}` {} ({}): {}",
+                        item.title,
+                        item.status,
+                        item.class
+                            .map(|c| c.label().to_string())
+                            .unwrap_or_else(|| "refused".to_string()),
+                        item.reasons.join("; ")
+                    );
+                    VerifyOutcome::Failed {
+                        cmd: item.command.clone(),
+                        detail,
+                        run_id,
+                    }
+                } else if run.status == "passed" {
+                    VerifyOutcome::Passed {
+                        cmd: chain_cmd,
+                        run_id,
+                    }
+                } else {
+                    VerifyOutcome::Failed {
+                        cmd: chain_cmd,
+                        detail: format!("verify chain ended with status {}", run.status),
+                        run_id,
+                    }
+                }
+            }
+            Err(e) => VerifyOutcome::Failed {
+                cmd: chain_cmd,
+                detail: format!("verify run failed: {e}"),
+                run_id,
+            },
+        },
+        Err(e) => VerifyOutcome::Failed {
+            cmd: chain_cmd,
+            detail: format!("verify runner refused to start: {e}"),
+            run_id,
+        },
+    }
+}
+
+fn record_verify_run(state: &Arc<Mutex<ControlState>>, run_id: &str) {
+    if let Ok(mut st) = state.lock() {
+        if let Some(job) = st.constructor.as_mut() {
+            if !job.verify_runs.iter().any(|r| r == run_id) {
+                job.verify_runs.push(run_id.to_string());
+                job.updated_at = utc_now_iso();
+            }
+        }
+        persist_locked(&st);
     }
 }
 
@@ -1244,7 +1518,15 @@ fn run_constructor_job(
     worker_max_steps: usize,
     sources: Vec<ReadOnlySource>,
     root_cfg: Config,
+    project_verify: Option<Vec<VerifyStep>>,
 ) {
+    let job_id = {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.constructor
+            .as_ref()
+            .map(|j| j.id.clone())
+            .unwrap_or_default()
+    };
     let total = plan.tasks.len();
     log_job(
         &state,
@@ -1509,8 +1791,22 @@ fn run_constructor_job(
                                 final_note = format!("path sanity check failed: {conflict}");
                                 continue;
                             }
-                            match verify_worktree(&wt_path, sandbox_mode) {
-                                VerifyOutcome::Failed { cmd, detail } => {
+                            match verify_worktree_at(
+                                &harness_home(),
+                                &wt_path,
+                                sandbox_mode,
+                                &job_id,
+                                i + 1,
+                                &plan,
+                                project_verify.as_deref(),
+                                &root_cfg.bench,
+                            ) {
+                                VerifyOutcome::Failed {
+                                    cmd,
+                                    detail,
+                                    run_id,
+                                } => {
+                                    record_verify_run(&state, &run_id);
                                     verify_failed += 1;
                                     log_job(
                                         &state,
@@ -1649,7 +1945,8 @@ fn run_constructor_job(
                                         }
                                     }
                                 }
-                                VerifyOutcome::Passed { cmd } => {
+                                VerifyOutcome::Passed { cmd, run_id } => {
+                                    record_verify_run(&state, &run_id);
                                     log_job(
                                         &state,
                                         format!(
@@ -1853,10 +2150,11 @@ fn run_constructor_job(
             &home,
             user_home.as_deref(),
         );
-        // bench-8 will pass the full pluggable verify chain here.
-        let steps: Vec<(String, String)> = detect_test_command(&dest)
-            .map(|c| vec![("test".to_string(), c)])
-            .unwrap_or_default();
+        let steps: Vec<(String, String)> =
+            resolve_verify_chain(&plan, project_verify.as_deref(), &dest)
+                .into_iter()
+                .map(|s| (s.name, s.command))
+                .collect();
         if !steps.is_empty() {
             let _ = crate::bench::suggest::save_constructor_job_pack(
                 &home,
@@ -1923,6 +2221,7 @@ pub fn start_constructor_with_options(
     let resolved_sandbox = ResolvedSandbox::resolve(&default_sandbox, sandbox_mode, None, root)?;
     crate::tools::unattended_unsandboxed_error(requested_sandbox, resolved_sandbox.backend)?;
     let trusted = crate::config::is_trusted(root);
+    let project_verify = load_project_verify(root, trusted)?;
     let (base_cfg, _) = HarnessPaths::new(root)
         .load_config()
         .effective_for_trust(trusted);
@@ -2023,6 +2322,7 @@ pub fn start_constructor_with_options(
         worker_max_steps,
         sources: source_job,
         note: String::new(),
+        verify_runs: Vec::new(),
     };
     {
         let mut st = state
@@ -2052,6 +2352,7 @@ pub fn start_constructor_with_options(
             worker_max_steps,
             validated_sources,
             base_cfg,
+            project_verify,
         )
     });
     Ok(job)
@@ -2708,5 +3009,196 @@ mod promotion_goal_tests {
             1,
             "only real fence close: {g}"
         );
+    }
+}
+
+#[cfg(test)]
+mod verify_chain_tests {
+    use super::*;
+    use crate::bench::run::load_run_at;
+    use crate::sandbox::SandboxMode;
+
+    fn verify_plan(steps: Vec<(&str, &str)>) -> Plan {
+        Plan {
+            id: "p".into(),
+            project_name: "demo".into(),
+            verify: steps
+                .into_iter()
+                .map(|(name, command)| VerifyStep {
+                    name: name.into(),
+                    command: command.into(),
+                    risk: None,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn verify_chain_precedence_and_untrusted_verify_json_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".harness")).unwrap();
+        fs::write(
+            root.join(".harness/verify.json"),
+            serde_json::json!({"steps":[{"name":"file-step","command":"echo file-ok"}]})
+                .to_string(),
+        )
+        .unwrap();
+        // package.json so the detected-test fallback has a command.
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"demo","version":"1.0.0","scripts":{"test":"node -e \"process.exit(0)\""}}"#,
+        )
+        .unwrap();
+        let plan = verify_plan(vec![("plan-step", "echo plan-ok")]);
+        let file_steps = vec![VerifyStep {
+            name: "file-step".into(),
+            command: "echo file-ok".into(),
+            risk: None,
+        }];
+        // (a) plan verify wins over file and detected.
+        let chain = resolve_verify_chain(&plan, Some(&file_steps), &root);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].name, "plan-step");
+        // (b) trusted file verify wins over detected.
+        let empty = Plan::default();
+        let chain = resolve_verify_chain(&empty, Some(&file_steps), &root);
+        assert_eq!(chain[0].name, "file-step");
+        // (c) detected test command fallback.
+        let chain = resolve_verify_chain(&empty, None, &root);
+        assert!(!chain.is_empty(), "detected test command expected");
+        assert_eq!(chain[0].name, "test");
+        assert!(!chain[0].command.trim().is_empty());
+        // .harness/verify.json only trusted; untrusted ignored.
+        assert!(load_project_verify(&root, false).unwrap().is_none());
+        let loaded = load_project_verify(&root, true).unwrap().unwrap();
+        assert_eq!(loaded[0].name, "file-step");
+        // Array form + invalid/unknown fields cleaning.
+        fs::write(
+            root.join(".harness/verify.json"),
+            r#"[{"name":"lint","command":"cargo clippy -- -D warnings","risk":"build"}]"#,
+        )
+        .unwrap();
+        let loaded = load_project_verify(&root, true).unwrap().unwrap();
+        assert_eq!(loaded[0].name, "lint");
+        assert_eq!(loaded[0].risk.as_deref(), Some("build"));
+        // Network/refused steps still parse; clean_verify_steps drops newline commands.
+        let cleaned = clean_verify_steps(vec![
+            VerifyStep {
+                name: "bad".into(),
+                command: "a\nb".into(),
+                risk: None,
+            },
+            VerifyStep {
+                name: "ok".into(),
+                command: "echo ok".into(),
+                risk: None,
+            },
+        ]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].name, "ok");
+    }
+
+    #[test]
+    fn verify_chain_failing_step_blocks_with_step_name_and_network_step_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        let plan = verify_plan(vec![
+            ("ok", "echo ok"),
+            ("fail-step", "echo bad; test 1 = 2"),
+        ]);
+        let outcome = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-test",
+            1,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        match outcome {
+            VerifyOutcome::Failed { detail, run_id, .. } => {
+                assert_eq!(run_id, "job-construct-test-t1");
+                assert!(detail.contains("fail-step"), "{detail}");
+                assert!(detail.contains("failed"), "{detail}");
+                let run = load_run_at(&home, &run_id).unwrap();
+                assert_eq!(run.pack_id, "verify-construct-test");
+                assert_eq!(run.items[0].status, "passed", "{:?}", run.items[0]);
+                assert_eq!(run.items[1].status, "failed", "{:?}", run.items[1]);
+                assert!(run.items[1].reasons.iter().any(|r| r.contains("exit 1")));
+            }
+            other => panic!(
+                "expected failure, got {}",
+                match other {
+                    VerifyOutcome::Passed { .. } => "passed",
+                    VerifyOutcome::Skipped => "skipped",
+                    VerifyOutcome::Failed { .. } => "failed",
+                }
+            ),
+        }
+        // Network step is refused in the verify chain (never executed).
+        let net_plan = verify_plan(vec![("net-step", "curl https://example.test")]);
+        let outcome = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-net",
+            2,
+            &net_plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        match outcome {
+            VerifyOutcome::Failed { detail, run_id, .. } => {
+                assert_eq!(run_id, "job-construct-net-t2");
+                assert!(detail.contains("net-step"), "{detail}");
+                assert!(detail.contains("refused"), "{detail}");
+                let run = load_run_at(&home, &run_id).unwrap();
+                assert_eq!(run.items[0].status, "refused");
+                assert_eq!(
+                    run.items[0].class,
+                    Some(crate::bench::risk::RiskClass::Network)
+                );
+            }
+            other => panic!(
+                "expected network refusal, got passed={} skipped={}",
+                matches!(other, VerifyOutcome::Passed { .. }),
+                matches!(other, VerifyOutcome::Skipped)
+            ),
+        }
+        // All-passing chain succeeds and produces its run.
+        let good = verify_plan(vec![("ok", "echo ok")]);
+        let outcome = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-ok",
+            3,
+            &good,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        assert!(matches!(outcome, VerifyOutcome::Passed { .. }));
+        assert_eq!(
+            load_run_at(&home, "job-construct-ok-t3").unwrap().status,
+            "passed"
+        );
+        // Empty chain (no verify, no detected test) is skipped.
+        let skipped = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-skip",
+            1,
+            &Plan::default(),
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        assert!(matches!(skipped, VerifyOutcome::Skipped));
     }
 }
