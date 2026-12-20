@@ -238,7 +238,31 @@ impl Default for PromotionConfig {
     }
 }
 
+/// Workbench bench configuration (v0.16); trust-gated.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BenchConfig {
+    pub enabled: bool,
+    pub roots: Vec<String>,
+    pub auto_repair: bool,
+    pub max_repairs: u32,
+    pub suggest: bool,
+}
+
+impl Default for BenchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            roots: Vec::new(),
+            auto_repair: false,
+            max_repairs: 2,
+            suggest: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct HierarchyConfig {
     #[serde(default)]
     pub director: RoleConfig,
@@ -336,6 +360,9 @@ pub struct Config {
     /// Constructor Manager/worker build settings (v0.14.1); trust-gated.
     #[serde(default)]
     pub constructor: ConstructorConfig,
+    /// Workbench bench settings (v0.16); trust-gated.
+    #[serde(default)]
+    pub bench: BenchConfig,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -370,6 +397,7 @@ impl Default for Config {
             auto_learn: true,
             mind: MindConfig::default(),
             constructor: ConstructorConfig::default(),
+            bench: BenchConfig::default(),
         }
     }
 }
@@ -440,6 +468,7 @@ impl Config {
         self.mind.attractor.max_model_calls = self.mind.attractor.max_model_calls.min(1000);
         self.mind.attractor.max_degree = self.mind.attractor.max_degree.clamp(1, 1000);
         self.constructor.worker_max_steps = self.constructor.worker_max_steps.clamp(5, 100);
+        self.bench.max_repairs = self.bench.max_repairs.clamp(0, 10);
         self
     }
 
@@ -521,6 +550,13 @@ impl Config {
                     .to_string(),
             );
         }
+        let bench_default = BenchConfig::default();
+        if cfg.bench != bench_default {
+            warnings.push(
+                "Ignoring untrusted project bench config; using default bench settings."
+                    .to_string(),
+            );
+        }
         let defaults = Config::default();
         cfg.provider.clear();
         cfg.model.clear();
@@ -540,6 +576,7 @@ impl Config {
         cfg.hierarchy = HierarchyConfig::default();
         cfg.mind = mind_default;
         cfg.constructor = constructor_default;
+        cfg.bench = bench_default;
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),
             "auto" | "yes" | "allow" | "yolo"

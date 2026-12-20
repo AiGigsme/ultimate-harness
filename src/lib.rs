@@ -5,6 +5,7 @@
 //! observability. See `docs/ARCHITECTURE.md` for the layer map.
 
 pub mod agent;
+pub mod bench;
 pub mod campaign;
 pub mod cli;
 pub mod config;
