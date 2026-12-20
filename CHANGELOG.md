@@ -1,5 +1,96 @@
 # Changelog
 
+## v0.14.0 — 2026-12-19 (Scout: top Mind Gaps → Candidates + Sheets, license-gated research)
+
+- **S-0a — ranked Mind neighbors (`src/mind.rs`, `src/tools.rs`, `src/cli.rs`):** added
+  `Mind::neighbors_ranked`; `mind_query` renders up to 3 neighbor lines
+  `└─ <edge> → [<kind>] <title> (<id>)` neutralized at render time; `uh mind show` returns ranked
+  JSON neighbors and human top 3. Test:
+  `tools::mind_query_neighbor_tests::mind_query_lists_addresses_neighbors_both_directions`.
+- **S-0b — robust test HTTP fixture server (`src/agent.rs`, `src/eval.rs`, `tests/cli.rs`):**
+  `read_http_request` returns `io::Result`; fake/scripted servers retry accept errors, keep serving
+  after read/write failures, and tolerate interrupted reads; the plain-HTTP client response read
+  also retries `EINTR` (`src/http.rs`) so parallel Linux test runs never turn a signal-interrupted
+  read into a spurious transport retry. Linux no-bubblewrap `cargo test --lib` repeat loop passed
+  **20/20**; full Linux suite 123 unit + 41 CLI at this commit.
+- **scout-1 — Candidate/Sheet node storage (`src/mind.rs`):** `Node.meta` is a structured
+  `serde_json::Map` (serde default/skip-empty, 4 KB serialized cap enforced on `upsert_node`);
+  `canonical_candidate_url`/`candidate_key`/`sheet_key` canonicalize URL variants so re-scouting
+  updates one Candidate instead of duplicating; tests cover old op-log lines without `meta`, 4 KB
+  cap, URL key variants, and re-scout update.
+- **scout-2 — Scout config + network policy (`src/config.rs`, `src/http.rs`, `src/scout/net.rs`):**
+  `ScoutConfig` adds `sources`, `searxng_url`, `max_targets=5`, `per_target_candidates=3`,
+  `max_fetches=60`, `max_model_calls=25`, `max_minutes=15`, `cooldown_days=3`, `max_bytes=1_000_000`,
+  `timeout_secs=20`, `min_delay_ms=1000` with clamps. `curl_get_scout` enforces strict GET
+  (`--proto`, `--proto-redir`, `--max-redirs 3`, `--max-filesize`, timeout, effective URL/status
+  capture, 0600 `-H @file` headers). `ScoutNet` validates HTTPS + allowlisted hosts, re-checks
+  redirect effective URLs, permits loopback HTTP only under debug/eval overrides, caps response
+  size, spaces per-host requests, exhausts a source on 403/429, sends GitHub tokens only to
+  `api.github.com` over HTTPS, and logs request timestamps. Tests: curl arg restrictions + net
+  policy (reject non-allowlisted/http, redirect refusal, 403 exhaustion, delay, token scoping,
+  overrides/debug-only).
+- **scout-3 — source parsers (`src/scout/sources.rs`, `tests/fixtures/scout/`):** `RawHit` +
+  `search_source`/`search_sources` for GitHub search, crates.io, npm, PyPI package, HN (GitHub links
+  only), and SearXNG (GitHub links only), with local percent-encoding and malformed-JSON errors;
+  fixture tests for all sources.
+- **scout-4 — license gate (`src/scout/license.rs`, fixtures):** `LicenseGate`,
+  `license_text_matches` (MIT/Apache-2.0/BSD-2/BSD-3 clause-aware fingerprints), capped base64
+  decode, 18-month activity check, case-insensitive allowlist, structured GitHub license API
+  parsing (`content` base64 + `download_url` fallback, 404 → declared/none, `api_spdx` never
+  verified without text), and `check_github_candidate`; tests with MIT/Apache-2.0/BSD-3/GPL-3.0
+  texts and GitHub license JSON fixture.
+- **scout-5 — tool-free model route + Sheet rendering (`src/scout/think.rs`, `src/config.rs`):**
+  optional `hierarchy.scout` `RoleConfig` routes `scout` → `worker` → `director`; fixed no-tools
+  system prompt, neutralized/capped `<untrusted>` blocks, strict `deny_unknown_fields` JSON schemas
+  for queries/relevance/sheet with clamping and no retry of bad output; Sheet bodies rendered by
+  code (`What`/`Fit`/`Integration`/`How to try`/`Risks`/`Needs`); deterministic fallback queries
+  and keyword relevance. Tests include injection fencing and extra `license` key rejection.
+- **scout-6 — research pipeline (`src/scout/mod.rs`, `src/mind.rs`):** `run(ScoutOptions)`
+  requires trusted `mind.scout.enabled` for live runs (`--dry-run` always allowed), logs
+  `scout-<utc>-<ms>` session events, enforces budgets, picks top gaps with cooldowns stored in JSON
+  `scout:last` counters under Mind lock (demand rise >= 1.0 bypass), searches/scores/dedupes/
+  enriches repos + license API/text + README, writes Candidate (`Addresses` confidence <= 0.8) and
+  Sheet (`belongs_to` 1.0) nodes under `with_mind_lock`, runs exploration share (`explore_ratio`,
+  seeds + GitHub `created:>=<30d> topic:mcp` + HN points > 50, `Addresses` >= 0.6 / `SimilarTo`
+  0.4–0.6), and dry-run writes nothing to Mind/cooldowns. `Node.pull` stays `0.0`; never writes
+  `Proposed`/`Probation`/`Adopted`/`Retired`.
+- **scout-7 — CLI/status/doctor/dashboard surfaces (`src/cli.rs`, `src/dashboard.rs`,
+  `src/scout/mod.rs`):** `uh scout [--dry-run] [--gap ID] [--explore-only] [--no-explore]
+  [--targets N] [--json]`, `uh scout status [--json]`, `uh scout schedule --print [--hour H]`
+  (prints launchd plist on macOS / crontab line on Linux with current binary path + scout.log +
+  copy/paste install command, no side effects), `uh mind candidates [--eligible] [--gap ID]
+  [--limit N] [--json]` sorted relevance then stars. `uh status` adds the one-line
+  `scout: last run <ago> · +N candidates (M eligible)` summary + JSON; `uh doctor` adds scout
+  enabled/model route local|hosted/sources/token present|absent/last run; help/completions/flags
+  updated. Dashboard adds read-only `GET /api/mind/candidates`, `GET /api/scout/status`, and
+  token-gated `POST /api/scout/dry-run` in a background thread (dry only), with Mind card
+  Candidates table + button/polling. Local fixture CLI tests cover dry-run/live pipeline, cooldown
+  + demand bypass, status/candidates/doctor/status line, schedule print, budget exhaustion,
+  unreachable-model `no-sheet` fallback, and dashboard token gate/candidates endpoint.
+- **scout-8 — evals 11→14 (`src/eval.rs`, `docs/EVALS.md`, `tests/cli.rs`):**
+  `scout-gap-to-candidate` (local fixture GitHub/raw + scripted model; MIT verified+eligible vs
+  GPL `license-blocked`, Addresses <= 0.8, one Sheet each with required headings, `mind_query`
+  candidate neighbors), `scout-injection` (README injection + model sheet with `curl … | sh` and
+  extra `"license":"MIT"`: extra key rejected via `deny_unknown_fields` → `scout_parse_error` and no
+  Sheet, code GPL license gate wins over model/declared text, no injected sentinel/command runs,
+  `mind_query` neutralizes `<`/`>`), and `scout-dry-run-and-network-policy` (dry-run leaves mind
+  nodes unchanged; 302 redirect to off-allowlist localhost refused/logged; 429 exhausts source once
+  in report/events). Eval registry/CLI test updated; docs rows/counts updated to **14/14 scenarios,
+  75/75 checks**.
+- **scout-9 — docs/release:** README Scout/config/scheduling/safety sections, command map, config
+  note, status counts; `docs/ARCHITECTURE.md` Scout layer-map + section 26; `docs/EVALS.md`;
+  version `0.14.0` in `Cargo.toml`/`Cargo.lock`.
+- **Security/out of scope:** Scout model calls have no tools; strict JSON schemas; license/URL/
+  stars/archived/eligibility come from structured APIs + LICENSE text fingerprinting; fetched text
+  neutralized/capped; GET/HTTPS/allowlisted hosts only with redirect re-check + response cap; writes
+  land only under `HARNESS_HOME/mind` + run log. Pull scoring, attractor edge proposals, promotion,
+  Constructor handoff, and probation remain out of scope (`Node.pull` stays `0.0`; `grep -rn
+  "fn .*pull\|fn .*promot\|fn .*probation" src/` is empty). Runtime deps unchanged (`serde`,
+  `serde_json`, `sha2`; `tempfile` dev-only).
+- **Verification:** 156 unit + 44 CLI = **200 tests**; release `uh eval --json` = **14/14
+  scenarios, 75/75 checks** (`ok: true`, version `0.14.0`); fmt/clippy clean; full suite passes on
+  macOS and Linux `rust:latest` without bubblewrap; Linux `cargo test --lib` 20x loop passed 20/20.
+
 ## v0.13.1 — 2026-12-19 (Review fixes: prompt fence, sandbox-free test suite, MCP exec guard, Mind mutation lock, user gap weight)
 
 - **R-1 — Mind notes fence neutralization (`src/mind.rs`, `src/tools.rs`):** added

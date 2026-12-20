@@ -125,6 +125,7 @@ fn http_via_tcp(
                     return Err("response too large (>32 MiB)".to_string());
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("read response: {e}")),
         }
     }

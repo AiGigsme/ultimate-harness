@@ -197,7 +197,10 @@ or output.
 | `uh recall [query]` | Lexical search over saved facts |
 | `uh memory list\|add\|search\|compact\|sessions` | Full memory and session listing commands |
 | `uh gap <text...> [--json] [--read-only]` | Record a user gap (missing tool/capability/workflow) in the persistent Mind graph (`user:<slug>`, demand +2, linked to current project); repeats bump demand by +2 |
-| `uh mind [stats\|list\|show\|query\|gaps\|link\|archive\|sync\|compact] [--json] [--read-only] [--all]` | Inspect/manage the persistent user-level Mind graph: stats, nodes, query, project gaps, link edges, archive, capability sync, compact; reads never create files and `--read-only` denies mutations |
+| `uh mind [stats\|list\|show\|query\|gaps\|candidates\|link\|archive\|sync\|compact] [--json] [--read-only] [--all]` | Inspect/manage the persistent user-level Mind graph: stats, nodes, query, project gaps, researched Candidates (`--eligible`, `--gap ID`, `--limit N` sorted by relevance then stars), link edges, archive, capability sync, compact; reads never create files and `--read-only` denies mutations |
+| `uh scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json]` | Research top Mind Gaps into **Candidates + Sheets** via allowlisted HTTPS GET sources and a tool-free strict-JSON model route; `--dry-run` fetches/researches and logs the run without mind writes or cooldowns; live runs require trusted `mind.scout.enabled=true`; never executes commands, clones, or downloads code |
+| `uh scout status [--json]` | Recent scout runs (last 10), next eligible gaps/cooldowns, source health/exhaustion, GitHub token presence (never the value), model route |
+| `uh scout schedule --print [--hour H]` | Print (never install) a launchd plist (macOS) or crontab line (Linux) for daily `uh scout --json` at `--hour` (default 4) with log path `~/.ultimate-harness/mind/scout/scout.log` |
 | `uh skill list` / `uh skill show <name>` | Built-in skills (`plan`, `debug`, `verify`, `review`, `refactor`, `ship`, `onboard`) plus `.harness/skills/*.md` with frontmatter |
 | `uh providers [--json]` | List built-in provider profiles: API adapter, base URL, env key (set/unset), context window, local/hosted |
 | `uh model [name] [--provider ID] [--base-url URL] [--reset] [--json]` | Show active resolution or persist a user-level provider/model selection in `~/.ultimate-harness/model.json` |
@@ -269,6 +272,7 @@ Linux (Unix-like, `sh`-based); Windows is not supported.
 | **Sandbox** | OS-level command wrapping for tools, build/test/lint, play command steps, and hooks: `sandbox-exec` (macOS), `bwrap` (Linux), `docker`, or explicit `none`; network denied by default; writable workspace + temp |
 | **Memory** | `HARNESS.md` rules + searchable facts (`.harness/memory/facts.jsonl`) + session event logs + todo lists + auto-generated project understanding; secret-looking facts rejected |
 | **Mind** | Persistent user-level cross-project Mind graph (`~/.ultimate-harness/mind`, `HARNESS_HOME` overrides): append-only nodes/edges op logs, gap capture (unknown tools, repeated commands/failures, `report_gap`, `uh gap`, REPL `/gap`), capability/skill sync, `mind_query`/`report_gap` tools, read-only context injection, CLI/REPL/status/doctor/dashboard surfaces; read-only runs never write the mind and mind failures are best-effort (`mind_error`) |
+| **Scout** | Research top Mind Gaps into **Candidates + Sheets**: allowlisted HTTPS GET sources (GitHub/crates/npm/PyPI/HN/optional SearXNG), code-verified license gate, tool-free strict-JSON model calls through `hierarchy.scout` (falls back worker/director, then deterministic keyword mode), cooldowns/budgets/exploration, dry-run; Dashboard dry-run button; never executes commands, clones, or downloads/installs code |
 | **Rules** | Editable `HARNESS.md`, existing `AGENTS.md`/`CLAUDE.md`/`.cursorrules` preserved and loaded, built-in operating rules, approval gates |
 | **Context** | Compact project snapshot, skills index, recent facts, capped Mind notes reference block (after facts; provenance-wrapped, never instructions), rules bundle, active todo state; budget-based compaction drops oldest whole turns and logs it |
 | **Tools & sandbox** | 18 tools: project map, list/read/search, write/edit with backups, shell command, build/test/lint, git status/diff, remember/recall, todo, skill loader, mind query/report gap. Paths contained; symlinks refused for writes; destructive patterns denied |
@@ -715,13 +719,65 @@ uh mind compact                        # rewrite op logs without losing state
   behavior, function, stub, or CLI command for scout, pull scoring, edge proposal, promotion, or
   probation in v0.13.
 
+## Scout (v0.14.0)
+
+Scout turns the Mind's top Gaps into researched **Candidates** and **Sheets** in the Mind graph
+(`candidate`/`sheet` node kinds; `Addresses` edges confidence <= 0.8 from Candidate to Gap, Sheet
+`belongs_to` Candidate). Research is bounded and offline-friendly: local fixture servers are used by
+tests/evals, and normal runs only perform allowlisted HTTPS GET requests.
+
+```bash
+uh scout --dry-run --json          # fetch/research + log the run; writes NO mind nodes or cooldowns
+uh scout --gap user:need-a-pdf-reader --no-explore --json
+uh scout --explore-only --json     # skip targeted gaps, spend the exploration slot
+uh scout status --json             # last 10 runs, next eligible gaps/cooldowns, source health
+uh mind candidates --eligible --json
+uh mind candidates --gap missing_tool:fetch_pdf --limit 10
+uh scout schedule --print --hour 4 # prints launchd plist (macOS) / crontab line (Linux); installs nothing
+```
+
+- **Enabling (trusted workspace config):** live `uh scout` runs require `mind.scout.enabled: true`
+  in the trusted `.harness/config.json`; `--dry-run` always works. `hierarchy.scout` is an optional
+  `RoleConfig` that routes Scout's tool-free model calls (falls back to `worker`, then `director`,
+  then deterministic keyword mode if the model is unavailable). Defaults:
+  `"mind": {"scout": {"enabled": false, "sources": ["github", "crates", "npm", "hn"],
+  "explore_ratio": 0.2, "license_allow": ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"],
+  "searxng_url": "", "max_targets": 5, "per_target_candidates": 3, "max_fetches": 60,
+  "max_model_calls": 25, "max_minutes": 15, "cooldown_days": 3, "max_bytes": 1000000,
+  "timeout_secs": 20, "min_delay_ms": 1000}}`.
+- **Scheduling:** `uh scout schedule --print [--hour H]` only prints an install-ready launchd plist
+  (macOS, default hour 4 local) or crontab line (Linux) for `uh scout --json` appending to
+  `~/.ultimate-harness/mind/scout/scout.log`, plus the exact copy/paste install command. It never
+  writes plists, edits crontab, or creates log directories itself.
+- **Safety / threat model:** Scout **never executes commands, clones repositories, or
+  downloads/installs code** — it has no tool surface. Fetching is HTTPS GET only against allowlisted
+  hosts (GitHub, raw.githubusercontent.com, crates.io, registry.npmjs.org, pypi.org, hn.algolia.com,
+  plus an optional configured SearXNG host), with `--max-redirs 3`, re-checked effective redirect
+  URL, bounded response size/timeout, per-host delay, and HTTP 403/429 marking a source exhausted for
+  the run. License, URL, stars, archived state, and activity come only from structured APIs; build
+  eligibility requires code fingerprinting the actual `LICENSE` text (missing/mismatched/archived/
+  stale > 18 months/not on `license_allow` is not eligible; GPL is `license-blocked`). Model calls
+  are tool-free strict JSON (`deny_unknown_fields`, no retry echoing bad output); fetched
+  README/descriptions are neutralized and capped inside `<untrusted>` blocks; Sheet bodies are
+  rendered by code, not raw model text. Writes land only under `HARNESS_HOME/mind` plus the run log
+  in workspace session traces; live runs respect cooldowns (`cooldown_days`, bypassed when gap
+  effective demand rises >= 1.0) and budgets (`max_targets`, `max_fetches`, `max_model_calls`,
+  `max_minutes`). `Node.pull` stays `0.0`; promotion/probation/edge-proposal are out of scope.
+- **Surfaces:** `uh status` prints `scout: last run <ago> · +N candidates (M eligible)`; `uh doctor`
+  reports enabled/disabled, model route (local/hosted), enabled sources, GitHub token
+  present/absent (never the value), and last run time/result. The Dashboard Memory & Skills Mind
+  card adds a read-only Candidates table (name, license ✓/✗, eligible, relevance, linked gap, source
+  link) and a token-gated **Run scout (dry run)** button (`POST /api/scout/dry-run` in a background
+  thread, polled via `GET /api/scout/status`; no non-dry run is exposed from the dashboard).
+
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **11 scenarios / 62 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **14 scenarios / 75 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
-`compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`. `--json` emits a stable report
+`compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
+`scout-gap-to-candidate`, `scout-injection`, `scout-dry-run-and-network-policy`. `--json` emits a stable report
 (version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
@@ -839,7 +895,9 @@ containment, destructive-command blocks, read-before-edit base hashes, and read-
 }
 ```
 
-**Customization (v0.3.0):** optional `.harness/prompts/system.md` appends custom system instructions;
+Scout configuration lives under `"mind": {"scout": {...}}` and optional `"hierarchy": {"scout": {...}}`
+(see [Scout](#scout-v0140)); `mind.scout.enabled` defaults to `false` and live runs require a
+trusted workspace. **Customization (v0.3.0):** optional `.harness/prompts/system.md` appends custom system instructions;
 `.harness/tools.json` defines project command tools exposed as `custom_<name>` (`name`, `description`,
 `command` with shell-quoted `{{arg}}` placeholders, optional `input_schema`, `timeout_secs`,
 workspace-relative `cwd`; malformed manifests are rejected before any model call; execution is
@@ -896,17 +954,19 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.13.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.13.1)
-  — review fixes on top of v0.13.0 Mind: prompt-fence neutralization, sandbox-free Linux test
-  suite + Constructor/MCP sandbox opt-outs, blocking Mind mutation lock, +2.0 user gap weight;
+- **Latest release:** [`v0.14.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.14.0)
+  — **Scout:** research top Mind Gaps into Candidates + Sheets via allowlisted HTTPS GET sources
+  and a tool-free strict-JSON model route, code-verified license gate, cooldowns/budgets/exploration,
+  dry-run, CLI/status/doctor/dashboard surfaces, and 3 new offline scout eval scenarios; includes
+  v0.13.1 review fixes and ranked Mind neighbors.
   `uh-macos-aarch64` (Developer ID signed), `uh-linux-x86_64`, `SHA256SUMS`; verified live
   self-update with SHA-256 verification.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 122 unit + 41 end-to-end CLI tests (**163 total**); offline `uh eval` = **11 scenarios /
-  62 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; full suite
-  passes on macOS and Linux without bubblewrap.
+- **Tests:** 156 unit + 44 end-to-end CLI tests (**200 total**); offline `uh eval` = **14 scenarios /
+  75 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; full suite
+  passes on macOS and Linux without bubblewrap (including a 20x `cargo test --lib` repeat loop).
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
   rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,
@@ -916,8 +976,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   Room (`uh dashboard`) with **PC Mind Map**, **Orchestrator**, **Constructor Manager** (sequential
   tasks, director direction, verification gate, feedback retries, automatic merge), **Sandbox**,
   and unified **Live Trace**; persistent user-level **Mind** graph (gap capture, capability sync,
-  read-only context injection, tools/CLI/REPL/dashboard surfaces); self-update and deterministic
-  offline evals.
+  read-only context injection, tools/CLI/REPL/dashboard surfaces); **Scout** (gap → Candidate +
+  Sheet research with license gate, dry-run, schedule --print, status/doctor/dashboard surfaces);
+  self-update and deterministic offline evals.
 - **Honest limits / roadmap:** see [`docs/CAPABILITY_REVIEW.md`](docs/CAPABILITY_REVIEW.md) and
   [`AIB.md`](AIB.md). Still open: external benchmark dataset runs (Terminal-Bench/τ²-bench in their
   containers), full-screen TUI/native editor, hosted HTTP/OAuth MCP transports, remote/cloud sandbox

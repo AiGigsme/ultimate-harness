@@ -4828,6 +4828,7 @@ fn scout_fixture_server() -> String {
                 match stream.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
                 if raw.windows(4).any(|w| w == b"\r\n\r\n") {
