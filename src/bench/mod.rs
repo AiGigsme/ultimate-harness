@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod repair;
+pub mod report;
 pub mod risk;
 pub mod run;
 

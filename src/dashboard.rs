@@ -1728,11 +1728,8 @@ fn api(
                 .trim_start_matches("/api/bench/runs/")
                 .trim_end_matches("/report")
                 .trim_end_matches('/');
-            match bench_run::load_run_at(&harness_home(), id) {
-                Ok(run) => {
-                    let md = bench_report_markdown(&run);
-                    json_ok(json!({"ok": true, "run_id": run.id, "markdown": md}))
-                }
+            match bench::report::report_at(&harness_home(), id) {
+                Ok((run_id, md)) => json_ok(json!({"ok": true, "run_id": run_id, "markdown": md})),
                 Err(_) => (
                     404,
                     json!({"ok": false, "error": format!("run not found: {id}")}),
@@ -2132,22 +2129,6 @@ fn bench_approve_repair(ctx: &Ctx, run_id: &str, item_id: &str, parsed: &Value) 
         }
         Err(e) => json_err(e),
     }
-}
-
-fn bench_report_markdown(run: &bench_run::BenchRun) -> String {
-    // Full compact report implementation lands with bench-6; keep a valid
-    // minimal markdown summary for early API consumers.
-    format!(
-        "# Bench run `{}`\n\nPack: `{}` · UH v{} · {} · sandbox {}\n\nStatus: **{}** · {} item(s) · {:.1}s\n",
-        run.id,
-        run.pack_id,
-        run.uh_version,
-        run.os,
-        run.sandbox_backend,
-        run.status,
-        run.items.len(),
-        run.duration_ms as f64 / 1000.0
-    )
 }
 
 fn memory_action(ctx: &Ctx, parsed: &Value) -> (u16, Value) {

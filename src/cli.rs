@@ -3638,6 +3638,63 @@ fn cmd_attract(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_bench(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") && p.positionals.is_empty() {
+        println!(
+            "USAGE: uh bench report <run-id> [--json]\n\nRender a compact markdown report for a Workbench run (redacts secret-looking lines, caps at 8 KB)."
+        );
+        return 0;
+    }
+    let Some(sub) = p.positionals.first().map(|s| s.as_str()) else {
+        ui::err("usage: uh bench report <run-id> [--json]");
+        return 2;
+    };
+    match sub {
+        "report" => {
+            let Some(run_id) = p.positionals.get(1) else {
+                ui::err("usage: uh bench report <run-id> [--json]");
+                return 2;
+            };
+            let home = harness_home();
+            match crate::bench::report::report_at(&home, run_id) {
+                Ok((id, md)) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"ok": true, "run_id": id, "markdown": md})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        print!("{md}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        other => {
+            ui::err(&format!("unknown bench subcommand `{other}`"));
+            2
+        }
+    }
+}
+
 fn format_seconds_ago(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s ago")
@@ -7066,6 +7123,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "mind" => cmd_mind(rest),
         "scout" => cmd_scout(rest),
         "attract" => cmd_attract(rest),
+        "bench" => cmd_bench(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];
             a.extend_from_slice(rest);
