@@ -156,7 +156,7 @@ MEMORY & SKILLS
   recall [query]                  Search saved facts
   memory list|add|edit|forget|search|compact|sessions
   gap <text...> [--json]          Record a user gap in the persistent user-level Mind graph
-  mind [stats|list|show|query|gaps|candidates|link|archive|sync|compact] [--json]
+  mind [stats|list|show|query|gaps|candidates|proposals|confirm|reject|promote|link|archive|sync|compact] [--json]
                                   Inspect/manage the persistent Mind graph (gaps, capabilities, notes, candidates)
   scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json]
                                   Research top Mind Gaps into Candidates + Sheets (GET-only allowlisted HTTPS)
@@ -165,8 +165,8 @@ MEMORY & SKILLS
                                   Print (never install) a launchd plist / crontab line for daily scout
   attract [--dry-run] [--json] [--workspace PATH]
                                   Recompute Mind pull, propose/decay edges, promote Proposed Candidates
-  mind candidates [--eligible] [--gap ID] [--limit N] [--json]
-                                  List researched Candidates sorted by relevance then stars
+  mind candidates [--eligible] [--proposed] [--gap ID] [--limit N] [--json]
+                                  List researched Candidates sorted by relevance then stars (pull column)
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
   learn [latest|SESSION] [--json] Distill a session into a learned skill + memory fact
   campaign <task>... [--concurrency N] [--background] [--json]
@@ -2143,13 +2143,15 @@ fn cmd_completions(args: &[String]) -> i32 {
         return if p.flag("--help") { 0 } else { 2 };
     }
     let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let sub_hints = "stats list show query gaps candidates proposals confirm reject promote link archive sync compact --dry-run --json --workspace";
     match p.positionals[0].as_str() {
         "bash" => println!(
-            "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
+            "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"{sub_hints}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
         ),
         "zsh" => println!(
             "#compdef uh\n_uh() {{\n  local -a subcommands\n  subcommands=({})\n  _describe 'command' subcommands\n}}\ncompdef _uh uh",
-            subs.split_whitespace()
+            format!("{} {}", subs, sub_hints)
+                .split_whitespace()
                 .map(|s| format!("'{s}:{s} command'"))
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -2158,6 +2160,9 @@ fn cmd_completions(args: &[String]) -> i32 {
             println!("complete -c uh -f");
             for s in subs.split_whitespace() {
                 println!("complete -c uh -n '__fish_use_subcommand' -a {s}");
+            }
+            for s in sub_hints.split_whitespace() {
+                println!("complete -c uh -a {s}");
             }
         }
         other => {
@@ -2860,6 +2865,7 @@ fn cmd_mind(args: &[String]) -> i32 {
             ("--read-only", ""),
             ("--all", ""),
             ("--eligible", ""),
+            ("--proposed", ""),
             ("--force", ""),
         ],
         &[
@@ -3195,8 +3201,11 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
             }
             match mind::Mind::load_at(&dir) {
                 Ok(m) => {
-                    let rows =
+                    let mut rows =
                         scout::candidate_rows(&m, p.flag("--eligible"), p.value("--gap"), limit);
+                    if p.flag("--proposed") {
+                        rows.retain(|r| r["status"].as_str() == Some("proposed"));
+                    }
                     if json_out {
                         println!(
                             "{}",
@@ -3214,6 +3223,8 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                             let url = row["url"].as_str().unwrap_or("");
                             let stars = row["stars"].as_u64().unwrap_or(0);
                             let rel = row["relevance"].as_f64().unwrap_or(0.0);
+                            let pull = row["pull"].as_f64().unwrap_or(0.0);
+                            let status = row["status"].as_str().unwrap_or("active");
                             let lic = if row["license_verified"].as_bool().unwrap_or(false) {
                                 "license ✓"
                             } else {
@@ -3233,8 +3244,10 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                                 })
                                 .unwrap_or_default();
                             println!(
-                                "- {} · {} · stars {} · {} · {} · relevance {:.2}{}",
+                                "- {} [{}] · pull≈{:.1} · {} · stars {} · {} · {} · relevance {:.2}{}",
                                 name,
+                                status,
+                                pull,
                                 url,
                                 stars,
                                 lic,
@@ -3871,6 +3884,47 @@ fn scout_last_run_line(paths: &HarnessPaths) -> String {
         }
         None => "last run never · +0 candidates (0 eligible)".to_string(),
     }
+}
+
+fn attractor_status_line(
+    paths: &HarnessPaths,
+    enabled: bool,
+) -> (String, usize, Option<String>, f64) {
+    let dir = harness_home().join("mind");
+    let mut proposed = 0usize;
+    let mut top: Option<(String, f64)> = None;
+    if let Ok(m) = mind::Mind::load_at(&dir) {
+        for n in m.all_nodes() {
+            if n.kind != mind::NodeKind::Candidate {
+                continue;
+            }
+            if n.status == mind::NodeStatus::Proposed {
+                proposed += 1;
+            }
+            if matches!(
+                n.status,
+                mind::NodeStatus::Active | mind::NodeStatus::Proposed
+            ) && top.as_ref().map(|t| n.pull > t.1).unwrap_or(true)
+            {
+                top = Some((n.title.clone(), n.pull));
+            }
+        }
+    }
+    let _ = paths;
+    let line = format!(
+        "attractor: {} · {} proposed · top pull {}",
+        if enabled { "on" } else { "off" },
+        proposed,
+        top.as_ref()
+            .map(|t| format!("{} ≈{:.1}", t.0, t.1))
+            .unwrap_or_else(|| "(none) ≈0.0".to_string())
+    );
+    (
+        line,
+        proposed,
+        top.as_ref().map(|t| t.0.clone()),
+        top.as_ref().map(|t| t.1).unwrap_or(0.0),
+    )
 }
 
 fn cmd_scout(args: &[String]) -> i32 {
@@ -4956,6 +5010,8 @@ fn cmd_status(args: &[String]) -> i32 {
     let mind_info = mind_stats_info(&cfg);
     let scout_line = scout_last_run_line(&paths);
     let scout_run = scout::last_run(&paths);
+    let (attractor_line, attractor_proposed, attractor_top, attractor_top_pull) =
+        attractor_status_line(&paths, cfg.mind.attractor.enabled);
     if p.flag("--json") {
         let v = json!({
             "version": VERSION,
@@ -4992,6 +5048,13 @@ fn cmd_status(args: &[String]) -> i32 {
             "scout": {
                 "summary": scout_line,
                 "last_run": scout_run,
+            },
+            "attractor": {
+                "summary": attractor_line,
+                "enabled": cfg.mind.attractor.enabled,
+                "proposed": attractor_proposed,
+                "top_candidate": attractor_top,
+                "top_pull": attractor_top_pull,
             },
         });
         println!(
@@ -5093,6 +5156,7 @@ fn cmd_status(args: &[String]) -> i32 {
     );
     ui::key_value("mind", &mind_info_line(&mind_info));
     println!("scout: {scout_line}");
+    println!("{attractor_line}");
     ui::key_value(
         "sessions",
         &format!(
@@ -6433,6 +6497,74 @@ fn cmd_doctor(args: &[String]) -> i32 {
                 "absent"
             },
             last_run_desc
+        ),
+    ));
+    let mind_dir_doc = harness_home().join("mind");
+    let mut backlog = 0usize;
+    let mut proposed_n = 0usize;
+    if let Ok(m) = mind::Mind::load_at(&mind_dir_doc) {
+        backlog = m
+            .all_edges()
+            .into_iter()
+            .filter(|e| e.status == mind::EdgeStatus::Candidate)
+            .count();
+        proposed_n = m
+            .all_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.kind == mind::NodeKind::Candidate && n.status == mind::NodeStatus::Proposed
+            })
+            .count();
+    }
+    let mut last_attract = "never".to_string();
+    let mut sessions: Vec<_> = memory::list_sessions(&paths)
+        .into_iter()
+        .filter(|s| s.id.starts_with("attract-"))
+        .collect();
+    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    if let Some(sess) = sessions.first() {
+        let events = memory::read_session_events(&paths, &sess.id);
+        if let Some(end) = events.iter().rev().find(|e| {
+            e.get("type").and_then(|t| t.as_str()) == Some(mind::events::ATTRACT_RUN)
+                && e.get("phase").and_then(|p| p.as_str()) == Some("end")
+        }) {
+            last_attract = format!(
+                "{} at {} (proposed {}, decayed {}, newly proposed {}, demoted {}, model calls {})",
+                sess.id,
+                end.get("ts")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&end["ts"].to_string()),
+                end.pointer("/report/edges_proposed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                end.pointer("/report/edges_decayed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                end.pointer("/report/newly_proposed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                end.pointer("/report/demoted")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                end.pointer("/report/model_calls_used")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        } else {
+            last_attract = format!("{} at {}", sess.id, sess.updated_at);
+        }
+    }
+    checks.push(check_value(
+        "attractor",
+        "pass",
+        &format!(
+            "{}; threshold={:.2}; half_life_days={:.1}; proposal backlog={} ({} proposed candidates); last pass: {}",
+            if cfg.mind.attractor.enabled { "enabled" } else { "disabled" },
+            cfg.mind.attractor.threshold,
+            cfg.mind.attractor.half_life_days,
+            backlog,
+            proposed_n,
+            last_attract
         ),
     ));
     let custom = plays::load_custom_plays(&paths);
