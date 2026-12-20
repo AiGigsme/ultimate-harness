@@ -143,13 +143,26 @@ impl MindConfig {
     }
 }
 
-/// SCAFFOLD v0.14 (no behavior in v0.13).
+/// Scout research pass configuration (v0.14).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ScoutConfig {
     pub enabled: bool,
     pub explore_ratio: f64,
     pub license_allow: Vec<String>,
+    /// Enabled sources: github/crates/npm/pypi/hn/searxng.
+    pub sources: Vec<String>,
+    /// Optional SearXNG base URL (its host joins the GET allowlist).
+    pub searxng_url: String,
+    pub max_targets: usize,
+    pub per_target_candidates: usize,
+    pub max_fetches: usize,
+    pub max_model_calls: usize,
+    pub max_minutes: u64,
+    pub cooldown_days: u64,
+    pub max_bytes: usize,
+    pub timeout_secs: u64,
+    pub min_delay_ms: u64,
 }
 
 impl Default for ScoutConfig {
@@ -161,6 +174,20 @@ impl Default for ScoutConfig {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            sources: ["github", "crates", "npm", "hn"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            searxng_url: String::new(),
+            max_targets: 5,
+            per_target_candidates: 3,
+            max_fetches: 60,
+            max_model_calls: 25,
+            max_minutes: 15,
+            cooldown_days: 3,
+            max_bytes: 1_000_000,
+            timeout_secs: 20,
+            min_delay_ms: 1000,
         }
     }
 }
@@ -347,6 +374,12 @@ impl Config {
         self.timeout_secs = self.timeout_secs.clamp(10, 1_800);
         self.retention_days = self.retention_days.clamp(0, 3_650);
         self.mind.inject_max_chars = self.mind.inject_max_chars.clamp(500, 8_000);
+        self.mind.scout.explore_ratio = self.mind.scout.explore_ratio.clamp(0.0, 1.0);
+        self.mind.scout.max_targets = self.mind.scout.max_targets.clamp(1, 100);
+        self.mind.scout.per_target_candidates = self.mind.scout.per_target_candidates.clamp(1, 50);
+        self.mind.scout.max_bytes = self.mind.scout.max_bytes.clamp(1024, 32 * 1024 * 1024);
+        self.mind.scout.timeout_secs = self.mind.scout.timeout_secs.clamp(1, 300);
+        self.mind.scout.min_delay_ms = self.mind.scout.min_delay_ms.min(60_000);
         self
     }
 
@@ -831,6 +864,7 @@ mod mind_config_tests {
                 enabled: true,
                 explore_ratio: 0.35,
                 license_allow: vec!["MIT".into()],
+                ..Default::default()
             },
             attractor: AttractorConfig {
                 enabled: true,

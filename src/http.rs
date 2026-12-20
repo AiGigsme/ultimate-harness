@@ -336,6 +336,110 @@ fn https_via_curl(
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct CurlGetOptions {
+    pub timeout: Duration,
+    pub max_bytes: usize,
+    pub allow_http: bool,
+    pub headers: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CurlGetResult {
+    pub status: u16,
+    pub body: String,
+    pub effective_url: String,
+}
+
+pub fn curl_get_scout_args(
+    url: &str,
+    timeout_secs: &str,
+    max_bytes: usize,
+    allow_http: bool,
+    header_file: Option<&Path>,
+) -> Vec<String> {
+    let proto = if allow_http { "=http,https" } else { "=https" };
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "-L".into(),
+        "--proto".into(),
+        proto.into(),
+        "--proto-redir".into(),
+        proto.into(),
+        "--max-redirs".into(),
+        "3".into(),
+        "--max-filesize".into(),
+        max_bytes.to_string(),
+        "-m".into(),
+        timeout_secs.into(),
+        "-w".into(),
+        "\n%{http_code}\n%{url_effective}".into(),
+    ];
+    if let Some(path) = header_file {
+        args.push("-H".into());
+        args.push(format!("@{}", path.display()));
+    }
+    args.push(url.into());
+    args
+}
+
+/// GET through curl with strict protocol/redirect/size limits and effective-URL
+/// reporting (used by the scout network layer). Headers still travel through
+/// the private 0600 `-H @file` mechanism.
+pub fn curl_get_scout(url: &str, opts: &CurlGetOptions) -> Result<CurlGetResult, String> {
+    let secs = opts.timeout.as_secs().max(1).to_string();
+    let (header_path, _header_guard) = if opts.headers.is_empty() {
+        (None, None)
+    } else {
+        let (path, guard) = write_curl_headers(&opts.headers, None)?;
+        (Some(path), Some(guard))
+    };
+    let args = curl_get_scout_args(
+        url,
+        &secs,
+        opts.max_bytes,
+        opts.allow_http,
+        header_path.as_deref(),
+    );
+    let mut cmd = Command::new("curl");
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawn curl for scout: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("curl failed: {err}"));
+    }
+    if out.stdout.len() > opts.max_bytes.saturating_add(4096) {
+        return Err(format!(
+            "scout response exceeded max_bytes ({})",
+            opts.max_bytes
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut parts = text.rsplitn(3, '\n');
+    let effective_url = parts.next().unwrap_or("").trim().to_string();
+    let code = parts.next().unwrap_or("").trim();
+    let body = parts.next().unwrap_or("").to_string();
+    let status: u16 = code
+        .parse()
+        .map_err(|_| "curl output missing scout status code".to_string())?;
+    if body.len() > opts.max_bytes {
+        return Err(format!(
+            "scout response exceeded max_bytes ({})",
+            opts.max_bytes
+        ));
+    }
+    Ok(CurlGetResult {
+        status,
+        body,
+        effective_url,
+    })
+}
+
 pub fn request(
     method: &str,
     url: &str,
@@ -438,6 +542,37 @@ mod tests {
         }
         drop(guard);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn scout_curl_args_restrict_protocol_redirects_and_size() {
+        let args = curl_get_scout_args("https://api.github.com/x", "20", 1_000_000, false, None);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--proto" && w[1] == "=https")
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--proto-redir" && w[1] == "=https")
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--max-redirs" && w[1] == "3")
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--max-filesize" && w[1] == "1000000")
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-w" && w[1].contains("%{url_effective}"))
+        );
+        let test_args = curl_get_scout_args("http://127.0.0.1:9/x", "5", 1234, true, None);
+        assert!(
+            test_args
+                .windows(2)
+                .any(|w| w[0] == "--proto" && w[1] == "=http,https")
+        );
     }
 
     #[test]

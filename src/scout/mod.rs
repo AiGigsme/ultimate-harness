@@ -1,0 +1,3 @@
+//! v0.14 Scout: HTTPS-GET-only research of Mind Gaps into Candidates + Sheets.
+
+pub mod net;
