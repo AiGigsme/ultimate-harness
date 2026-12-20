@@ -674,7 +674,7 @@ fn mcp_stdio_lists_read_tools_and_gates_writes() {
     .join("\n")
         + "\n";
     let mut child = env
-        .cmd(&["mcp", "--allow-write", "--allow-exec"])
+        .cmd(&["mcp", "--allow-write", "--allow-exec", "--sandbox", "none"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -711,6 +711,65 @@ fn mcp_stdio_lists_read_tools_and_gates_writes() {
             .contains("Full report saved")
     );
     assert!(env.root.join(".harness/UNDERSTANDING.md").is_file());
+}
+
+#[test]
+fn mcp_allow_exec_guard_requires_explicit_sandbox() {
+    let env = TestEnv::new();
+    // With auto forced to none, --allow-exec must fail closed with the guard message.
+    let out = env
+        .cmd(&["mcp", "--allow-exec"])
+        .env("HARNESS_TEST_FORCE_NO_SANDBOX", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("refusing to start unattended workers"),
+        "guard message missing: {}",
+        stderr(&out)
+    );
+    // Explicit --sandbox none opts out and the MCP server starts.
+    let out = env
+        .cmd(&["mcp", "--allow-exec", "--sandbox", "none"])
+        .env("HARNESS_TEST_FORCE_NO_SANDBOX", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "explicit --sandbox none mcp failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    // --allow-write alone stays allowed without a sandbox backend.
+    let out = env
+        .cmd(&["mcp", "--allow-write"])
+        .env("HARNESS_TEST_FORCE_NO_SANDBOX", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "allow-write mcp failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    // --print-config includes --sandbox when explicitly given.
+    let out = env.run(&["mcp", "--print-config", "--sandbox", "none"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let cfg: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let args = cfg["mcpServers"]["ultimate-harness"]["args"]
+        .as_array()
+        .unwrap();
+    assert!(args.iter().any(|a| a == "--sandbox"));
+    assert!(args.iter().any(|a| a == "none"));
 }
 
 #[test]

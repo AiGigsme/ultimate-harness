@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::VERSION;
 use crate::config::HarnessPaths;
-use crate::sandbox::ResolvedSandbox;
+use crate::sandbox::{ResolvedSandbox, SandboxMode};
 use crate::tools::{self, ApprovalMode, ToolContext};
 use crate::util::truncate_chars;
 
@@ -121,17 +121,32 @@ pub fn parse_and_handle(ctx: &ToolContext, allowed: &[String], line: &str) -> Op
 }
 
 /// Serve MCP over stdin/stdout until EOF. Never writes logs to stdout.
-pub fn run_stdio(workspace: &Path, allow_write: bool, allow_exec: bool) -> i32 {
+pub fn run_stdio(
+    workspace: &Path,
+    allow_write: bool,
+    allow_exec: bool,
+    sandbox_mode: Option<SandboxMode>,
+) -> i32 {
     let root = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let paths = HarnessPaths::new(&root);
     let effective_cfg = paths.load_config().effective_for_trust(false).0;
-    let sandbox = match ResolvedSandbox::resolve(&effective_cfg.sandbox, None, None, &root) {
+    let requested_sandbox = sandbox_mode.unwrap_or(effective_cfg.sandbox.mode);
+    let sandbox = match ResolvedSandbox::resolve(&effective_cfg.sandbox, sandbox_mode, None, &root)
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("uh mcp: {e}");
             return 1;
         }
     };
+    // MCP clients are often autonomous agents; command execution is unattended
+    // and must fail closed when auto resolves to no sandbox (like Campaign).
+    if allow_exec {
+        if let Err(e) = tools::unattended_unsandboxed_error(requested_sandbox, sandbox.backend) {
+            eprintln!("uh mcp: {e}");
+            return 1;
+        }
+    }
     let ctx = ToolContext {
         paths,
         // Read-only by default: no tools that mutate files, and tools such as
@@ -173,12 +188,16 @@ pub fn run_stdio(workspace: &Path, allow_write: bool, allow_exec: bool) -> i32 {
     0
 }
 
-pub fn mcp_config_json() -> String {
+pub fn mcp_config_json(sandbox: Option<&str>) -> String {
+    let args = match sandbox.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(mode) => json!(["mcp", "--workspace", ".", "--sandbox", mode]),
+        None => json!(["mcp", "--workspace", "."]),
+    };
     let v = json!({
         "mcpServers": {
             "ultimate-harness": {
                 "command": "uh",
-                "args": ["mcp", "--workspace", "."]
+                "args": args
             }
         }
     });
@@ -300,7 +319,13 @@ mod tests {
 
     #[test]
     fn config_snippet_shape() {
-        let v: Value = serde_json::from_str(&mcp_config_json()).unwrap();
+        let v: Value = serde_json::from_str(&mcp_config_json(None)).unwrap();
         assert_eq!(v["mcpServers"]["ultimate-harness"]["command"], "uh");
+        let v2: Value = serde_json::from_str(&mcp_config_json(Some("none"))).unwrap();
+        let args = v2["mcpServers"]["ultimate-harness"]["args"]
+            .as_array()
+            .unwrap();
+        assert!(args.iter().any(|a| a == "--sandbox"));
+        assert!(args.iter().any(|a| a == "none"));
     }
 }

@@ -170,8 +170,8 @@ MEMORY & SKILLS
   skill list | show <name>        List or print skills (built-ins + .harness/skills/*.md)
 
 INTEGRATIONS & OPS
-  mcp [--allow-write] [--allow-exec] [--print-config]
-                                  Serve tools over MCP stdio (read-only by default)
+  mcp [--allow-write] [--allow-exec] [--sandbox MODE] [--print-config]
+                                  Serve tools over MCP stdio (read-only by default; --allow-exec fails closed without a sandbox unless --sandbox none)
   hooks list | test <event>       Inspect or explicitly test .harness/hooks.json hooks
   trust [--revoke] [--list]       One consent boundary: trust workspace → developer profile
   profile [plan|developer|locked] Show/set per-workspace autonomy profile
@@ -3904,7 +3904,7 @@ fn cmd_mcp(args: &[String]) -> i32 {
             ("--allow-exec", ""),
             ("--print-config", ""),
         ],
-        &[("--workspace", "-C")],
+        &[("--workspace", "-C"), ("--sandbox", "")],
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -3914,12 +3914,22 @@ fn cmd_mcp(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh mcp [--workspace PATH] [--allow-write] [--allow-exec] [--print-config]\n\nServe Ultimate Harness tools over MCP stdio (newline-delimited JSON-RPC 2.0). Default is read-only tools (project_map, list_files, read_file, search_files, git_status, git_diff, recall, load_skill, mind_query). --allow-write adds write_file, edit_file, remember, report_gap. --allow-exec adds run_command, run_build, run_test, run_lint. Use --print-config to emit a .mcp.json snippet. stdout is reserved for protocol messages; logs never go there."
+            "USAGE: uh mcp [--workspace PATH] [--allow-write] [--allow-exec] [--sandbox MODE] [--print-config]\n\nServe Ultimate Harness tools over MCP stdio (newline-delimited JSON-RPC 2.0). Default is read-only tools (project_map, list_files, read_file, search_files, git_status, git_diff, recall, load_skill, mind_query). --allow-write adds write_file, edit_file, remember, report_gap. --allow-exec adds run_command, run_build, run_test, run_lint and fails closed when auto resolves to no sandbox; pass --sandbox none to opt out explicitly. Use --print-config to emit a .mcp.json snippet (includes --sandbox when given). stdout is reserved for protocol messages; logs never go there."
         );
         return 0;
     }
+    let sandbox_mode = match p.value("--sandbox") {
+        Some(raw) => match SandboxMode::parse(raw) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                ui::err(&e);
+                return 2;
+            }
+        },
+        None => None,
+    };
     if p.flag("--print-config") {
-        println!("{}", mcp::mcp_config_json());
+        println!("{}", mcp::mcp_config_json(sandbox_mode.map(|m| m.label())));
         return 0;
     }
     let root = match workspace_root(p.workspace()) {
@@ -3929,7 +3939,12 @@ fn cmd_mcp(args: &[String]) -> i32 {
             return 1;
         }
     };
-    mcp::run_stdio(&root, p.flag("--allow-write"), p.flag("--allow-exec"))
+    mcp::run_stdio(
+        &root,
+        p.flag("--allow-write"),
+        p.flag("--allow-exec"),
+        sandbox_mode,
+    )
 }
 
 fn resolve_target_for(
