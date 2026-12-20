@@ -908,6 +908,8 @@ uh adopted decide [slug] [--apply] [--json]
 uh adopted adopt <slug> [--json]            # explicit click
 uh adopted retire <slug> --reason TEXT [--json]
 uh adopted purge [slug] [--json]
+uh constructor resume <job-id> [--json]
+uh mind promotion verify <candidate-id> [--yes|--approve-item ID] [--json]
 uh mind lifecycle [--json]
 ```
 
@@ -922,12 +924,20 @@ uh mind lifecycle [--json]
   `node_modules`, `.cache`, `target/debug`, `__pycache__`; 500 MB cap). Registry is
   `harness_home/adopted/registry.json` (0600) with lock file + stale-lock cleanup. Every launch
   re-hashes the tree; a mismatch logs `adopted_tamper` and refuses to start.
-- **Sandboxed launches:** adopted tools always launch through `sandbox::wrap_adopted` (bwrap /
-  sandbox-exec) with argv (never a shell), `HOME`/`TMPDIR` set to a private scratch dir, provider
-  credentials stripped from the child env, and output neutralized/capped for the model. With no
-  sandbox backend the launch fails closed unless the **user-level**
-  `~/.ultimate-harness/config.json` `{"adopted":{"allow_unsandboxed":true}}` or
-  `HARNESS_ADOPTED_ALLOW_UNSANDBOXED=1` is set; project config can never unlock it.
+- **Sandboxed launches (v0.17.1 read confinement):** adopted tools always launch through
+  `sandbox::wrap_adopted` (bwrap / sandbox-exec) with argv (never a shell), `HOME`/`TMPDIR` set to a
+  private scratch dir, provider credentials stripped from the child env, and output
+  neutralized/capped for the model. bwrap mounts empty `--tmpfs` over HOME, `/root`, and harness
+  home (when outside HOME) before re-binding only the frozen snapshot, workspace, scratch, and a
+  HOME-resolved runtime's exact install prefix; sandbox-exec adds `(deny file-read* (subpath HOME))`
+  then re-allows those same paths. Manifest runtimes (`node|python3|deno|bun`) are resolved at
+  probation start; a HOME install (nvm/pyenv/asdf versioned dir or `~/.cargo/bin`) records its
+  confined prefix in the registry and is re-resolved/compared on every launch (mismatch refuses:
+  `runtime changed since probation start; re-run uh adopted start`). Launching in HOME, an
+  ancestor/descendant of harness home, or a sensitive location is refused. With no sandbox backend
+  the launch fails closed unless the **user-level** `~/.ultimate-harness/config.json`
+  `{"adopted":{"allow_unsandboxed":true}}` or `HARNESS_ADOPTED_ALLOW_UNSANDBOXED=1` is set; project
+  config can never unlock it.
 - **Probation start:** requires a Proposed Candidate with `build_eligible=true`, not archived,
   `meta.promotion.status=="built"`, an existing destination, a valid `uh-tool.json`, and explicit
   network approval (`--approve-network`) naming the tool when `needs.network`. It creates the
@@ -975,6 +985,20 @@ uh mind lifecycle [--json]
 - **Config (trusted `.harness/config.json`):** `"adopted": {"disabled": [], "allow_unsandboxed":
   false}` (`allow_unsandboxed` is always ignored from project config and read only from the
   user-level file/env) and `"lifecycle"` thresholds above.
+- **Constructor base health, resume, and promotion verify (v0.17.1):** before each task after task
+  1 and after every merge, Constructor verifies the destination's current HEAD through the same
+  verify chain (cached per HEAD). A merge that turns the base red is reverted and retried with
+  feedback; if it still fails, the job stops `base_failing` with the last merged task, failing
+  step and last 30 output lines, marking remaining tasks `skipped (base failing)` without spending
+  worker attempts. `uh constructor resume <job-id>` (dashboard Resume failed tasks) re-runs only
+  `failed`/`no_changes`/`skipped`/`needs_tests` tasks on the current HEAD (origin plans keep
+  `require_tests=true` and the manifest gate) and refuses if the base is red. `uh mind promotion
+  verify <candidate-id>` (dashboard Verify promotion) generates/runs the Workbench pack
+  `promotion-verify-<slug>` (all origin chain steps including `uh adopted check-manifest .`) at the
+  destination; only all-pass at an unchanged HEAD marks `meta.promotion.status="built"` with
+  `verified_by {run_id, head_commit, at, source:"verify"}`, and `uh adopted start` refuses if the
+  destination HEAD later moves (`destination changed since it was verified`) unless re-verified.
+  Workbench Copy reports are available with `uh bench report <run-id>`.
 
 ## Evaluations (`uh eval`)
 
@@ -1167,20 +1191,21 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.17.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.17.0)
-  — **Lifecycle:** strict `uh-tool.json` manifests, frozen read-only snapshots with hash verification
-  and tamper lockout, sandboxed adopted-tool launches (fail-closed without a backend; `HOME`/scratch;
-  secrets stripped; neutralized output), probation start with generated entry bench packs and
-  rollback, evidence collection with `UsedIn`/`FailedIn`, pure Adopt/Retire/Extend/Wait decisions,
-  click-gated Adopt (auto only for offline tools with `auto_promote`), auto Retire with snapshot
-  archive and Gap demand restoration, one-time auto Extend, lifecycle CLI/Mind/dashboard/doctor
-  surfaces, `probation-weekly-<slug>` suggestions, and four new offline lifecycle evals. Builds on
-  v0.16.1 Workbench classifier hardening, v0.16.0 Workbench, v0.15.0 Attractor, and v0.14.x
-  Scout/Constructor hardening.
+- **Latest release:** [`v0.17.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.17.1)
+  — **Lifecycle security & usability fixes:** adopted-tool reads confined away from HOME/`/root`/
+  harness secrets (snapshot/workspace/scratch/runtime-prefix only; runtime-prefix drift refusal),
+  Constructor no-cascade red-base checks with automatic revert/retry and `base_failing` stop,
+  `uh constructor resume <job-id>` for stopped/partial jobs, and source-independent promotion
+  verification (`uh mind promotion verify`, Workbench `promotion-verify-<slug>`) requiring the
+  verified destination HEAD before probation. Includes all v0.17.0 Lifecycle features: strict
+  manifests, frozen snapshots/tamper lockout, sandboxed adoption, evidence, Adopt/Retire/Extend,
+  CLI/Mind/dashboard/doctor surfaces and four lifecycle evals. Builds on v0.16.1 Workbench
+  classifier hardening, v0.16.0 Workbench, v0.15.0 Attractor, and v0.14.x Scout/Constructor
+  hardening.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 209 unit + 62 end-to-end CLI + 6 property tests (**277 total**); offline `uh eval` =
+- **Tests:** 212 unit + 66 end-to-end CLI + 6 property tests (**284 total**); offline `uh eval` =
   **26 scenarios / 132 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.

@@ -1346,7 +1346,8 @@ impl AgentSession {
         }
         let mut result = if name == "delegate" {
             self.run_delegate(&args)
-        } else if name.starts_with("mcp_") {
+        } else if name.starts_with("mcp_") || self.mcp.tools.iter().any(|t| t.exposed_name == name)
+        {
             self.run_mcp_tool(name, &args)
         } else {
             let ctx = tools::ToolContext {

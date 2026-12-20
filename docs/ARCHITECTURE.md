@@ -1269,3 +1269,66 @@ decision applications. Project config is trust-gated and untrusted config resets
   `promotion status is partial; start probation requires built`; no entry bench run/`uh mind
   lifecycle` probation/adopted state was reached. Exact stall point is recorded in the final
   release report.
+
+## 31. v0.17.1 Lifecycle hardening (read confinement, base-health guard, resume, promotion verify)
+
+**Review findings:** adopted tools could read the whole disk (bwrap `--ro-bind / /` and
+sandbox-exec allow default) and a partial Constructor build had no path forward while a red base
+cascaded failures through all later tasks. Principle: gates check evidence, not the path taken.
+
+- **X-1 adopted read confinement (`src/sandbox.rs`, `src/adopted/mod.rs`, `src/bench/run.rs`):**
+  bwrap keeps `--ro-bind / /` for system paths, then mounts empty `--tmpfs` over HOME, `/root`
+  (when existing and != HOME), and harness home (when outside HOME), and only then re-binds the
+  frozen snapshot, workspace, scratch and (when the manifest runtime resolves under HOME) the
+  runtime's exact install prefix. sandbox-exec adds `(deny file-read* (subpath ...))` for those
+  hidden trees after write/network rules and re-allows read of install/workspace/scratch/runtime
+  prefix. Runtime commands `node|python3|deno|bun` are PATH-resolved + canonicalized at probation
+  start; HOME installs record a confined versioned prefix (nvm/pyenv/asdf or `~/.cargo/bin`, never
+  all of HOME) in `RegistryEntry.runtime_prefix` and each launch re-resolves/compares it, refusing
+  drift with `runtime changed since probation start; re-run uh adopted start`. Workspace guard
+  refuses `$HOME`, ancestors/descendants of harness home, and sensitive locations (H-1 rule).
+  Bench runner skips a second outer sandbox around harness-internal `uh adopted smoke` because
+  macOS forbids nested sandbox-exec; the adopted launch still runs under its own sandbox. Unit
+  tests assert bwrap argv/profile ordering and runtime-prefix resolution/mismatch/HOME workspace;
+  the macOS integration fixture verifies HOME/.ssh and harness credentials are unreadable while a
+  workspace file is readable, and HOME-as-workspace is refused (skips with note when no native
+  backend).
+- **X-2 no cascade on red base (`src/orchestrator.rs`):** destination HEAD is verified through the
+  same chain before each task after task 1 and right after every merge, cached per `(HEAD,
+  manifest-gate)`. A merge that makes HEAD red is reverted (`git revert --no-edit -m 1`, reset
+  fallback), task marked failed (broke base), and failing step + last 30 log lines returned as
+  retry feedback. Repeated failure stops the job `base_failing` with note naming last merged task,
+  failing step and output tail; remaining plan tasks are `skipped` / `skipped (base failing)` with
+  no manager/worker calls. VerifyOutcome carries output tail from the bench run log.
+- **X-3 resume (`src/orchestrator.rs`, `src/cli.rs`, `src/dashboard.rs`):**
+  `resume_constructor_job_sync` loads stored plan/job, verifies destination HEAD first (refusing
+  red base with base_failing message), re-runs only failed/no_changes/skipped/needs_tests tasks
+  (and pending for needs_tests jobs) in plan order with origin require_tests/manifest gate,
+  baseline counts from kept tasks, verify_failed reset/attempts reset, updates same job record and
+  promotion status. CLI `uh constructor resume <job-id>`; dashboard POST
+  `/api/constructor/resume` + Resume failed tasks button; job persists `sandbox_mode`.
+- **X-4 promotion verify from any source (`src/orchestrator.rs`, `src/adopted/mod.rs`,
+  `src/cli.rs`, `src/dashboard.rs`):** `prepare_promotion_verify` requires meta.promotion dest +
+  stored origin plan, resolves the full origin verify chain (plan verify + trusted project verify
+  + final `uh adopted check-manifest .`), saves/runs Workbench pack `promotion-verify-<slug>`
+  through the normal bench runner with explicit approvals. All steps pass at unchanged HEAD ->
+  `meta.promotion.status="built"` + `verified_by {run_id, head_commit, at, source:"verify"}`;
+  failure leaves status unchanged and returns failing step/tail/report. Constructor records
+  `meta.promotion.head_commit` on built; `uh adopted start` compares destination HEAD with
+  verified_by.head_commit/head_commit and refuses drift (`destination changed since it was
+  verified`). CLI `uh mind promotion verify <candidate-id>` prompts per item (`--yes`/
+  `--approve-all`/`--approve-item ID`, optional `--sandbox`); dashboard Verify promotion button /
+  POST `/api/mind/promotion/verify`.
+- **X-5 agent dispatch + docs/release + dogfood:** agent tool dispatch routes any exposed
+  `self.mcp.tools` name (including `adopted_*`) to `run_mcp_tool`, so adopted tools are callable
+  in real sessions. Version **0.17.1**; docs/EVALS/CHANGELOG updated. Live macOS dogfood on
+  `n_a487be1a4cd33f63` (`pdfsink-rs`) resumed the old failed job (task 3 passed but merge blocked
+  by dirty tracked target artifacts; tasks 5/6 still failed local-model cargo tests/manifest),
+  manual fixed destination (Rust CLI over pdfsink-rs + `bin/pdfsink-cli`, valid CLI manifest,
+  sample PDF test, README/notices, ignored/untracked target/.harness), promotion verify pack
+  passed 4/4 at head `edd8ddf7daba`, probation entry pack passed 3/3, two real `uh launch`
+  sessions called `adopted_pdfsink-cli_run` and returned extracted text (2 ok calls/2 sessions),
+  decide was `adopt` needs_click, click Adopt set adopted, `uh mind lifecycle` reported 1 built /
+  1 adopted.
+- **Verification:** **212 unit + 66 CLI + 6 property = 284 tests**; `uh eval --json` 26/26
+  scenarios, 132/132 checks; macOS + Linux no-bwrap token set/unset green; version 0.17.1.
