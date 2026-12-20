@@ -111,6 +111,7 @@ pub struct AgentOptions {
     pub sandbox_mode: Option<SandboxMode>,
     pub sandbox_network: Option<bool>,
     pub project: Option<ProjectInfo>,
+    pub read_only_sources: Vec<crate::sandbox::ReadOnlySource>,
 }
 
 impl Default for AgentOptions {
@@ -134,6 +135,7 @@ impl Default for AgentOptions {
             sandbox_mode: None,
             sandbox_network: None,
             project: None,
+            read_only_sources: Vec::new(),
         }
     }
 }
@@ -543,12 +545,13 @@ impl AgentSession {
             .max(1024);
         let profile_budget = (usable_tokens.saturating_mul(4)).min(usize::MAX as u64) as usize;
         let context_budget_chars = config.max_context_chars.min(profile_budget).max(4000);
-        let sandbox = ResolvedSandbox::resolve(
+        let mut sandbox = ResolvedSandbox::resolve(
             &config.sandbox,
             options.sandbox_mode,
             options.sandbox_network,
             &paths.root,
         )?;
+        sandbox.attach_sources(&paths.root, &options.read_only_sources)?;
         let requested_sandbox = options.sandbox_mode.unwrap_or(config.sandbox.mode);
         let (approval, guard_warning) = crate::tools::guard_unsandboxed_auto(
             options.approval,
@@ -1640,6 +1643,7 @@ impl AgentSession {
             sandbox_mode: Some(self.sandbox.backend),
             sandbox_network: Some(self.sandbox.network),
             project: None,
+            read_only_sources: Vec::new(),
         };
         let mut child = match AgentSession::new(&wt, self.config.clone(), child_opts) {
             Ok(c) => c,

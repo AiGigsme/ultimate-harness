@@ -892,6 +892,7 @@ fn build_launch_options(
             None
         },
         project: None,
+        read_only_sources: Vec::new(),
     })
 }
 
@@ -2409,6 +2410,7 @@ fn cmd_campaign(args: &[String]) -> i32 {
             } else {
                 None
             },
+            read_only_sources: Vec::new(),
         };
         match campaign::run_campaign(&root, &config, &p.positionals, &opts) {
             Ok(out) => {

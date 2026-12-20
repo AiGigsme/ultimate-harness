@@ -25,6 +25,7 @@ pub struct CampaignOptions {
     pub concurrency: usize,
     pub sandbox_mode: Option<SandboxMode>,
     pub sandbox_network: Option<bool>,
+    pub read_only_sources: Vec<crate::sandbox::ReadOnlySource>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,6 +144,7 @@ pub fn run_campaign(
         sandbox_mode: opts.sandbox_mode,
         sandbox_network: opts.sandbox_network,
         project: None,
+        read_only_sources: opts.read_only_sources.clone(),
     };
 
     std::thread::scope(|scope| {

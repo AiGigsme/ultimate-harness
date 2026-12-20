@@ -86,6 +86,12 @@ impl Default for SandboxPolicy {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadOnlySource {
+    pub path: PathBuf,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedSandbox {
     pub backend: SandboxMode,
@@ -93,6 +99,7 @@ pub struct ResolvedSandbox {
     pub build_network: bool,
     pub image: String,
     pub writable: Vec<PathBuf>,
+    pub read_only_binds: Vec<(PathBuf, PathBuf)>,
 }
 
 impl ResolvedSandbox {
@@ -103,6 +110,7 @@ impl ResolvedSandbox {
             build_network: false,
             image: DEFAULT_DOCKER_IMAGE.to_string(),
             writable: Vec::new(),
+            read_only_binds: Vec::new(),
         }
     }
 
@@ -184,7 +192,69 @@ impl ResolvedSandbox {
             build_network: policy.build_network,
             image,
             writable,
+            read_only_binds: Vec::new(),
         })
+    }
+
+    /// Materialize read-only Constructor source folders inside the workspace:
+    /// bwrap gets a read-only bind mount at `.harness/sources/<name>`;
+    /// sandbox-exec gets a symlink plus an explicit file-read* allow; explicit
+    /// sandbox none gets a symlink only (not write-protected). `.harness/sources/`
+    /// is always added to `.harness/.gitignore`.
+    pub fn attach_sources(
+        &mut self,
+        root: &Path,
+        sources: &[ReadOnlySource],
+    ) -> Result<(), String> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let sources_dir = root.join(".harness").join("sources");
+        fs::create_dir_all(&sources_dir)
+            .map_err(|e| format!("create {}: {e}", sources_dir.display()))?;
+        let gi = root.join(".harness").join(".gitignore");
+        let mut text = fs::read_to_string(&gi).unwrap_or_default();
+        if !text
+            .lines()
+            .any(|l| matches!(l.trim(), "sources/" | "sources"))
+        {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("sources/\n");
+            let _ = fs::write(&gi, text);
+        }
+        for source in sources {
+            let src = fs::canonicalize(&source.path)
+                .map_err(|e| format!("resolve source {}: {e}", source.path.display()))?;
+            if !src.is_dir() {
+                return Err(format!("source path is not a directory: {}", src.display()));
+            }
+            let dest = sources_dir.join(&source.name);
+            if let Ok(md) = fs::symlink_metadata(&dest) {
+                if md.file_type().is_symlink() || md.is_file() {
+                    let _ = fs::remove_file(&dest);
+                } else if md.is_dir() {
+                    let _ = fs::remove_dir_all(&dest);
+                }
+            }
+            match self.backend {
+                SandboxMode::Bwrap => {
+                    fs::create_dir_all(&dest)
+                        .map_err(|e| format!("create {}: {e}", dest.display()))?;
+                    self.read_only_binds.push((src, dest));
+                }
+                SandboxMode::SandboxExec => {
+                    symlink_dir(&src, &dest)?;
+                    self.read_only_binds.push((src, dest));
+                }
+                _ => {
+                    symlink_dir(&src, &dest)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Sandbox variant for trusted build/test/lint commands: allows network when
@@ -216,7 +286,17 @@ impl ResolvedSandbox {
                 // Resolution/probing (`ResolvedSandbox::resolve`) fails closed when this
                 // backend is unavailable; wrapping itself is platform-independent so
                 // wrapper construction can be unit-tested on any host.
-                let profile = sandbox_exec_profile(&root, &self.writable, self.network);
+                let read_paths: Vec<PathBuf> = self
+                    .read_only_binds
+                    .iter()
+                    .map(|(src, _)| src.clone())
+                    .collect();
+                let profile = sandbox_exec_profile_with_reads(
+                    &root,
+                    &self.writable,
+                    self.network,
+                    &read_paths,
+                );
                 let tmpdir = if Path::new("/private/tmp").is_dir() {
                     "/private/tmp"
                 } else {
@@ -255,6 +335,13 @@ impl ResolvedSandbox {
                     root_s.clone(),
                     root_s.clone(),
                 ]);
+                for (src, dest) in &self.read_only_binds {
+                    args.extend([
+                        "--ro-bind".into(),
+                        src.to_string_lossy().to_string(),
+                        dest.to_string_lossy().to_string(),
+                    ]);
+                }
                 for p in &self.writable {
                     if p != &root && p.to_string_lossy().starts_with('/') {
                         let ps = p.to_string_lossy().to_string();
@@ -315,15 +402,47 @@ impl ResolvedSandbox {
     }
 }
 
+fn symlink_dir(src: &Path, dest: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dest)
+            .map_err(|e| format!("symlink {} -> {}: {e}", dest.display(), src.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dest);
+        Err("read-only source symlinks require a Unix host".to_string())
+    }
+}
+
 fn escape_profile_path(p: &str) -> String {
     p.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 pub fn sandbox_exec_profile(root: &Path, writable: &[PathBuf], network: bool) -> String {
+    sandbox_exec_profile_with_reads(root, writable, network, &[])
+}
+
+pub fn sandbox_exec_profile_with_reads(
+    root: &Path,
+    writable: &[PathBuf],
+    network: bool,
+    read_paths: &[PathBuf],
+) -> String {
     let mut profile = String::new();
     profile.push_str("(version 1)\n(allow default)\n");
     if !network {
         profile.push_str("(deny network*)\n");
+    }
+    if !read_paths.is_empty() {
+        profile.push_str("(allow file-read*\n");
+        for p in read_paths {
+            profile.push_str(&format!(
+                "  (subpath \"{}\")\n",
+                escape_profile_path(&p.to_string_lossy())
+            ));
+        }
+        profile.push_str(")\n");
     }
     profile.push_str("(deny file-write*)\n(allow file-write*\n");
     let mut paths: Vec<String> = writable
@@ -457,6 +576,7 @@ mod tests {
             build_network: true,
             image: DEFAULT_DOCKER_IMAGE.to_string(),
             writable: vec![PathBuf::from("/tmp")],
+            read_only_binds: Vec::new(),
         }
     }
 
@@ -513,6 +633,64 @@ mod tests {
         assert!(
             args.iter()
                 .any(|a| a.contains(&format!("{}:{}", root.display(), root.display())))
+        );
+    }
+
+    #[test]
+    fn attach_sources_links_ignores_and_binds_read_only_per_backend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src = root.join("source-repo");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("README.md"), "source").unwrap();
+        let source = ReadOnlySource {
+            path: src.clone(),
+            name: "ref".to_string(),
+        };
+        // Explicit none: symlink + .harness/.gitignore entry, no ro-bind.
+        let mut none = resolved(SandboxMode::None, false);
+        none.attach_sources(&root, std::slice::from_ref(&source))
+            .unwrap();
+        let link = root.join(".harness/sources/ref");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let gi = fs::read_to_string(root.join(".harness/.gitignore")).unwrap();
+        assert!(gi.lines().any(|l| l == "sources/"), "{gi}");
+        assert!(none.read_only_binds.is_empty());
+        // bwrap: directory destination + --ro-bind for the source.
+        let root2 = tempfile::tempdir().unwrap();
+        let root2 = root2.path().canonicalize().unwrap();
+        let mut bw = resolved(SandboxMode::Bwrap, false);
+        bw.attach_sources(&root2, std::slice::from_ref(&source))
+            .unwrap();
+        let dest = root2.join(".harness/sources/ref");
+        assert!(dest.is_dir());
+        assert_eq!(bw.read_only_binds.len(), 1);
+        let (_, args, _) = bw.wrap_command(&root2, "echo hi", false, &[]).unwrap();
+        assert!((0..args.len().saturating_sub(2)).any(|i| {
+            args[i] == "--ro-bind"
+                && args[i + 1] == src.to_string_lossy().as_ref()
+                && args[i + 2] == dest.to_string_lossy().as_ref()
+        }));
+        // sandbox-exec: symlink + explicit file-read* allow on the source path.
+        let root3 = tempfile::tempdir().unwrap();
+        let root3 = root3.path().canonicalize().unwrap();
+        let mut se = resolved(SandboxMode::SandboxExec, false);
+        se.attach_sources(&root3, std::slice::from_ref(&source))
+            .unwrap();
+        assert!(
+            root3
+                .join(".harness/sources/ref")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let (_, args, _) = se.wrap_command(&root3, "echo hi", false, &[]).unwrap();
+        let profile = args.iter().find(|a| a.contains("(version 1)")).unwrap();
+        assert!(profile.contains("(allow file-read*"), "{profile}");
+        assert!(
+            profile.contains(&src.to_string_lossy().to_string()),
+            "{profile}"
         );
     }
 

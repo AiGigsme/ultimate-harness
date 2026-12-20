@@ -25,7 +25,7 @@ use crate::exec;
 use crate::http;
 use crate::init;
 use crate::provider::{self, ApiKind, TargetRequest, provider_for};
-use crate::sandbox::{ResolvedSandbox, SandboxMode};
+use crate::sandbox::{ReadOnlySource, ResolvedSandbox, SandboxMode};
 use crate::tasks;
 use crate::util::{harness_home, slugify, truncate_chars, unix_millis, utc_now_iso, write_atomic};
 
@@ -74,6 +74,13 @@ pub struct Plan {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ConstructorSource {
+    pub path: String,
+    #[serde(rename = "as", alias = "name")]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConstructorJob {
     pub id: String,
     #[serde(default)]
@@ -110,6 +117,8 @@ pub struct ConstructorJob {
     #[serde(default)]
     pub worker_max_steps: usize,
     #[serde(default)]
+    pub sources: Vec<ConstructorSource>,
+    #[serde(default)]
     pub note: String,
 }
 
@@ -119,6 +128,7 @@ pub struct ConstructorStartOptions {
     pub sandbox_mode: Option<SandboxMode>,
     pub require_tests: Option<bool>,
     pub worker_max_steps: Option<usize>,
+    pub sources: Vec<ConstructorSource>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -688,6 +698,7 @@ fn parse_manager_instruction(text: &str) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn manager_direction(
     director: Option<&Route>,
     dest: &Path,
@@ -696,16 +707,18 @@ fn manager_direction(
     task_index: usize,
     attempt: usize,
     last_feedback: Option<&str>,
+    sources: &[ReadOnlySource],
 ) -> Option<String> {
     let route = director?;
     let task = plan.tasks.get(task_index)?;
-    let system = "You are the Constructor Manager inside Ultimate Harness. A director created a plan; a worker model executes ONE task at a time. Give short, concrete direction for the worker for the current task, using the plan, existing project files, previous completed tasks, and any failure feedback. Return ONLY JSON: {\"instruction\":\"...\"}. Keep it under 120 words and require real file creation/editing via write_file/edit_file.";
+    let system = "You are the Constructor Manager inside Ultimate Harness. A director created a plan; a worker model executes ONE task at a time. Give short, concrete direction for the worker for the current task, using the plan, existing project files, previous completed tasks, and any failure feedback. Return ONLY JSON: {\"instruction\":\"...\"}. Keep it under 120 words and require real file creation/editing via write_file/edit_file. Do not assume sibling source repositories exist outside the provided in-worktree source paths.";
     let user = format!(
-        "Plan: {}\nGoal: {}\nSummary: {}\nStack: {}\n\nCurrent task {}/{}: {}\nDescription: {}\n\nExisting project files: {}\n\nCompleted tasks:\n{}\n\nAttempt: {}\nPrevious feedback: {}\nReturn JSON with instruction for this attempt.",
+        "Plan: {}\nGoal: {}\nSummary: {}\nStack: {}\n\nSources:\n{}\n\nCurrent task {}/{}: {}\nDescription: {}\n\nExisting project files: {}\n\nCompleted tasks:\n{}\n\nAttempt: {}\nPrevious feedback: {}\nReturn JSON with instruction for this attempt.",
         plan.project_name,
         plan.goal,
         plan.summary,
         plan.stack.join(", "),
+        sources_prompt_lines(sources),
         task_index + 1,
         plan.tasks.len(),
         task.title,
@@ -901,6 +914,114 @@ fn verify_worktree(wt: &Path, sandbox_mode: Option<SandboxMode>) -> VerifyOutcom
     }
 }
 
+/// Validate Constructor source folders: existing directories, canonicalized,
+/// safe unique names, not inside the destination or harness home and not
+/// overlapping either.
+pub fn validate_sources(
+    sources: &[ConstructorSource],
+    dest: &Path,
+    harness_home: &Path,
+) -> Result<Vec<ReadOnlySource>, String> {
+    let dest_abs = if dest.exists() {
+        fs::canonicalize(dest).map_err(|e| format!("resolve destination: {e}"))?
+    } else if let Some(parent) = dest.parent() {
+        let parent_c = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        match dest.file_name() {
+            Some(name) => parent_c.join(name),
+            None => parent_c,
+        }
+    } else {
+        dest.to_path_buf()
+    };
+    let home_abs = if harness_home.exists() {
+        fs::canonicalize(harness_home).unwrap_or_else(|_| harness_home.to_path_buf())
+    } else if let Some(parent) = harness_home.parent() {
+        let parent_c = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        match harness_home.file_name() {
+            Some(name) => parent_c.join(name),
+            None => harness_home.to_path_buf(),
+        }
+    } else {
+        harness_home.to_path_buf()
+    };
+    let mut out: Vec<ReadOnlySource> = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    for source in sources {
+        let raw_path = source.path.trim();
+        let name = source.name.trim();
+        if raw_path.is_empty() {
+            return Err("source path is required".to_string());
+        }
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(format!(
+                "invalid source name `{name}` (use letters, digits, `_`, `-`, `.`)"
+            ));
+        }
+        if !seen_names.insert(name.to_string()) {
+            return Err(format!("duplicate source name `{name}`"));
+        }
+        let src = fs::canonicalize(raw_path)
+            .map_err(|e| format!("source path `{raw_path}` does not exist: {e}"))?;
+        if !src.is_dir() {
+            return Err(format!(
+                "source path `{raw_path}` is not a directory: {}",
+                src.display()
+            ));
+        }
+        if src == dest_abs || src.starts_with(&dest_abs) {
+            return Err(format!(
+                "source path `{raw_path}` must not be inside the destination {}",
+                dest_abs.display()
+            ));
+        }
+        if dest_abs == src || dest_abs.starts_with(&src) {
+            return Err(format!(
+                "source path `{raw_path}` overlaps the destination {}",
+                dest_abs.display()
+            ));
+        }
+        if src == home_abs || src.starts_with(&home_abs) {
+            return Err(format!(
+                "source path `{raw_path}` must not be inside harness home {}",
+                home_abs.display()
+            ));
+        }
+        if out.iter().any(|existing| existing.path == src) {
+            return Err(format!(
+                "duplicate source path `{raw_path}` (already provided)"
+            ));
+        }
+        out.push(ReadOnlySource {
+            path: src,
+            name: name.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn sources_prompt_lines(sources: &[ReadOnlySource]) -> String {
+    if sources.is_empty() {
+        return "(no source folders provided; do not assume sibling repositories exist)"
+            .to_string();
+    }
+    let mut out = String::new();
+    out.push_str("Available source folders (mounted read-only inside each task worktree; reference them at these in-worktree paths and do not assume sibling directories exist):\n");
+    for source in sources {
+        out.push_str(&format!(
+            "- .harness/sources/{} (read-only source: {})\n",
+            source.name,
+            source.path.display()
+        ));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_constructor_job(
     state: Arc<Mutex<ControlState>>,
@@ -911,6 +1032,7 @@ fn run_constructor_job(
     sandbox_mode: Option<SandboxMode>,
     require_tests: bool,
     worker_max_steps: usize,
+    sources: Vec<ReadOnlySource>,
 ) {
     let total = plan.tasks.len();
     log_job(
@@ -925,6 +1047,25 @@ fn run_constructor_job(
             dest.display()
         ),
     );
+    if !sources.is_empty() {
+        log_job(
+            &state,
+            format!(
+                "Sources (read-only in worktrees): {}",
+                sources
+                    .iter()
+                    .map(|s| format!(".harness/sources/{} -> {}", s.name, s.path.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        if sandbox_mode == Some(SandboxMode::None) {
+            log_job(
+                &state,
+                "Sandbox none: source folders are symlinked only and are not write-protected.",
+            );
+        }
+    }
     set_constructor_progress(&state, 0, total, "");
     let paths = HarnessPaths::new(&dest);
     let cfg = Config::default();
@@ -991,6 +1132,7 @@ fn run_constructor_job(
                 i,
                 attempts,
                 last_feedback.as_deref(),
+                &sources,
             )
             .unwrap_or_default();
             if !direction.is_empty() {
@@ -1018,13 +1160,14 @@ fn run_constructor_job(
                 );
             }
             let brief = format!(
-                "Task: {}\n{}\n\nPlan: {} — {}\nGoal: {}\nStack: {}\nExisting project files: {}\nCompleted tasks so far:\n{}\nManager direction: {}\nFeedback from previous attempt: {}\n\nYou must actually create or edit the required files in this workspace using the write_file/edit_file tools, run relevant checks when possible, and finish with a concise summary of the files changed. Do not only describe a plan.",
+                "Task: {}\n{}\n\nPlan: {} — {}\nGoal: {}\nStack: {}\nSources:\n{}\nExisting project files: {}\nCompleted tasks so far:\n{}\nManager direction: {}\nFeedback from previous attempt: {}\n\nYou must actually create or edit the required files in this workspace using the write_file/edit_file tools, run relevant checks when possible, and finish with a concise summary of the files changed. Do not only describe a plan.",
                 task.title,
                 task.description,
                 plan.project_name,
                 plan.summary,
                 plan.goal,
                 plan.stack.join(", "),
+                sources_prompt_lines(&sources),
                 project_snapshot(&dest),
                 if completed.is_empty() {
                     "(none yet)".to_string()
@@ -1047,6 +1190,7 @@ fn run_constructor_job(
                 concurrency: 1,
                 sandbox_mode,
                 sandbox_network: None,
+                read_only_sources: sources.clone(),
             };
             let outcome = campaign::run_campaign(&dest, &cfg, &[brief], &opts);
             match outcome {
@@ -1471,6 +1615,14 @@ pub fn start_constructor_with_options(
     let route = resolve_route(root, Some("worker"), &["director"])?;
     let director = resolve_route(root, Some("director"), &[]).ok();
     let dest = expand_destination(destination)?;
+    let validated_sources = validate_sources(&opts.sources, &dest, &harness_home())?;
+    let source_job: Vec<ConstructorSource> = validated_sources
+        .iter()
+        .map(|s| ConstructorSource {
+            path: s.path.to_string_lossy().to_string(),
+            name: s.name.clone(),
+        })
+        .collect();
     if dest.exists() {
         let non_empty = fs::read_dir(&dest)
             .map(|mut rd| rd.next().is_some())
@@ -1545,6 +1697,7 @@ pub fn start_constructor_with_options(
         merged_unverified: 0,
         require_tests,
         worker_max_steps,
+        sources: source_job,
         note: String::new(),
     };
     {
@@ -1573,6 +1726,7 @@ pub fn start_constructor_with_options(
             sandbox_mode,
             require_tests,
             worker_max_steps,
+            validated_sources,
         )
     });
     Ok(job)
@@ -1612,6 +1766,113 @@ mod constructor_path_tests {
                 "tests/unit".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn validate_sources_rejects_invalid_and_overlapping_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let dest = base.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = base.join("src-repo");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("README.md"), "hi").unwrap();
+        let ok = validate_sources(
+            &[ConstructorSource {
+                path: src.to_string_lossy().to_string(),
+                name: "ref".into(),
+            }],
+            &dest,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].path, src);
+        assert_eq!(ok[0].name, "ref");
+
+        let bad_path = ConstructorSource {
+            path: base.join("missing").to_string_lossy().to_string(),
+            name: "x".into(),
+        };
+        assert!(validate_sources(&[bad_path], &dest, &home).is_err());
+        let file_src = base.join("not-a-dir.txt");
+        fs::write(&file_src, "x").unwrap();
+        assert!(
+            validate_sources(
+                &[ConstructorSource {
+                    path: file_src.to_string_lossy().to_string(),
+                    name: "f".into(),
+                }],
+                &dest,
+                &home
+            )
+            .is_err()
+        );
+        let inside_dest = dest.join("nested");
+        fs::create_dir_all(&inside_dest).unwrap();
+        let err = validate_sources(
+            &[ConstructorSource {
+                path: inside_dest.to_string_lossy().to_string(),
+                name: "d".into(),
+            }],
+            &dest,
+            &home,
+        )
+        .unwrap_err();
+        assert!(err.contains("inside the destination"), "{err}");
+        let inside_home = home.join("ref");
+        fs::create_dir_all(&inside_home).unwrap();
+        let err = validate_sources(
+            &[ConstructorSource {
+                path: inside_home.to_string_lossy().to_string(),
+                name: "h".into(),
+            }],
+            &dest,
+            &home,
+        )
+        .unwrap_err();
+        assert!(err.contains("inside harness home"), "{err}");
+        let parent_overlap = validate_sources(
+            &[ConstructorSource {
+                path: base.to_string_lossy().to_string(),
+                name: "p".into(),
+            }],
+            &dest,
+            &home,
+        )
+        .unwrap_err();
+        assert!(
+            parent_overlap.contains("overlaps the destination"),
+            "{parent_overlap}"
+        );
+        let dup_name = validate_sources(
+            &[
+                ConstructorSource {
+                    path: src.to_string_lossy().to_string(),
+                    name: "same".into(),
+                },
+                ConstructorSource {
+                    path: src.to_string_lossy().to_string(),
+                    name: "same".into(),
+                },
+            ],
+            &dest,
+            &home,
+        )
+        .unwrap_err();
+        assert!(dup_name.contains("duplicate source"), "{dup_name}");
+        let bad_name = validate_sources(
+            &[ConstructorSource {
+                path: src.to_string_lossy().to_string(),
+                name: "../bad".into(),
+            }],
+            &dest,
+            &home,
+        )
+        .unwrap_err();
+        assert!(bad_name.contains("invalid source name"), "{bad_name}");
     }
 
     #[test]

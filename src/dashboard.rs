@@ -1158,10 +1158,52 @@ fn api(
                 },
                 Some(_) => return json_err("worker_max_steps must be an integer 5..=100"),
             };
+            let sources = match parsed.get("sources") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::new();
+                    for item in arr {
+                        let Some(obj) = item.as_object() else {
+                            return json_err("sources entries must be objects {path, as}");
+                        };
+                        let path = obj
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let Some(path) = path else {
+                            return json_err("source entry is missing a non-empty `path`");
+                        };
+                        let name = obj
+                            .get("as")
+                            .or_else(|| obj.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                std::path::Path::new(path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default()
+                            });
+                        if name.is_empty() {
+                            return json_err("source entry is missing a non-empty `as` name");
+                        }
+                        out.push(crate::orchestrator::ConstructorSource {
+                            path: path.to_string(),
+                            name,
+                        });
+                    }
+                    out
+                }
+                Some(_) => return json_err("sources must be an array of {path, as} objects"),
+            };
             let opts = crate::orchestrator::ConstructorStartOptions {
                 sandbox_mode,
                 require_tests,
                 worker_max_steps,
+                sources,
             };
             match crate::orchestrator::start_constructor_with_options(
                 &ctx.paths.root,
@@ -1851,6 +1893,12 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
  <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes <b>and passes the detected test command</b> (in the sandboxed worktree), retries no-change/failed/test-failing tasks with manager feedback, and merges verified work before moving on. With Require tests on, task 1 may merge unverified to set up the project, then task 2 requires a real test command or the job stops <code>needs_tests</code>. Conflicts or failed verification after retry keep their worktree for review.</p>
  <div id="constructStatus" class="muted"></div><div class="sp"></div><div id="constructTasks"></div><div class="sp"></div><pre id="constructLog" style="max-height:260px">No job yet.</pre>
 </div>
+<div class="sp"></div>
+<div class="card"><h3>Source folders <span class="muted" style="font-weight:400;font-size:12px">read-only reference repos for analysis plans</span></h3>
+ <div class="row"><input id="constructSourcePath" style="flex:1;min-width:300px" placeholder="/abs/path/to/source-repo"><input id="constructSourceName" style="width:160px" placeholder="name (optional)"><button class="btn" onclick="addConstructSource()">Add source folder</button></div>
+ <div class="sp"></div><div id="constructSourceList" class="row"><span class="muted">No source folders added.</span></div>
+ <p class="muted">Source folders must exist and are mounted read-only at <code>.harness/sources/&lt;name&gt;</code> in each task worktree; they are never committed. Paths inside the destination or harness home are rejected. Under <code>sandbox: none</code> they are symlinked only (not write-protected).</p>
+</div>
 </section>
 <section id="mindmap">
 <h2>PC Mind Map <span id="mapOrchBadge" class="badge"><span class="dot"></span>connecting…</span> <span class="muted" id="mapSummary" style="font-weight:400;font-size:12px"></span></h2>
@@ -2106,7 +2154,7 @@ function renderOrchState(d){
   const status=el('constructStatus'),log=el('constructLog'),btn=el('constructStartBtn');
   if(status){
     if(!job){status.innerHTML=st.plan?'<span class="muted">Ready to start.</span>':'<span class="muted">No constructor job yet.</span>'}
-    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'||job.status==='needs_tests'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}require_tests ${job.require_tests?'on':'off'} · worker_max_steps ${job.worker_max_steps||30} · merged ${job.merged||0} · unverified ${job.merged_unverified||0} · verified ${job.verified||0} · test-fail ${job.verify_failed||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>${job.note?' · '+esc(job.note):''}`}
+    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'||job.status==='needs_tests'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}require_tests ${job.require_tests?'on':'off'} · worker_max_steps ${job.worker_max_steps||30}${(job.sources&&job.sources.length)?' · sources '+(job.sources||[]).map(s=>esc(s.as||s.name)).join(','):''} · merged ${job.merged||0} · unverified ${job.merged_unverified||0} · verified ${job.verified||0} · test-fail ${job.verify_failed||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>${job.note?' · '+esc(job.note):''}`}
   }
   if(log&&job)log.textContent=(job.log||[]).join('\n')||'(no log yet)';
   if(btn)btn.disabled=!st.plan||(job&&job.status==='running');
@@ -2140,12 +2188,25 @@ async function resetOrchestrator(){
   try{await api('/api/orchestrator/reset',{method:'POST',body:{}});el('orchInput').value='';routeProbes={};await loadOrchestrator();toast('Orchestrator cleared')}catch(e){toast(e.message)}
 }
 function resetConstructPath(){if(orchData&&orchData.suggested_destination)el('constructPath').value=orchData.suggested_destination;else el('constructPath').value='';}
+let constructSourceList=[];
+function renderConstructSources(){
+  const box=el('constructSourceList');if(!box)return;
+  if(!constructSourceList.length){box.innerHTML='<span class="muted">No source folders added.</span>';return}
+  box.innerHTML=constructSourceList.map((s,i)=>`<span class="badge">.harness/sources/${esc(s.name)} ← <code class="path">${esc(s.path)}</code> <a href="#" onclick="removeConstructSource(${i});return false">✕</a></span>`).join('');
+}
+function addConstructSource(){
+  const inp=el('constructSourcePath'),nameInp=el('constructSourceName');
+  const path=(inp&&inp.value||'').trim();if(!path){toast('Enter a source folder path first');return}
+  let name=(nameInp&&nameInp.value||'').trim()||path.replace(/\/+$/,'').split('/').filter(Boolean).pop()||'source';
+  constructSourceList.push({path,as:name});if(inp)inp.value='';if(nameInp)nameInp.value='';renderConstructSources();
+}
+function removeConstructSource(i){constructSourceList.splice(i,1);renderConstructSources();}
 async function startConstructor(){
   const path=el('constructPath').value.trim();
   const sandbox=el('constructSandbox')?el('constructSandbox').value:'';
   const req=el('constructRequireTests');
   const ws=el('constructWorkerMaxSteps');
-  const body={path};if(sandbox)body.sandbox=sandbox;if(req)body.require_tests=req.checked;if(ws&&ws.value)body.worker_max_steps=Number(ws.value);
+  const body={path};if(sandbox)body.sandbox=sandbox;if(req)body.require_tests=req.checked;if(ws&&ws.value)body.worker_max_steps=Number(ws.value);if(constructSourceList.length)body.sources=constructSourceList.map(s=>({path:s.path,as:s.as}));
   const btn=el('constructStartBtn');if(btn)btn.disabled=true;el('constructStatus').textContent='Creating project and starting workers…';
   try{const r=await api('/api/constructor/start',{method:'POST',body});toast('Constructor started: '+r.job.project_dir);await loadOrchestrator()}
   catch(e){toast('Constructor failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}

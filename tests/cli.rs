@@ -6022,3 +6022,122 @@ fn c3_planned_directory_created_as_file_rejects_merge_and_retries() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn c4_sources_are_listed_in_brief_and_never_committed() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.write("source-repos/ref-repo/README.md", "reference docs\n");
+    let source_dir = env.root.join("source-repos/ref-repo");
+    let plan_json = serde_json::json!({
+        "project_name": "sources-demo",
+        "summary": "Use a source folder reference.",
+        "stack": ["python"],
+        "tasks": [{"title": "Write notes", "description": "Create notes.txt referencing the source."}]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Write notes.txt using .harness/sources/ref-repo."}"#),
+    ]);
+    let (builder_base, builder_rx) = scripted_server(vec![
+        tool_call(
+            "w1",
+            "write_file",
+            r#"{"path":"notes.txt","content":"notes\n"}"#,
+        ),
+        final_msg("notes written"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build notes from the reference repo"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("built-with-sources");
+    // Invalid/nonexistent source path is rejected before creating the project.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({
+            "path": dest.to_string_lossy(), "sandbox": "none", "require_tests": false,
+            "sources": [{"path": env.root.join("does-not-exist").to_string_lossy(), "as": "bad"}]
+        })),
+    );
+    assert_ne!(status, 200, "invalid source must fail: {body}");
+    assert!(!dest.exists());
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({
+            "path": dest.to_string_lossy(), "sandbox": "none", "require_tests": false,
+            "sources": [{"path": source_dir.to_string_lossy(), "as": "ref-repo"}]
+        })),
+    );
+    assert_eq!(status, 200, "{body}");
+    let manager_req = planner_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        manager_req.contains(".harness/sources/ref-repo"),
+        "director prompt should list source in-worktree path: {manager_req}"
+    );
+    let worker_req = builder_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        worker_req.contains(".harness/sources/ref-repo"),
+        "worker brief should list source in-worktree path: {worker_req}"
+    );
+    let final_state = wait_constructor_done(port, &token);
+    let job = &final_state["state"]["constructor"];
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["sources"][0]["as"], "ref-repo");
+    let log_text = job["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        log_text.contains(".harness/sources/ref-repo ->"),
+        "job log should list source mapping: {log_text}"
+    );
+    assert!(
+        log_text.contains("symlinked only and are not write-protected"),
+        "sandbox none should warn sources are symlink-only: {log_text}"
+    );
+    let tracked = std::process::Command::new("git")
+        .args(["-C", &dest.to_string_lossy(), "ls-files"])
+        .output()
+        .unwrap();
+    let tracked = String::from_utf8_lossy(&tracked.stdout);
+    assert!(
+        !tracked.contains(".harness/sources"),
+        "sources must never be committed: {tracked}"
+    );
+    assert!(!dest.join(".harness/sources/ref-repo").exists());
+    assert_eq!(
+        fs::read_to_string(source_dir.join("README.md")).unwrap(),
+        "reference docs\n"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
