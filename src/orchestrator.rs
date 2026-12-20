@@ -1024,10 +1024,37 @@ fn run_dependency_install(
 /// Validate Constructor source folders: existing directories, canonicalized,
 /// safe unique names, not inside the destination or harness home and not
 /// overlapping either.
+fn abs_canonicalish(path: &Path) -> PathBuf {
+    if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else if let Some(parent) = path.parent() {
+        let parent_c = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        match path.file_name() {
+            Some(name) => parent_c.join(name),
+            None => parent_c,
+        }
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn validate_sources(
     sources: &[ConstructorSource],
     dest: &Path,
     harness_home: &Path,
+) -> Result<Vec<ReadOnlySource>, String> {
+    let user_home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| abs_canonicalish(Path::new(&h)));
+    validate_sources_with_home(sources, dest, harness_home, user_home.as_deref())
+}
+
+pub fn validate_sources_with_home(
+    sources: &[ConstructorSource],
+    dest: &Path,
+    harness_home: &Path,
+    user_home: Option<&Path>,
 ) -> Result<Vec<ReadOnlySource>, String> {
     let dest_abs = if dest.exists() {
         fs::canonicalize(dest).map_err(|e| format!("resolve destination: {e}"))?
@@ -1093,11 +1120,39 @@ pub fn validate_sources(
                 dest_abs.display()
             ));
         }
-        if src == home_abs || src.starts_with(&home_abs) {
+        if src != home_abs && src.starts_with(&home_abs) {
             return Err(format!(
                 "source path `{raw_path}` must not be inside harness home {}",
                 home_abs.display()
             ));
+        }
+        let sensitive = |which: &str| {
+            format!(
+                "source `{raw_path}` contains a sensitive location ({which}); pick the project folder itself."
+            )
+        };
+        if let Some(user_home) = user_home {
+            let user_home = abs_canonicalish(user_home);
+            if user_home == src || user_home.starts_with(&src) {
+                return Err(sensitive("home directory"));
+            }
+            for (rel, label) in [
+                (".ssh", "~/.ssh"),
+                (".gnupg", "~/.gnupg"),
+                (".aws", "~/.aws"),
+                (".config/gcloud", "~/.config/gcloud"),
+                (".docker", "~/.docker"),
+                (".kube", "~/.kube"),
+                (".netrc", "~/.netrc"),
+            ] {
+                let loc = abs_canonicalish(&user_home.join(rel));
+                if src == loc || loc.starts_with(&src) {
+                    return Err(sensitive(label));
+                }
+            }
+        }
+        if home_abs == src || home_abs.starts_with(&src) {
+            return Err(sensitive("harness home"));
         }
         if out.iter().any(|existing| existing.path == src) {
             return Err(format!(
@@ -1898,6 +1953,50 @@ mod constructor_path_tests {
                 "tests/unit".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn validate_sources_rejects_sensitive_locations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("fake-home");
+        let harness = home.join(".ultimate-harness");
+        fs::create_dir_all(harness.join("mind")).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::create_dir_all(home.join("code/project")).unwrap();
+        let dest_tmp = tempfile::tempdir().unwrap();
+        let dest = dest_tmp.path().canonicalize().unwrap().join("dest");
+        let check = |path: &Path| {
+            validate_sources_with_home(
+                &[ConstructorSource {
+                    path: path.to_string_lossy().to_string(),
+                    name: "src".into(),
+                }],
+                &dest,
+                &harness,
+                Some(&home),
+            )
+        };
+        for (bad, which) in [
+            (home.clone(), "home directory"),
+            (base.clone(), "home directory"),
+            (harness.clone(), "harness home"),
+            (home.join(".ssh"), "~/.ssh"),
+        ] {
+            let err = check(&bad).unwrap_err();
+            assert!(
+                err.contains("contains a sensitive location") && err.contains(which),
+                "path={} err={err}",
+                bad.display()
+            );
+            assert!(err.contains("pick the project folder itself"), "{err}");
+        }
+        let ok = check(&home.join("code/project")).unwrap();
+        assert_eq!(ok.len(), 1);
+        // Parent of a sensitive sibling under fake home is rejected too.
+        fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        let err = check(&home.join(".config")).unwrap_err();
+        assert!(err.contains("~/.config/gcloud"), "{err}");
     }
 
     #[test]
