@@ -780,15 +780,53 @@ uh scout schedule --print --hour 4 # prints launchd plist (macOS) / crontab line
   link) and a token-gated **Run scout (dry run)** button (`POST /api/scout/dry-run` in a background
   thread, polled via `GET /api/scout/status`; no non-dry run is exposed from the dashboard).
 
+## Attractor (v0.15.0)
+
+The Mind now **pulls**: each Candidate gets a deterministic pull score and a background Attractor
+pass proposes edges, recomputes pull, promotes eligible Candidates to **Proposed**, and a Promote
+action turns a Proposed Candidate into a Constructor plan for review (Construction is never
+auto-started).
+
+```bash
+uh gap "need a pdf reader" ...         # real gap demand feeds Candidate pull
+uh scout --dry-run --json              # research Candidates/Sheets (auto-runs attract on live runs when enabled)
+uh attract --dry-run --json            # compute decay/proposals/pull/promotion without writing
+uh attract --json                      # live pass (requires mind.attractor.enabled=true in trusted config)
+uh mind proposals --json               # Candidate-status edges (Confirm/Reject)
+uh mind confirm <edge-id>              # -> origin User, status Confirmed
+uh mind reject <edge-id>               # -> Decayed, meta.rejected=true (never re-proposed)
+uh mind candidates --proposed --json   # pull/status columns
+uh mind promote <candidate-id> [--dest PATH] [--force] [--json]
+```
+
+- **Enable/config (trusted `.harness/config.json`):**
+  `"mind": {"attractor": {"enabled": true, "threshold": 3.0, "half_life_days": 14.0,
+  "proposed_edge_weight": 0.5, "demote_ratio": 0.7, "decay_days": 30, "max_proposals": 50,
+  "max_model_calls": 20, "max_degree": 12}}`. `half_life_days` (1..=365) drives `effective_demand`.
+  Dashboard Memory & Skills includes the Attractor section (candidates by pull, proposed edges with
+  Confirm/Reject, Run attractor dry/live, Promote switches to Constructor with the plan loaded —
+  still user-started); `uh status`/`uh doctor` report attractor state/backlog/last pass.
+- **Code decides; model only suggests:** pull = `max(0, demand + 0.5·novelty − overlap − risk)`
+  over Confirmed/Candidate/Decayed `Addresses` weights (proposed weight 0.5, SimilarTo gap pooling
+  half weight), novelty `1/(1+competitors)`, token-Jaccard overlap vs active Capability/Skill
+  nodes, and code-fact risk (stale >12mo +0.3, stars<50 +0.2, needs_exec/network/write
+  +0.3/+0.3/+0.1); eligibility requires `build_eligible && !archived`; model relevance only
+  proposes Candidate→Gap edges capped at 0.6, never raises eligibility. Edge lifecycle: Proposed/
+  Candidate → Confirmed (user or independent scout observation) or Decayed (decay_days or reject);
+  Proposed Candidate → Active demotion when pull < threshold×demote_ratio and no promotion recorded.
+  Proposed edges are shown for user Confirm/Reject; Promote stores plan origin/require_tests with
+  a neutralized goal template and does not start Construction. Next release (v0.16) will cover
+  probation/adoption/retirement and registering built tools; `promotion.auto_promote` remains inert.
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **15 scenarios / 80 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **18 scenarios / 90 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
 `compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
 `scout-gap-to-candidate`, `scout-thinking-model`, `scout-injection`,
-`scout-dry-run-and-network-policy`. `--json` emits a stable report
+`scout-dry-run-and-network-policy`, `attractor-pull-and-proposal`,
+`attractor-edges-propose-decay-reject`, `attractor-promote-handoff`. `--json` emits a stable report
 (version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
@@ -968,20 +1006,20 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.14.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.14.1)
-  — **Scout thinking-model + exploration fixes and Constructor hardening:** `<think>`/fence JSON
-  extraction, 4096-token budget, Ollama `think:false` retry, quality-floor exploration storage,
-  dry-run counters/reason line, sealed CLI test env, plus Constructor `require_tests`
-  (`merged_unverified`/`needs_tests`), configurable `worker_max_steps`, planned-path sanity and
-  nested-write fix, read-only source folders, manager dependency installs with scoped network, and
-  stale dashboard binary warning. Builds on v0.14.0 Scout and v0.13.1 fixes.
+- **Latest release:** [`v0.15.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.15.0)
+  — **Attractor:** deterministic Candidate pull scoring, background pass (decay stale proposals,
+  lexical/model edge proposals, pull recompute, Proposed promotion/demotion), edge review
+  (`proposals/confirm/reject`), Promote → Constructor plan with origin/require_tests and
+  neutralized constraints (never auto-starts Construction), dashboard Attractor panel/APIs,
+  status/doctor/context/query surfaces, plus v0.14.1 Scout/Constructor hardening (including H-1
+  sensitive source rejection, H-2 fail-closed installs, H-3 no install scripts by default).
   `uh-macos-aarch64` (Developer ID signed), `uh-linux-x86_64`, `SHA256SUMS`; verified live
   self-update with SHA-256 verification.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 167 unit + 55 end-to-end CLI tests (**222 total**); offline `uh eval` = **15 scenarios /
-  80 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; full suite
+- **Tests:** 174 unit + 57 end-to-end CLI tests (**231 total**); offline `uh eval` = **18 scenarios /
+  90 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; full suite
   passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN` both set and unset.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
@@ -994,7 +1032,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   and unified **Live Trace**; Constructor Manager hardening (require-tests gate, configurable
   worker steps, path sanity checks, read-only source folders, scoped dependency installs, stale
   dashboard warning); persistent user-level **Mind** graph (gap capture, capability sync,
-  read-only context injection, tools/CLI/REPL/dashboard surfaces); **Scout** (gap → Candidate +
+  read-only context injection, tools/CLI/REPL/dashboard surfaces); **Attractor** (deterministic
+  pull scoring, proposed edge review, Proposed Candidate promotion and Promote → Constructor plan);
+  **Scout** (gap → Candidate +
   Sheet research with license gate, dry-run, schedule --print, status/doctor/dashboard surfaces);
   self-update and deterministic offline evals.
 - **Honest limits / roadmap:** see [`docs/CAPABILITY_REVIEW.md`](docs/CAPABILITY_REVIEW.md) and

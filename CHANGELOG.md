@@ -1,5 +1,86 @@
 # Changelog
 
+## v0.15.0 — 2026-12-20 (Attractor: Mind pull scoring, edge proposals, Promote → Constructor plan)
+
+- **H-1 — sensitive source locations (`src/orchestrator.rs`):** `validate_sources_with_home` rejects
+  sources containing harness home, user HOME, or any of `~/.ssh`, `~/.gnupg`, `~/.aws`,
+  `~/.config/gcloud`, `~/.docker`, `~/.kube`, `~/.netrc` (in addition to sources inside them) with
+  "source `<p>` contains a sensitive location (<which>); pick the project folder itself.";
+  project folders under HOME remain allowed. Test: `validate_sources_rejects_sensitive_locations`.
+- **H-2 — dependency install fails closed (`src/orchestrator.rs`):** `run_dependency_install` skips
+  and returns feedback when `ResolvedSandbox::resolve` fails ("Dependency install skipped: sandbox
+  could not be resolved (<err>)") or when `unattended_unsandboxed_error` rejects auto→none; it
+  never falls back to unsandboxed networked installs. Test:
+  `dependency_install_fails_closed_on_resolve_error_and_auto_none_guard`.
+- **H-3 — no install lifecycle scripts by default (`src/config.rs`, `src/orchestrator.rs`):**
+  `constructor.install_scripts` default false, trust-gated; npm/pnpm/yarn use `--ignore-scripts`,
+  pip uses `--only-binary=:all:`, Cargo unchanged; job log shows `install_scripts=false` and
+  failure feedback explains setting `constructor.install_scripts=true`. Tests:
+  `install_command_detection_and_manifest_snapshot`, untrusted reset assertions, C-5 updated.
+- **attr-1 — config/wiring (`src/config.rs`, `src/mind/mod.rs`):** extended `AttractorConfig` with
+  `proposed_edge_weight=0.5`, `demote_ratio=0.7`, `decay_days=30`, `max_proposals=50`,
+  `max_model_calls=20`, `max_degree=12` (clamped; trust-reset). `effective_demand` takes
+  `half_life_days` (default 14 preserved) and Mind has `_with_half_life` search/top_gaps helpers;
+  doctor stops warning `attractor.enabled` (keeps `promotion.auto_promote`). Mind module moved to
+  `src/mind/mod.rs`.
+- **attr-2 — pull scoring (`src/mind/pull.rs`):** deterministic `PullBreakdown`/`score_pull`/
+  `apply_pull` with Confirmed/Candidate/Decayed Addresses weights, half-weight SimilarTo gap
+  pooling counted once at max, novelty `1/(1+competitors)`, token-Jaccard overlap vs active
+  Capability/Skill nodes, code-fact risk (+0.3 stale >12mo, +0.2 stars<50, sheet needs_exec +0.3,
+  needs_network +0.3, needs_write +0.1), `total=max(0,demand+0.5*novelty-overlap-risk)`, eligibility
+  reasons, Node `pull` + `meta.pull_breakdown`, Edge `meta` with 1 KB cap. Tests:
+  `pull_confirmed_weight_candidate_weight_decayed_ignored_and_floor`,
+  `pull_similar_gap_pooling_half_weight_once_and_half_life`,
+  `pull_novelty_competitors_overlap_risk_and_eligibility`.
+- **attr-3 — attractor pass (`src/mind/attract.rs`, `src/cli.rs`, `src/scout/mod.rs`,
+  `src/util.rs`):** `run_pass` decays stale Proposed/Candidate edges (never Observed/User),
+  proposes Candidate→Gap Addresses (lexical ≥0.25 + model relevance ≥0.6 capped 0.6, or lexical-only
+  ≥0.45 capped 0.4), Gap/Gap SimilarTo ≥0.5 capped 0.6, Candidate/Candidate SimilarTo same
+  integration + shared confirmed gap at 0.5, honoring max_proposals/max_model_calls/max_degree and
+  rejected-pair/existing-kind rules; scores all Active/Proposed Candidates; promotes eligible
+  Active at threshold with one-Proposed-per-top-gap guard; demotes Proposed below
+  threshold×demote_ratio without `meta.promotion`. Dry-run computes on a detached temp copy
+  (writes nothing); trace `attract-<utc>` logs ATTRACT_RUN/EDGE_PROPOSED/PULL_SCORED/
+  PROMOTION_PROPOSED/pull_demoted; live gated by `attractor.enabled`; scout auto-runs attract on
+  non-dry runs when enabled (errors logged, never fail scout). Debug/eval-internal
+  `HARNESS_TEST_NOW_MS` clock override and `uh attract [--dry-run] [--json]` CLI.
+- **attr-4 — edge review + Promote (`src/cli.rs`, `src/orchestrator.rs`):**
+  `uh mind proposals|confirm|reject|promote`; confirm sets User/Confirmed keeping confidence, reject
+  sets Decayed + `meta.rejected=true`. `uh mind promote <candidate> [--dest] [--force] [--json]`
+  requires Proposed (or eligible Active with --force), always refuses non-eligible; builds code goal
+  template with neutralized/capped gap/candidate/sheet fields and non-negotiable constraints; calls
+  `generate_plan`, sets `Plan.origin`/`require_tests=true`/`sources=[]`, stores current Orchestrator
+  plan without starting Construction, records `meta.promotion {plan_id,dest,at,status:planned}`,
+  logs `promotion_planned`. Origin plans force `require_tests=true`; job end updates promotion
+  status `built`/`partial`/`failed` + `job_id`. Test:
+  `attr4_promote_refuses_ineligible_and_active_without_force_and_stores_plan_with_origin`.
+- **attr-5 — dashboard (`src/dashboard.rs`):** Attractor section in Memory & Skills (candidates by
+  pull with status/stacked bar/eligible reasons/top gap/source, Promote/Force promote with confirm
+  + Constructor banner, Proposed edges with Confirm/Reject, Run attractor dry/run + polling);
+  token-gated `/api/mind/proposals`, `/api/mind/edges/<id>/confirm|reject`, `/api/mind/promote`,
+  `/api/attract/dry-run|run`, `/api/attract/status`, 404 unknown ids. Test:
+  `attr5_dashboard_attractor_api_endpoints_token_and_404s`.
+- **attr-6 — context/query (`src/mind/mod.rs`, `src/tools.rs`):** Mind notes append neutralized
+  `— candidate: <name> (pull ≈x.x, proposed)` for Gaps addressed by Proposed Candidates;
+  `mind_query` shows `pull≈x.x` for Candidate hits and `(proposed)`/`(decayed)` neighbor edge
+  statuses. Test: `notes_gap_line_includes_proposed_candidate_pull`.
+- **attr-7 — CLI surfaces (`src/cli.rs`):** `uh status` attractor on/off · N proposed · top pull
+  line + JSON; `uh doctor` attractor check (enabled, threshold, half-life, backlog/last pass);
+  `uh mind candidates` pull column/status/`--proposed`; help/completions include attract and mind
+  proposals/confirm/reject/promote.
+- **attr-8 — evals 15→18 (`src/eval.rs`, `docs/EVALS.md`, `tests/cli.rs`):**
+  `attractor-pull-and-proposal`, `attractor-edges-propose-decay-reject`,
+  `attractor-promote-handoff` offline with fixed `HARNESS_TEST_NOW_MS`; docs and CLI eval totals
+  updated to **18/18 scenarios, 90/90 checks**.
+- **attr-9 — docs/release:** README Attractor subsection/config/commands, ARCHITECTURE Attractor
+  design section (pull formula, pass steps, code-decides rule, edge lifecycle, promotion state
+  machine), CHANGELOG, version **0.15.0**. Out of scope for v0.16 unchanged: Probation/Adopted/
+  Retired writes, register built tool, auto-start Construction, `promotion.auto_promote` still no
+  effect (doctor keeps warning).
+- **Verification:** **174 unit + 57 CLI = 231 tests**; `uh eval --json` **18/18 scenarios, 90/90
+  checks**; fmt/clippy clean; suite green on macOS and Linux `rust:latest` without bubblewrap with
+  `GITHUB_TOKEN`/`GH_TOKEN` set and unset; version `0.15.0`.
+
 ## v0.14.1 — 2026-12-20 (Scout thinking-model fixes, Constructor hardening, test env sealing)
 
 - **F-1 — thinking-model replies (`src/scout/think.rs`, `src/scout/mod.rs`, `src/config.rs`,

@@ -954,3 +954,87 @@ are sandboxed even when invoked from another harness.
 - **Verification:** 167 unit + 55 CLI = 222 tests; `uh eval --json` 15/15 80/80; fmt/clippy clean;
   full suite passes on macOS and Linux `rust:latest` without bubblewrap with `GITHUB_TOKEN`/
   `GH_TOKEN` set and unset.
+
+## 28. v0.15.0 Attractor (Mind pull, edge proposals, Promote → Constructor plan)
+
+**Design rule:** code decides; the model only suggests. Pull math, thresholds, eligibility, decay,
+promotion state and plan safety constraints are deterministic Rust code. The model is used only to
+judge relevance for a Candidate→Gap edge proposal (confidence capped at 0.6; it can only lower
+eligibility confidence, never raise eligibility) and to draft plan tasks through the existing
+director. Time-dependent logic takes `now_ms`; debug builds (and the internal eval fixture marker)
+honor `HARNESS_TEST_NOW_MS`.
+
+- **Config/wiring (attr-1):** `mind.attractor` keeps `enabled=false`, `threshold=3.0`,
+  `half_life_days=14.0` and adds `proposed_edge_weight=0.5`, `demote_ratio=0.7`, `decay_days=30`,
+  `max_proposals=50`, `max_model_calls=20`, `max_degree=12` (clamped; untrusted project config
+  resets `mind.*`). `effective_demand(node, now_ms, half_life_days)` drives all decay; default 14
+  keeps v0.13 behavior. `uh doctor` no longer warns `attractor.enabled`, still warns
+  `promotion.auto_promote`.
+- **Pull formula (attr-2, `src/mind/pull.rs`):**
+  `total = max(0, demand + 0.5·novelty − overlap − risk)`.
+  - demand: Candidate→Gap `Addresses` edges (Gap not Archived) weighted by edge status (Confirmed
+    1.0, Candidate `proposed_edge_weight`, Decayed 0), plus Gaps linked to an addressed Gap by a
+    Confirmed `SimilarTo` edge at half weight; each Gap counts once at its highest contribution.
+  - novelty: `1 / (1 + competitors)` where competitors are other Active/Proposed Candidates with a
+    Confirmed `Addresses` edge to the highest-demand Gap.
+  - overlap: max token-Jaccard similarity between Candidate (title + tags + Sheet what) and each
+    Active Capability/Skill node (title + body), lowercase stopword-removed.
+  - risk: code facts first (+0.3 last activity >12 months, +0.2 stars <50, Sheet needs_exec +0.3,
+    needs_network +0.3, needs_write +0.1); model-reported needs only add risk.
+  - eligibility: `meta.build_eligible == true && meta.archived != true && status ∈ {Active,
+    Proposed} && total >= 0`; non-eligible Candidates still get a score/reasons but never become
+    Proposed. `apply_pull` persists `node.pull` and `meta.pull_breakdown`.
+- **Attractor pass (attr-3, `src/mind/attract.rs`):** `run_pass` runs in order: (1) decay edges
+  with origin Proposed / status Candidate whose `last_reinforced` is older than `decay_days`
+  (never Observed/User); (2) propose up to `max_proposals` edges skipping nodes at degree
+  `max_degree` and pairs with `meta.rejected` or an existing edge of that kind — Candidate→Gap
+  `Addresses` when lexical similarity ≥0.25 and model relevance ≥0.6 (conf `min(rel,0.6)`,
+  lexical-only fallback ≥0.45 conf ≤0.4), Gap↔Gap `SimilarTo` lexical ≥0.5 (conf ≤0.6),
+  Candidate↔Candidate `SimilarTo` same integration + shared Confirmed addressed Gap (conf 0.5);
+  proposed edges carry origin Proposed/status Candidate and `meta.proposed_by/basis/score`
+  (Edge.meta 1 KB cap); (3) auto-confirm on independent evidence: a scout Observed `Addresses`
+  upsert replaces a Proposal with Observed/Confirmed; (4) score all Active/Proposed Candidates;
+  (5) transitions: Active→Proposed when `eligible && pull ≥ threshold` and no other Proposed
+  Candidate with higher pull already has Confirmed Addresses to the same top Gap (one proposal per
+  need), logging `PROMOTION_PROPOSED`; Proposed→Active when `pull < threshold × demote_ratio` and
+  no `meta.promotion` yet, logging `pull_demoted`; (6) report with counts, model calls, top 5 pull
+  breakdowns. Dry-run mutates a detached temp copy of the Mind and writes nothing. Live passes
+  require trusted `mind.attractor.enabled=true`, log session `attract-<utc>` events (`ATTRACT_RUN`,
+  `EDGE_PROPOSED`, `PULL_SCORED`, `PROMOTION_PROPOSED`, `pull_demoted`), and also run automatically
+  at the end of non-dry `uh scout` when enabled (failure logged, scout still succeeds).
+- **Edge lifecycle & review (attr-4):** edge origin Observed/User/Proposed; status
+  Confirmed/Candidate/Decayed. `uh mind proposals [--kind]`, `uh mind confirm <edge-id>` (→ User,
+  Confirmed, confidence preserved), `uh mind reject <edge-id>` (→ Decayed + `meta.rejected=true`,
+  never re-proposed). Dashboard exposes token-gated `GET /api/mind/proposals`,
+  `POST /api/mind/edges/<id>/confirm|reject`, `POST /api/mind/promote`,
+  `POST /api/attract/dry-run|run`, `GET /api/attract/status` with 404 for unknown ids.
+- **Promotion state machine & Promote:** Candidates are Active → Proposed (pull ≥ threshold,
+  eligible, one per need) → Active (demoted below threshold×demote_ratio without a recorded
+  promotion). `uh mind promote <candidate> [--dest] [--force]` (or `POST /api/mind/promote`)
+  requires Proposed, or eligible Active with `--force`; non-eligible is always refused. It builds
+  the goal in code from a fixed template (top 5 addressed Gaps by demand, candidate name/url/SPDX,
+  Sheet what/fit/integration; every field neutralized + length-capped), calls
+  `orchestrator::generate_plan` (director), sets `Plan.origin {candidate_id,gap_ids,pull,created_at}`,
+  `require_tests=Some(true)`, `sources=[]`, stores it as the current Orchestrator plan, records
+  `Candidate.meta.promotion {plan_id,dest,at,status:"planned"}` and logs `promotion_planned`.
+  **Construction is never started by Promote.** Origin plans force `require_tests=true` even if a
+  start request asks false; on job end the manager updates `meta.promotion.status` to
+  `built` (all tasks verified), `partial`, or `failed` plus `job_id` — no other status change.
+  Default destination `~/uh-constructs/tool-<slug(candidate name)>`.
+- **Surfaces (attr-5/6/7):** Dashboard Memory & Skills Attractor section (candidates by pull with
+  status, stacked demand/novelty/overlap/risk bar, eligible reasons hover, top gap, source link,
+  Promote / Force promote confirm + Constructor banner, Proposed edges Confirm/Reject, Run attractor
+  dry/live + polling). Mind notes append neutralized `— candidate: <name> (pull ≈x.x, proposed)`
+  for Gaps addressed by Proposed Candidates; `mind_query` shows `pull≈x.x` for Candidates and
+  `(proposed)/(decayed)` neighbor edge statuses. `uh status` prints `attractor: on|off · N proposed
+  · top pull <name> ≈x.x`; `uh doctor` reports enabled/threshold/half-life/backlog/last pass;
+  `uh mind candidates` shows pull/status and `--proposed`; help/completions updated.
+- **Hardening (H-1…H-3):** sources containing harness home, HOME, or dotfile secrets directories
+  are rejected; dependency install fails closed on sandbox resolution/auto→none guard errors and
+  never runs unsandboxed with network; `constructor.install_scripts` defaults false
+  (`--ignore-scripts`, pip `--only-binary=:all:`, Cargo unchanged) with feedback instructions.
+- **Evals/tests (attr-8/9):** added `attractor-pull-and-proposal`,
+  `attractor-edges-propose-decay-reject`, and `attractor-promote-handoff` (offline, fixed clock,
+  scripted director) → **18/18 scenarios, 90/90 checks**; **174 unit + 57 CLI = 231 tests**.
+  Out of scope for v0.16 remains Probation/Adopted/Retired writes, registering a built tool,
+  auto-start of Construction, and `promotion.auto_promote`.
