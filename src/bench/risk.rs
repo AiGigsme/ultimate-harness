@@ -878,4 +878,42 @@ mod tests {
             assert!(classify(cmd) >= Writes, "bypass command={cmd}");
         }
     }
+    #[test]
+    fn bypass_corpus_all_at_least_writes() {
+        use RiskClass::*;
+        let cases = [
+            // All 8 review commands.
+            "echo hi & touch /tmp/x",
+            "cat <(curl -s https://example.com)",
+            "GIT_EXTERNAL_DIFF=/tmp/evil.sh git diff",
+            "LD_PRELOAD=/tmp/x.so ls",
+            "rg --pre=sh pattern .",
+            "find . -fprint /tmp/out",
+            "git diff --output=/tmp/out",
+            "ls ( touch /tmp/x )",
+            // Variants.
+            "ls&touch x",
+            "cat <<EOF",
+            "{ ls; touch x; }",
+            "env X=1 ls",
+            "xargs touch < list",
+            "rg -z foo",
+            "tail -f log",
+            "git -C /etc status",
+            "wget https://example.com",
+            "echo hi & curl https://example.com",
+            "rg --pre-glob '*.rs' foo .",
+            "find . -fls /tmp/out",
+            "git diff --ext-diff",
+            "jq --rawfile vars /etc/passwd .",
+            "head -n 1 <(wget -qO- https://example.com)",
+        ];
+        for cmd in cases {
+            let class = classify(cmd);
+            assert!(
+                class >= Writes,
+                "bypass command classified below Writes: {cmd} => {class:?}"
+            );
+        }
+    }
 }

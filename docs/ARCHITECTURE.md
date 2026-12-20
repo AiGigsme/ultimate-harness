@@ -1148,7 +1148,27 @@ reports redact secret-looking lines.
   `bench::risk::classify` (`&&`/`;` appends never lower risk), and `mind::pull::score_pull`
   (finite total ≥0; adding a Confirmed Addresses edge to a demanding gap never lowers demand).
 - **Evals/tests:** added `bench-run-and-expect`, `bench-repair-guard`, `bench-pack-hostile`, and
-  `promote-goal-fenced` (offline; scripted model) → **22/22 scenarios, 104/104 checks**; **192 unit
-  + 60 CLI + 5 property = 257 tests**. Out of scope for v0.17 remains Probation/Adopted/Retired
+  `promote-goal-fenced` (offline; scripted model) → **22/22 scenarios, 106/106 checks**; **197 unit
+  + 61 CLI + 6 property = 264 tests**. Out of scope for v0.17 remains Probation/Adopted/Retired
   writes, registering a built tool, auto-start of Construction, and `promotion.auto_promote` (still
   inert, doctor warning kept).
+- **v0.16.1 classifier hardening (R-1…R-5):** the shell classifier fails upward to at least
+  `Writes` for single `&`, subshells/groups, process substitution, heredocs, backslash-newline,
+  unmatched quotes, leading `VAR=value` env prefixes and wrapper programs (`env`, `command`, `exec`,
+  `nohup`, `xargs`, `sudo`, `doas`, `time`, `nice`, `timeout`); read-only programs allowlist flags
+  (`rg`/`grep --pre/--pre-glob/--search-zip/-z/-f/--file`, `find -delete/-exec/-execdir/-ok/-okdir/
+  -fprint/-fprint0/-fprintf/-fls`, read-only `git` config/output/ext-diff/textconv flags and
+  out-of-cwd `-C`/`--git-dir`/`--work-tree`, `tail -f/-F/--follow`, `jq --rawfile/--slurpfile/-f/
+  --from-file` outside cwd). Every bench item and Constructor verify step runs with hardened
+  `GIT_CONFIG_*`/pager env so repo `.git/config` (`core.fsmonitor`, hooks, diff.external,
+  upload-pack hook, pager) cannot execute code. When the resolved sandbox backend is `None`
+  (auto→none or explicit `--sandbox none`), batch `--approve-safe` is disabled (per-item approval /
+  `--approve-item` only; dashboard Approve all safe disabled with tooltip `No sandbox active:
+  approve items one by one.`), `bench.auto_repair` is ignored (repairs wait for a click /
+  `--approve-repair`), and reports add the bold line
+  `⚠ Ran without a sandbox; classifications were the only guard.` Bypass corpus, a 256-case
+  separator/shape property test, CLI e2e bypass probe, git-fsmonitor env test, and extended
+  `bench-pack-hostile` cover the reviewed cases (`bypass_corpus_all_at_least_writes`,
+  `read_only_plus_write_combinations_always_fail_upward`,
+  `r5_cli_bypass_amp_classified_writes_refused_without_sandbox`,
+  `git_fsmonitor_repo_config_does_not_execute_in_bench_items`).

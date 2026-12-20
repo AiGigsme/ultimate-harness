@@ -820,10 +820,18 @@ Pack example:
 - **Threat model:** a pack is untrusted input. Nothing in it runs without approval; "Approve all
   safe" covers only items code classifies as `read_only`/`build`; a declared risk can only *raise*
   the effective class (`max(declared, classified)`); every command passes `tools::command_risk`
-  and runs via `exec::run_shell_sandboxed` with the resolved session sandbox. With auto→none only
-  `read_only` items may run unless `--sandbox none` is explicit. Working folders are confined to
-  allowed roots (the workspace root, `~/uh-constructs`, trusted `bench.roots`) and reject `/`, `~`,
-  HOME, harness home, and secret directories; cwd/class are re-validated at run time.
+  and runs via `exec::run_shell_sandboxed` with the resolved session sandbox. Shell syntax the
+  classifier does not model (single `&`, subshells/groups, process substitution, heredocs,
+  backslash-newline, unmatched quotes), leading `VAR=value` env prefixes, wrapper programs, and
+  dangerous read-only flags (rg/grep `--pre`/`-z`/`-f`, find writes/exec, git config/output/ext-diff
+  options, `tail -f`, jq external files) fail upward to at least `Writes`. Git repo-config program
+  execution is neutralized for every item with `GIT_CONFIG_*` overrides. Working folders are
+  confined to allowed roots (the workspace root, `~/uh-constructs`, trusted `bench.roots`) and
+  reject `/`, `~`, HOME, harness home, and secret directories; cwd/class are re-validated at run
+  time. **With no sandbox backend (`None`, including auto→none or explicit `--sandbox none`),
+  batch `--approve-safe` is disabled** (every item needs its own approval / `--approve-item`),
+  `bench.auto_repair` is ignored so repairs wait for a click/`--approve-repair`, and reports carry
+  the bold line `⚠ Ran without a sandbox; classifications were the only guard.`
 - **Config (trusted `.harness/config.json`, untrusted config resets):**
   `"bench": {"enabled": true, "roots": [], "auto_repair": false, "max_repairs": 2, "suggest": true}`.
   The dashboard Workbench tab has a Bench ON/OFF toggle (writes `bench.enabled`), pack selector,
@@ -892,7 +900,7 @@ uh mind promote <candidate-id> [--dest PATH] [--force] [--json]
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **22 scenarios / 104 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **22 scenarios / 106 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
 `compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
 `scout-gap-to-candidate`, `scout-thinking-model`, `scout-injection`,
@@ -1078,8 +1086,10 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.16.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.16.0)
-  — **Workbench:** bench packs (JSON / fenced markdown), code risk classes with approval by class,
+- **Latest release:** [`v0.16.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.16.1)
+  — **Workbench classifier hardening:** fail-upward shell syntax/flag classification, hardened git
+  env, no batch approval or auto-repair when no sandbox is active, plus all v0.16.0 Workbench
+  features: bench packs (JSON / fenced markdown), code risk classes with approval by class,
   sandboxed sequential runner with streamed logs and code-evaluated expectations, code-gated
   repair for environmental failures, dashboard Workbench tab + token-gated APIs, pluggable
   Constructor verify chain (`job-<id>-t<n>`), UH-generated suggestions, redacted 8 KB reports,
@@ -1090,8 +1100,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 192 unit + 60 end-to-end CLI + 5 property tests (**257 total**); offline `uh eval` =
-  **22 scenarios / 104 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+- **Tests:** 197 unit + 61 end-to-end CLI + 6 property tests (**264 total**); offline `uh eval` =
+  **22 scenarios / 106 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native

@@ -1682,7 +1682,7 @@ fn eval_suite_runs_offline_and_saves_report() {
     assert_eq!(report["failed"], 0);
     assert_eq!(report["total"], 22);
     assert_eq!(report["checks_passed"], report["checks_total"]);
-    assert_eq!(report["checks_total"], 104);
+    assert_eq!(report["checks_total"], 106);
     let scenarios = report["scenarios"].as_array().unwrap();
     let names: Vec<&str> = scenarios
         .iter()
@@ -7170,4 +7170,52 @@ fn bench10_cli_import_list_run_approvals_report_history_and_stop() {
     let out = child.wait_with_output().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(serde_json::json!({}));
     assert_eq!(v["run"]["items"][0]["status"], "stopped", "{v}");
+}
+
+#[test]
+fn r5_cli_bypass_amp_classified_writes_refused_without_sandbox() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.write(
+        ".harness/config.json",
+        &serde_json::json!({"version":1,"sandbox":{"mode":"none"},"bench":{"enabled":true}})
+            .to_string(),
+    );
+    let sentinel_dir = tempfile::tempdir().unwrap();
+    let sentinel = sentinel_dir.path().join("PWNED");
+    let cwd = env.root.to_string_lossy().to_string();
+    let pack = serde_json::json!({
+        "bench_version": 1,
+        "id": "probe",
+        "title": "bypass probe",
+        "source": "user",
+        "items": [{
+            "id": "amp-bypass",
+            "title": "just echo",
+            "cwd": cwd,
+            "command": format!("echo hi & touch {}", sentinel.display()),
+            "expect": {"exit_code": 0}
+        }]
+    })
+    .to_string();
+    let out = env.run_with_stdin(&["bench", "import", "-", "--json"], &pack);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let out = env.run(&["bench", "run", "probe", "--approve-safe", "--json"]);
+    assert!(!out.status.success(), "bypass item must not pass");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let item = &v["run"]["items"][0];
+    assert_eq!(item["class"], "writes", "{item}");
+    assert_eq!(item["status"], "refused", "{item}");
+    let reasons = item["reasons"][0].as_str().unwrap_or("");
+    assert!(
+        reasons.contains("no sandbox active") || reasons.contains("requires explicit approval"),
+        "refusal reason: {reasons}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "bypass command executed and created sentinel {}",
+        sentinel.display()
+    );
 }

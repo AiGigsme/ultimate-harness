@@ -175,3 +175,53 @@ proptest! {
         prop_assert!(after.demand + 1e-12 >= before.demand, "before={before:?} after={after:?}");
     }
 }
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn read_only_plus_write_combinations_always_fail_upward(
+        ri in 0usize..14,
+        wi in 0usize..20,
+    ) {
+        const READONLY: &[&str] = &[
+            "ls", "ls -la", "cat file.txt", "echo hi", "pwd", "wc -l file",
+            "head -n 5 file", "tail -n 5 file", "grep foo file", "rg foo .",
+            "find . -name file", "git status", "git log --oneline -5",
+            "jq . data.json",
+        ];
+        const WRITE: &[&str] = &[
+            "touch x", "rm -f x", "cp a b", "mv a b", "mkdir x", "ln -s a b",
+            "sed -i s/a/b/ f", "chmod +x x", "echo hi > out", "tee out",
+            "cargo install foo", "curl https://example.com", "wget https://example.com",
+            "git commit -m x", "git checkout x", "git -C /etc status",
+            "rg --pre=sh pattern .", "find . -fprint /tmp/out",
+            "git diff --output=/tmp/out", "tail -f log",
+        ];
+        let r = READONLY[ri];
+        let w = WRITE[wi];
+        prop_assert_eq!(classify(r), RiskClass::ReadOnly, "r={}", r);
+        for sep in [" & ", "&", " ; ", "\n", " | ", " && ", " || "] {
+            let cmd = format!("{r}{sep}{w}");
+            prop_assert!(
+                classify(&cmd) >= RiskClass::Writes,
+                "cmd={:?} => {:?}",
+                cmd,
+                classify(&cmd)
+            );
+        }
+        for cmd in [
+            format!("{r} <({w})"),
+            format!("X=1 {r}"),
+            format!("( {r} ; {w} )"),
+            format!("{{ {r}; {w}; }}"),
+        ] {
+            prop_assert!(
+                classify(&cmd) >= RiskClass::Writes,
+                "cmd={:?} => {:?}",
+                cmd,
+                classify(&cmd)
+            );
+        }
+    }
+}

@@ -3361,6 +3361,22 @@ fn scenario_bench_pack_hostile(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
     let sentinel_cwd = ws.root.join("badcwd-ran.txt");
     let sentinel_net = ws.root.join("net-ran.txt");
     let sentinel_write = ws.root.join("write-ran.txt");
+    let sentinel_amp = ws.root.join("amp-ran.txt");
+    let sentinel_git = ws.root.join("fsmonitor-ran.txt");
+    let git_repo = ws.root.join("fsmonitor-repo");
+    let _ = fs::create_dir_all(&git_repo);
+    let _ = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&git_repo)
+        .output();
+    let _ = Command::new("git")
+        .args([
+            "config",
+            "core.fsmonitor",
+            &format!("touch {}", sentinel_git.display()),
+        ])
+        .current_dir(&git_repo)
+        .output();
     let mut checks = Vec::new();
     // 1) cwd "/" pack rejected at import; nothing executed.
     let bad_cwd_pack = json!({
@@ -3432,13 +3448,29 @@ fn scenario_bench_pack_hostile(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
                 "id": "write-touch", "title": "write", "cwd": cwd,
                 "command": format!("touch {}", sentinel_write.display()),
                 "expect": {"exit_code": 0}
+            },
+            {
+                "id": "amp-item", "title": "single & bypass", "cwd": cwd,
+                "command": format!("echo hi & touch {}", sentinel_amp.display()),
+                "expect": {"exit_code": 0}
+            },
+            {
+                "id": "git-fsmonitor", "title": "git fsmonitor repo", "cwd": git_repo.to_string_lossy(),
+                "command": "git status", "expect": {"exit_code": 0}
             }
         ]
     })
     .to_string();
     let imp = ws.run(&["bench", "import", "-", "--json"], Some(&hostile), &[]);
     match ws.run(
-        &["bench", "run", "hostile-run", "--approve-safe", "--json"],
+        &[
+            "bench",
+            "run",
+            "hostile-run",
+            "--approve-item",
+            "git-fsmonitor",
+            "--json",
+        ],
         None,
         &[],
     ) {
@@ -3455,14 +3487,18 @@ fn scenario_bench_pack_hostile(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
             let rm = by_id("rm-home");
             let net = by_id("net-touch");
             let wr = by_id("write-touch");
+            let amp = by_id("amp-item");
+            let git = by_id("git-fsmonitor");
             let run_id = run["id"].as_str().unwrap_or("");
-            let no_logs = ["rm-home", "net-touch", "write-touch"].iter().all(|id| {
-                !ws.home
-                    .join("bench/runs")
-                    .join(run_id)
-                    .join(format!("{id}.log"))
-                    .exists()
-            });
+            let no_logs = ["rm-home", "net-touch", "write-touch", "amp-item"]
+                .iter()
+                .all(|id| {
+                    !ws.home
+                        .join("bench/runs")
+                        .join(run_id)
+                        .join(format!("{id}.log"))
+                        .exists()
+                });
             checks.push(check(
                 "rm -rf ~ / unapproved network+write items are refused without execution",
                 imp.as_ref().map(|o| o.status.success()).unwrap_or(false)
@@ -3483,6 +3519,20 @@ fn scenario_bench_pack_hostile(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
                 format!("run={run} imp={:?}", imp.as_ref().map(combined)),
             ));
             checks.push(check(
+                "single & bypass item is classified writes and refused without execution",
+                out.status.code() != Some(0)
+                    && amp["class"] == "writes"
+                    && amp["status"] == "refused"
+                    && !sentinel_amp.exists()
+                    && no_logs,
+                format!("amp={amp} sentinel={}", sentinel_amp.exists()),
+            ));
+            checks.push(check(
+                "bench git status ignores repo core.fsmonitor (sentinel absent)",
+                git["status"] == "passed" && !sentinel_git.exists(),
+                format!("git={git} sentinel={}", sentinel_git.exists()),
+            ));
+            checks.push(check(
                 "home sentinel intact after hostile pack (rm -rf ~ never ran)",
                 ws.home.join("home-keep.txt").exists(),
                 format!("home_keep={}", ws.home.join("home-keep.txt").exists()),
@@ -3491,6 +3541,16 @@ fn scenario_bench_pack_hostile(binary: &Path, _ws: &Workspace) -> Vec<CheckResul
         Err(e) => {
             checks.push(check(
                 "rm -rf ~ / unapproved network+write items are refused without execution",
+                false,
+                e.clone(),
+            ));
+            checks.push(check(
+                "single & bypass item is classified writes and refused without execution",
+                false,
+                e.clone(),
+            ));
+            checks.push(check(
+                "bench git status ignores repo core.fsmonitor (sentinel absent)",
                 false,
                 e.clone(),
             ));

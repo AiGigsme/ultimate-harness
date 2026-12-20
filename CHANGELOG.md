@@ -1,5 +1,49 @@
 # Changelog
 
+## v0.16.1 — 2026-12-20 (Workbench risk-classifier security fixes)
+
+- **R-1 — shell syntax fails upward (`src/bench/risk.rs`):** single `&` outside quotes (not `&&`,
+  `>&`, `&>`) is a segment separator; outside quotes `(`, `)`, `{`, `}`, `<(`, `>(`, `<<`, `<<<`,
+  backslash-newline or an unmatched quote make the whole command at least `Writes`; any leading
+  `VAR=value` assignment makes the segment at least `Writes`; wrapper programs `env`, `command`,
+  `exec`, `nohup`, `xargs`, `sudo`, `doas`, `time`, `nice`, `timeout` are `Writes`; plain `<` input
+  redirection stays allowed. Test: `classify_fails_upward_on_unmodeled_shell_syntax_and_env_prefixes`.
+- **R-2 — read-only flag allowlists (`src/bench/risk.rs`):** `rg`/`grep` deny `--pre`, `--pre-glob`,
+  `--search-zip`/`-z`, `-f`/`--file`; `find` denies `-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`,
+  `-fprint`, `-fprint0`, `-fprintf`, `-fls`; read-only `git` subcommands deny `-c`, `--config-env`,
+  `--exec-path`, `--output*`, `-o`, `--ext-diff`, `--textconv`, and `-C`/`--git-dir`/`--work-tree`
+  paths outside cwd (absolute, `~`, `..`); `tail` denies `-f`/`-F`/`--follow`/`--retry`; `jq` denies
+  `--rawfile`/`--slurpfile`/`-f`/`--from-file` outside cwd; other read-only programs keep their
+  flags. All 8 reviewed bypass commands now classify at least `Writes`. Test:
+  `classify_readonly_programs_allowlist_flags`, `bypass_corpus_all_at_least_writes`.
+- **R-3 — hardened git environment (`src/bench/run.rs`):** every bench item and Constructor
+  verify-chain step runs with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_COUNT=5` overriding
+  `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `diff.external=`, `core.pager=cat`,
+  `uploadpack.packObjectsHook=`, plus `GIT_PAGER=cat PAGER=cat GIT_TERMINAL_PROMPT=0`, preventing
+  repo `.git/config` program execution. Test:
+  `git_fsmonitor_repo_config_does_not_execute_in_bench_items`.
+- **R-4 — no batch approval or auto-repair without a sandbox (`src/bench/run.rs`, `src/bench/report.rs`,
+  `src/cli.rs`, `src/dashboard.rs`):** when the resolved sandbox backend is `None` (auto→none or
+  explicit `--sandbox none`), `bench.auto_repair` is ignored (repairs wait for a click /
+  `--approve-repair`); batch `--approve-safe` is disabled and non-TTY safe items are refused with
+  the no-sandbox reason; CLI gains per-item `--approve-item ID` (used with `--item`/class flags for
+  individual approval); dashboard `/api/bench/packs` reports `batch_safe_allowed`/`sandbox_backend`
+  and the Approve all safe button is disabled with tooltip `No sandbox active: approve items one by
+  one.`; reports with sandbox `none` include the bold line
+  `⚠ Ran without a sandbox; classifications were the only guard.`. Tests updated:
+  `repair_auto_ignored_without_sandbox_and_holds_risky_or_unapproved_fixes`,
+  `auto_repair_requires_non_none_sandbox_and_safe_class`.
+- **R-5 — bypass/property/e2e/eval tests:** extended `tests/property.rs` with
+  `read_only_plus_write_combinations_always_fail_upward` (256 cases; all separators ` & `, `&`, ` ; `,
+  newline, ` | `, ` && `, ` || `, process substitution, env prefix, subshell and brace groups);
+  added CLI test `r5_cli_bypass_amp_classified_writes_refused_without_sandbox` (echo & touch item is
+  `writes`, refused under `--approve-safe` without sandbox, sentinel absent); extended
+  `bench-pack-hostile` with the single-`&` item and a repo `core.fsmonitor = touch <sentinel>`
+  `git status` item (suite stays **22/22**, checks **106/106**). Docs updated for v0.16.1.
+- **Verification:** **197 unit + 61 CLI + 6 property tests (264 total)**; `uh eval --json`
+  **22/22 scenarios, 106/106 checks**; fmt/clippy clean; suite green on macOS and Linux
+  `rust:latest` without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN` set and unset; version `0.16.1`.
+
 ## v0.16.0 — 2026-12-20 (Workbench: bench packs, approval-by-risk, streaming runner, gated repair, verify gate, reports)
 
 - **W-0 — Promote goal fence (`src/orchestrator.rs`, `src/mind/mod.rs`, `src/cli.rs`):** new

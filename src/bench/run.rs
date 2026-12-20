@@ -1894,4 +1894,51 @@ mod tests {
             RiskClass::Network
         ));
     }
+    #[test]
+    fn git_fsmonitor_repo_config_does_not_execute_in_bench_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let sentinel = tmp.path().join("fsmonitor-touched");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .expect("run git init");
+        assert!(status.success(), "git init failed");
+        let cfg = std::process::Command::new("git")
+            .args([
+                "config",
+                "core.fsmonitor",
+                &format!("touch {}", sentinel.display()),
+            ])
+            .current_dir(&root)
+            .status()
+            .expect("run git config");
+        assert!(cfg.success(), "git config failed");
+        let p = pack(
+            "run-git-env",
+            vec![json!({
+                "id": "git-status", "title": "git status", "cwd": root.to_string_lossy(),
+                "command": "git status", "expect": {"exit_code": 0}
+            })],
+            &root,
+        );
+        let run = run_items(
+            &p,
+            &[],
+            &approvals_for(&p, &[RiskClass::ReadOnly]),
+            test_opts(&root, &home, true),
+        )
+        .unwrap()
+        .wait()
+        .unwrap();
+        assert_eq!(run.items[0].status, "passed", "{:?}", run.items[0]);
+        assert!(
+            !sentinel.exists(),
+            "repo core.fsmonitor executed despite HARDENED_GIT_ENV"
+        );
+    }
 }
