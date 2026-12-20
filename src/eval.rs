@@ -2922,7 +2922,7 @@ fn scenario_attractor_promote_handoff(binary: &Path, _ws: &Workspace) -> Vec<Che
             ));
             checks.push(check(
                 "promotion goal carries non-negotiable constraints and neutralized sheet text",
-                req.contains("Constraints (non-negotiable):")
+                req.contains("Constraints (non-negotiable, written by Ultimate Harness):")
                     && req.contains("THIRD_PARTY_NOTICES.md")
                     && req.contains("The first task must create a runnable test command")
                     && req.contains("‹/mind-notes›")
