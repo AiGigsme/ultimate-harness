@@ -1922,13 +1922,13 @@ mod tests {
     use std::thread;
     use std::time::{Duration as StdDuration, Instant};
 
-    fn read_http_request(stream: &mut TcpStream) -> String {
+    fn read_http_request(stream: &mut TcpStream) -> Result<String, std::io::Error> {
         let mut raw = Vec::new();
         let mut buf = [0u8; 4096];
         let header_end;
         loop {
             match stream.read(&mut buf) {
-                Ok(0) => return String::new(),
+                Ok(0) => return Ok(String::new()),
                 Ok(n) => {
                     raw.extend_from_slice(&buf[..n]);
                     if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1937,7 +1937,7 @@ mod tests {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return String::new(),
+                Err(e) => return Err(e),
             }
         }
         let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
@@ -1954,10 +1954,10 @@ mod tests {
                 Ok(0) => break,
                 Ok(n) => raw.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => return Err(e),
             }
         }
-        String::from_utf8_lossy(&raw[header_end + 4..]).to_string()
+        Ok(String::from_utf8_lossy(&raw[header_end + 4..]).to_string())
     }
 
     /// Start a scripted OpenAI-compatible server. Returns base URL and a
@@ -1977,25 +1977,25 @@ mod tests {
                             stream
                                 .set_read_timeout(Some(StdDuration::from_secs(5)))
                                 .ok();
-                            let body = read_http_request(&mut stream);
+                            let body = read_http_request(&mut stream).unwrap_or_default();
                             let _ = tx.send(body);
                             let out = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                 resp.len(),
                                 resp
                             );
+                            // A failed read/write on one connection must not kill
+                            // the listener or skip the remaining scripted responses.
                             let _ = stream.write_all(out.as_bytes());
                             let _ = stream.flush();
                             break;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(_) => {
                             if start.elapsed() > StdDuration::from_secs(20) {
                                 return;
                             }
                             thread::sleep(StdDuration::from_millis(10));
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return,
                     }
                 }
             }
