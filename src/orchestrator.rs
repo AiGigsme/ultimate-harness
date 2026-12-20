@@ -152,6 +152,8 @@ pub struct ConstructorJob {
     /// Workbench verify run ids attached to this job (`job-<id>-t<n>`).
     #[serde(default)]
     pub verify_runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<String>,
 }
 
 /// Overrides accepted by the Constructor start API.
@@ -1781,6 +1783,223 @@ fn sources_prompt_lines(sources: &[ReadOnlySource]) -> String {
     out
 }
 
+fn resumable_task_indices(plan: &Plan, job_status: &str) -> Vec<usize> {
+    plan.tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let st = t.status.as_str();
+            let resumable = matches!(st, "failed" | "no_changes" | "skipped" | "needs_tests")
+                || (job_status == "needs_tests" && st == "pending");
+            if resumable { Some(i) } else { None }
+        })
+        .collect()
+}
+
+fn baseline_job_counts(plan: &Plan, selected: &[usize]) -> JobCounts {
+    let mut counts = JobCounts::default();
+    for (i, t) in plan.tasks.iter().enumerate() {
+        if selected.contains(&i) {
+            continue;
+        }
+        match t.status.as_str() {
+            "done" => {
+                counts.merged += 1;
+                counts.verified += 1;
+            }
+            "merged_unverified" => {
+                counts.merged += 1;
+                counts.merged_unverified += 1;
+            }
+            "no_changes" => counts.empty += 1,
+            "failed" => counts.failed += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+/// Resume a stopped Constructor job: re-run only failed/no_changes/skipped/needs_tests
+/// tasks on the destination's current HEAD, refusing if the base is red.
+/// Updates the same job record and origin promotion meta at the end.
+pub fn resume_constructor_job_sync(
+    root: &Path,
+    state: Arc<Mutex<ControlState>>,
+    job_id: &str,
+) -> Result<ConstructorJob, String> {
+    let (plan, job) = {
+        let st = state
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        let plan = st
+            .plan
+            .clone()
+            .ok_or_else(|| "no plan stored for the constructor job".to_string())?;
+        let job = st
+            .constructor
+            .clone()
+            .ok_or_else(|| "no constructor job to resume".to_string())?;
+        if job.id != job_id {
+            return Err(format!(
+                "constructor job `{job_id}` not found (current job is `{}`)",
+                job.id
+            ));
+        }
+        if job.status == "running" {
+            return Err(format!("constructor job `{job_id}` is still running"));
+        }
+        if !job.plan_id.is_empty() && plan.id != job.plan_id {
+            return Err(format!(
+                "plan `{}` for constructor job `{job_id}` is no longer the stored plan",
+                job.plan_id
+            ));
+        }
+        (plan, job)
+    };
+    let resume_indices = resumable_task_indices(&plan, &job.status);
+    if resume_indices.is_empty() {
+        return Err("no failed, no_changes, skipped or needs_tests tasks to resume".to_string());
+    }
+    let dest = PathBuf::from(&job.project_dir);
+    if !dest.is_dir() {
+        return Err(format!("destination does not exist: {}", dest.display()));
+    }
+    if !tasks::is_git_repo(&dest) {
+        return Err(format!(
+            "destination is not a git repository: {}",
+            dest.display()
+        ));
+    }
+    let home = harness_home();
+    let trusted = config::is_trusted(root);
+    let (root_cfg, _) = HarnessPaths::new(root)
+        .load_config()
+        .effective_for_trust(trusted);
+    let project_verify = load_project_verify(root, trusted)?;
+    let sandbox_mode = job
+        .sandbox_mode
+        .as_deref()
+        .and_then(|s| SandboxMode::parse(s).ok());
+    let route = resolve_route(root, Some("worker"), &["director"])?;
+    let director = resolve_route(root, Some("director"), &[]).ok();
+    let user_home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from);
+    let sources = validate_sources_with_home(&job.sources, &dest, &home, user_home.as_deref())?;
+    // Refuse to resume on a red base, surfacing X-2's base_failing message.
+    let final_task_completed = plan
+        .tasks
+        .last()
+        .map(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
+        .unwrap_or(false);
+    let enforce_manifest = plan.origin.is_some() && final_task_completed;
+    let mut cache = std::collections::HashMap::new();
+    let base_outcome = verify_base_cached(
+        &home,
+        &dest,
+        sandbox_mode,
+        job_id,
+        &plan,
+        project_verify.as_deref(),
+        &root_cfg.bench,
+        enforce_manifest,
+        &mut cache,
+    );
+    if let Some(rid) = verify_outcome_run_id(&base_outcome) {
+        record_verify_run(&state, rid);
+    }
+    if let VerifyOutcome::Failed {
+        cmd, detail, tail, ..
+    } = &base_outcome
+    {
+        let head = tasks::git(&dest, &["rev-parse", "HEAD"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let short = &head[..12.min(head.len())];
+        let last_merged = plan
+            .tasks
+            .iter()
+            .rev()
+            .find(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "initial HEAD".to_string());
+        return Err(format!(
+            "cannot resume: base is red (base_failing at HEAD {short} after last merged task `{last_merged}`): failing step `{cmd}` — {detail}. Last 30 lines:\n{tail}"
+        ));
+    }
+    let require_tests = if plan.origin.is_some() {
+        true
+    } else {
+        job.require_tests
+    };
+    let worker_max_steps = job.worker_max_steps.clamp(5, 100);
+    let counts = baseline_job_counts(&plan, &resume_indices);
+    let plan_updated = {
+        let mut st = state
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        let plan_updated = st
+            .plan
+            .as_mut()
+            .ok_or_else(|| "no plan stored for the constructor job".to_string())?;
+        for &i in &resume_indices {
+            if let Some(t) = plan_updated.tasks.get_mut(i) {
+                t.status = "pending".to_string();
+                t.note.clear();
+            }
+        }
+        let updated = plan_updated.clone();
+        if let Some(j) = st.constructor.as_mut() {
+            let now = utc_now_iso();
+            j.status = "running".to_string();
+            j.note.clear();
+            j.current_task.clear();
+            j.step = 0;
+            j.total_tasks = updated.tasks.len();
+            j.merged = counts.merged;
+            j.merged_unverified = counts.merged_unverified;
+            j.failed = counts.failed;
+            j.empty = counts.empty;
+            j.verified = counts.verified;
+            j.verify_failed = 0;
+            j.updated_at = now.clone();
+            j.log.push(format!(
+                "[{now}] Resuming job {job_id} on task(s) {:?} from destination HEAD",
+                resume_indices.iter().map(|i| i + 1).collect::<Vec<_>>()
+            ));
+            if j.log.len() > 120 {
+                let drop = j.log.len() - 120;
+                j.log.drain(0..drop);
+            }
+        }
+        persist_locked(&st);
+        updated
+    };
+    run_constructor_job(
+        state.clone(),
+        dest,
+        plan_updated,
+        route,
+        director,
+        sandbox_mode,
+        require_tests,
+        worker_max_steps,
+        sources,
+        root_cfg,
+        project_verify,
+        Some(resume_indices),
+    );
+    let final_job = state
+        .lock()
+        .map_err(|_| "state lock poisoned".to_string())?
+        .constructor
+        .clone()
+        .ok_or_else(|| "constructor job record disappeared".to_string())?;
+    Ok(final_job)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_constructor_job(
     state: Arc<Mutex<ControlState>>,
@@ -1794,6 +2013,7 @@ fn run_constructor_job(
     sources: Vec<ReadOnlySource>,
     root_cfg: Config,
     project_verify: Option<Vec<VerifyStep>>,
+    resume_indices: Option<Vec<usize>>,
 ) {
     let job_id = {
         let st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1840,18 +2060,46 @@ fn run_constructor_job(
     let mut manifest_snap = manifest_snapshot(&dest);
     let mut pending_install_feedback =
         run_dependency_install(&state, &dest, &root_cfg, sandbox_mode);
-    let mut merged = 0usize;
-    let mut merged_unverified = 0usize;
-    let mut failed = 0usize;
-    let mut empty = 0usize;
-    let mut verified = 0usize;
-    let mut verify_failed = 0usize;
+    let selected_indices = resume_indices.as_deref().unwrap_or(&[]);
+    let is_selected = |i: usize| resume_indices.is_none() || selected_indices.contains(&i);
+    let baseline = if resume_indices.is_some() {
+        baseline_job_counts(&plan, selected_indices)
+    } else {
+        JobCounts::default()
+    };
+    let mut merged = baseline.merged;
+    let mut merged_unverified = baseline.merged_unverified;
+    let mut failed = baseline.failed;
+    let mut empty = baseline.empty;
+    let mut verified = baseline.verified;
+    let mut verify_failed = baseline.verify_failed;
     let mut completed: Vec<String> = Vec::new();
-    let mut last_merged_task: Option<String> = None;
+    if resume_indices.is_some() {
+        for (j, t) in plan.tasks.iter().enumerate() {
+            if !selected_indices.contains(&j)
+                && matches!(t.status.as_str(), "done" | "merged_unverified")
+            {
+                completed.push(format!("- {} → (already merged)", t.title));
+            }
+        }
+    }
+    let mut last_merged_task: Option<String> = plan
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(j, t)| {
+            !selected_indices.contains(j)
+                && matches!(t.status.as_str(), "done" | "merged_unverified")
+        })
+        .map(|(_, t)| t.title.clone())
+        .next_back();
     let mut base_cache: std::collections::HashMap<(String, bool), VerifyOutcome> =
         std::collections::HashMap::new();
 
     for (i, task) in plan.tasks.iter().enumerate() {
+        if !is_selected(i) {
+            continue;
+        }
         if require_tests && i > 0 && detect_test_command(&dest).is_none() {
             let note = "No test command detected after task 1. Add a test script (or uncheck Require tests) and resume.";
             log_job(&state, format!("Stopping job: {note}"));
@@ -2797,6 +3045,7 @@ pub fn start_constructor_with_options(
         sources: source_job,
         note: String::new(),
         verify_runs: Vec::new(),
+        sandbox_mode: sandbox_mode.map(|m| m.label().to_string()),
     };
     {
         let mut st = state
@@ -2827,6 +3076,7 @@ pub fn start_constructor_with_options(
             validated_sources,
             base_cfg,
             project_verify,
+            None,
         )
     });
     Ok(job)

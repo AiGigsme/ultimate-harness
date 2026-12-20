@@ -169,6 +169,8 @@ MEMORY & SKILLS
                                   Workbench: approval-gated sandbox checks, streaming logs, repair, reports
   adopted list|show|start|smoke|check-manifest|decide|adopt|retire|purge
                                   Lifecycle: snapshot isolated tools, evidence, adopt/retire decisions (see `uh adopted --help`)
+  constructor resume <job-id> [--json] [--workspace PATH]
+                                  Resume failed/no_changes/skipped tasks of a stopped Constructor job on current HEAD
   mind candidates [--eligible] [--proposed] [--gap ID] [--limit N] [--json]
                                   List researched Candidates sorted by relevance then stars (pull column)
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
@@ -2146,8 +2148,8 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract bench adopted skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
-    let sub_hints = "stats lifecycle list show query gaps candidates proposals confirm reject promote link archive sync compact import run report history stop check-manifest smoke start decide adopt retire purge --item --approve-safe --approve-item --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
+    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract bench adopted constructor skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let sub_hints = "stats lifecycle list show query gaps candidates proposals confirm reject promote link archive sync compact import run report history stop resume check-manifest smoke start decide adopt retire purge --item --approve-safe --approve-item --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"{sub_hints}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -3765,6 +3767,77 @@ fn bench_cli_context(
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from);
     Ok((root, cfg, sandbox, home, user_home.unwrap_or_default()))
+}
+
+fn cmd_constructor(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh constructor resume <job-id> [--json] [--workspace PATH]\n\nResume a stopped Constructor job on the destination's current HEAD: re-runs only tasks with status failed, no_changes, skipped or needs_tests in plan order (same verify chain, attempt budget reset), updating the same job record and origin promotion status. Refuses if the base is red."
+        );
+        return 0;
+    }
+    let Some(sub) = p.positionals.first().map(|s| s.as_str()) else {
+        ui::err("usage: uh constructor resume <job-id>");
+        return 2;
+    };
+    if sub != "resume" {
+        ui::err(&format!("unknown constructor subcommand `{sub}`"));
+        return 2;
+    }
+    let Some(job_id) = p.positionals.get(1) else {
+        ui::err("usage: uh constructor resume <job-id>");
+        return 2;
+    };
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let state = std::sync::Arc::new(std::sync::Mutex::new(crate::orchestrator::load_state()));
+    match crate::orchestrator::resume_constructor_job_sync(&root, state, job_id) {
+        Ok(job) => {
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"ok": true, "job": job}))
+                        .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::ok(&format!(
+                    "Constructor job {} finished with status {} ({}/{} verified, {} failed, {} no-change)",
+                    job.id, job.status, job.verified, job.total_tasks, job.failed, job.empty
+                ));
+                if !job.note.trim().is_empty() {
+                    println!("{}", job.note);
+                }
+            }
+            if matches!(
+                job.status.as_str(),
+                "done" | "partial" | "base_failing" | "needs_tests" | "failed"
+            ) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
 }
 
 fn cmd_bench(args: &[String]) -> i32 {
@@ -7589,6 +7662,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "attract",
     "bench",
     "adopted",
+    "constructor",
     "skill",
     "skills",
     "hooks",
@@ -7773,6 +7847,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "scout" => cmd_scout(rest),
         "attract" => cmd_attract(rest),
         "bench" => cmd_bench(rest),
+        "constructor" => cmd_constructor(rest),
         "adopted" => crate::adopted::cli_dispatch(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];

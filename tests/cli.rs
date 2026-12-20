@@ -7595,3 +7595,169 @@ fn x2_red_base_after_merge_reverts_retries_then_stops_base_failing_without_later
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn x3_constructor_resume_reruns_only_failed_and_skipped_tasks_and_updates_promotion() {
+    let env = TestEnv::new();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let dest = env.root.join("resume-built");
+    fs::create_dir_all(&dest).unwrap();
+    let init_out = Command::new(bin())
+        .args(["init", "--quiet"])
+        .current_dir(&dest)
+        .env("HARNESS_HOME", &env.home)
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "dest init failed");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, stderr(&out));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "t@example.test"]);
+    fs::write(dest.join("base.txt"), "base\n").unwrap();
+    fs::create_dir_all(dest.join("tests")).unwrap();
+    fs::write(
+        dest.join("tests/test_base.py"),
+        "import unittest\n\nclass BaseTest(unittest.TestCase):\n    def test_base(self):\n        self.assertTrue(True)\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "base"]);
+    let verify_cmd =
+        "python3 -c \"import os,sys; sys.exit(0 if os.path.exists('base.txt') else 1)\"";
+    let plan = serde_json::json!({
+        "id": "plan-resume",
+        "project_name": "resume-demo",
+        "goal": "resume failed tasks",
+        "summary": "three tasks",
+        "stack": ["python"],
+        "tasks": [
+            {"id": "p1", "title": "Base task", "description": "base", "status": "done", "note": "merged"},
+            {"id": "p2", "title": "Fix task", "description": "Create fix.txt", "status": "failed", "note": "failed"},
+            {"id": "p3", "title": "Later task", "description": "Create later.txt and uh-tool.json", "status": "skipped", "note": "skipped"}
+        ],
+        "model": "worker-model",
+        "created_at": "2026-12-20T00:00:00Z",
+        "origin": {"candidate_id": "n_cand", "gap_ids": [], "pull": 1.0, "created_at": "2026-12-20T00:00:00Z"},
+        "require_tests": true,
+        "sources": [],
+        "verify": [{"name": "basecheck", "command": verify_cmd}]
+    });
+    let job = serde_json::json!({
+        "id": "construct-resume-1",
+        "plan_id": "plan-resume",
+        "status": "partial",
+        "project_dir": dest.to_string_lossy(),
+        "model": "ollama:worker-model",
+        "merged": 1,
+        "failed": 1,
+        "empty": 0,
+        "verified": 1,
+        "verify_failed": 2,
+        "merged_unverified": 0,
+        "total_tasks": 3,
+        "require_tests": true,
+        "worker_max_steps": 30,
+        "sandbox_mode": "none",
+        "note": "partial earlier"
+    });
+    fs::write(
+        env.home.join("orchestrator.json"),
+        serde_json::json!({"goal": "g", "plan": plan, "constructor": job}).to_string(),
+    )
+    .unwrap();
+    let mind_dir = env.home.join("mind");
+    fs::create_dir_all(&mind_dir).unwrap();
+    fs::write(
+        mind_dir.join("nodes.jsonl"),
+        serde_json::json!({"op":"upsert","node":{"id":"n_cand","kind":"candidate","key":"test:n_cand","title":"Resume tool","body":"built","source":{"origin":"scout"},"status":"proposed","demand":0.0,"pull":0.0,"occurrences":1,"sessions":[],"created":"2026-12-20T00:00:00Z","updated":"2026-12-20T00:00:00Z","last_reinforced":"2026-12-20T00:00:00Z","meta":{"build_eligible":true,"archived":false,"promotion":{"status":"partial","dest":dest.to_string_lossy(),"plan_id":"plan-resume","job_id":"construct-resume-1"}}}}).to_string()
+            + "\n",
+    )
+    .unwrap();
+    fs::write(mind_dir.join("edges.jsonl"), "").unwrap();
+    let manifest = serde_json::json!({
+        "manifest_version": 1,
+        "name": "resume-tool",
+        "kind": "mcp_stdio",
+        "command": "python3",
+        "args": [],
+        "needs": {"network": false},
+        "test_command": "true",
+        "description": "resume fixture"
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(r#"{"instruction":"Create fix.txt"}"#),
+        final_msg(r#"{"instruction":"Create later.txt and uh-tool.json"}"#),
+        final_msg(r#"{"instruction":"SHOULD NOT RUN"}"#),
+    ]);
+    let (builder_base, builder_rx) = scripted_server(vec![
+        tool_call(
+            "w-fix",
+            "write_file",
+            r#"{"path":"fix.txt","content":"fixed\n"}"#,
+        ),
+        final_msg("fix written"),
+        tool_call(
+            "w-later",
+            "write_file",
+            r#"{"path":"later.txt","content":"later\n"}"#,
+        ),
+        tool_call(
+            "w-manifest",
+            "write_file",
+            &serde_json::json!({"path":"uh-tool.json","content":manifest}).to_string(),
+        ),
+        final_msg("later and manifest written"),
+        final_msg("SHOULD NOT RUN"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let out = env.run(&["constructor", "resume", "construct-resume-1", "--json"]);
+    assert!(
+        out.status.success(),
+        "resume failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let res: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["job"]["status"], "done", "{res}");
+    assert_eq!(res["job"]["id"], "construct-resume-1");
+    assert_eq!(res["job"]["merged"], 3);
+    assert_eq!(res["job"]["verified"], 3);
+    assert_eq!(res["job"]["failed"], 0);
+    assert!(dest.join("fix.txt").is_file());
+    assert!(dest.join("later.txt").is_file());
+    assert!(dest.join("uh-tool.json").is_file());
+    // Only tasks 2 and 3 were resumed (no manager/worker call for task 1).
+    for _ in 0..2 {
+        planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(planner_rx.try_recv().is_err(), "task 1 must not be re-run");
+    for _ in 0..5 {
+        builder_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(builder_rx.try_recv().is_err(), "no extra worker calls");
+    // Origin promotion meta updated to built at the end of resume.
+    let mind = harness::mind::Mind::load_at(&mind_dir).unwrap();
+    let cand = mind.get("n_cand").unwrap();
+    assert_eq!(cand.meta["promotion"]["status"], "built", "{:?}", cand.meta);
+}
