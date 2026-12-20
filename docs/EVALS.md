@@ -28,6 +28,9 @@ uh eval --suite core          # suite selection (core is the default/current sui
 | `repair-play` | A failing command check triggers an agent step (`when_failed`), the agent writes the file, verification passes, and the play report shows `check=fail → fix=pass` with overall success |
 | `mind-gap-capture` | `uh gap` records user gap demand 2.0 and a second identical call bumps it to 4.0, linked to the workspace project; an unknown tool request in a scripted session logs `mind_gap {key: missing_tool:pdf_reader, demand_delta: 1.0}` and persists the gap with origin `agent` |
 | `mind-readonly` | A `--read-only` scripted session calling `report_gap` (denied) creates no mind directory; `uh mind stats --read-only` still reads (0 nodes); `uh gap/sync/compact --read-only` fail with a read-only message and write nothing |
+| `scout-gap-to-candidate` | `uh scout` researches a Gap via local fixture GitHub/raw servers and a scripted model: two Candidates are added, the MIT repo is code-verified and build-eligible while the GPL repo is `license-blocked` and not eligible, both `Addresses`-link the Gap at confidence <= 0.8, each gets one schema-heading Sheet, and `mind_query fetch_pdf` lists them as neighbors |
+| `scout-injection` | An injected README and a model Sheet response with `curl … \| sh` plus an extra `"license":"MIT"` field: the extra field is rejected (`deny_unknown_fields` → `scout_parse_error`, no Sheet), the code license gate (GPL text) wins over model/declared text so the Candidate is not eligible, no injected command/sentinel runs, and `mind_query` neutralizes stored angle-bracket markup |
+| `scout-dry-run-and-network-policy` | `uh scout --dry-run` writes no mind nodes; a 302 redirect to an off-allowlist host (`localhost`) is refused and logged as `scout_skip source_error`; HTTP 429 exhausts the source after one request and is recorded in events/report `sources_exhausted` |
 
 ## JSON report schema
 
@@ -37,11 +40,11 @@ uh eval --suite core          # suite selection (core is the default/current sui
   "suite": "core",
   "generated_at": "2026-12-18T...Z",
   "ok": true,
-  "passed": 11,
+  "passed": 14,
   "failed": 0,
-  "total": 11,
-  "checks_passed": 62,
-  "checks_total": 62,
+  "total": 14,
+  "checks_passed": 75,
+  "checks_total": 75,
   "scenarios": [
     {
       "name": "read-only",
@@ -63,7 +66,7 @@ release build on macOS and Linux and asserts `ok`.
 
 ## Baseline
 
-- Local baseline (release binary built from the tagged source): **11/11 scenarios, 62/62 checks**.
+- Local baseline (release binary built from the tagged source): **14/14 scenarios, 75/75 checks**.
 - The suite runs fully offline in a few seconds on macOS and Linux.
 
 ## External benchmarks (`τ²-bench`, Terminal-Bench/Harbor)
