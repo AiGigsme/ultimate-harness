@@ -52,6 +52,7 @@ pub fn effective_class(command: &str, declared: Option<&str>) -> Result<RiskClas
 /// `$(...)` or backtick substitution is present, the result is at least Writes.
 pub fn classify(command: &str) -> RiskClass {
     let has_subst = command.contains("$(") || command.contains('`');
+    let unmodeled = has_unmodeled_shell_syntax(command);
     let segments = split_segments(command);
     let mut max = RiskClass::ReadOnly;
     for seg in segments {
@@ -60,10 +61,65 @@ pub fn classify(command: &str) -> RiskClass {
             max = c;
         }
     }
-    if has_subst && max < RiskClass::Writes {
+    // Subshells/groups, process substitution, heredocs, line continuations and
+    // unmatched quotes are not analyzed: fail upward to at least Writes.
+    if (has_subst || unmodeled) && max < RiskClass::Writes {
         max = RiskClass::Writes;
     }
     max
+}
+
+/// Shell syntax the classifier does not model: outside quotes `(`, `)`, `{`,
+/// `}`, process substitution `<(`, `>(`, heredocs `<<`/`<<<`, backslash-newline,
+/// or an unmatched quote. Any hit makes the whole command at least Writes.
+fn has_unmodeled_shell_syntax(command: &str) -> bool {
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                i += 1;
+            }
+            '\\' => {
+                if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                    return true;
+                }
+                if i + 2 < chars.len() && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                    return true;
+                }
+                i += 2;
+            }
+            '(' | ')' | '{' | '}' => return true,
+            '<' => {
+                if i + 1 < chars.len() && (chars[i + 1] == '(' || chars[i + 1] == '<') {
+                    return true;
+                }
+                i += 1;
+            }
+            '>' => {
+                if i + 1 < chars.len() && chars[i + 1] == '(' {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    quote.is_some()
 }
 
 /// Split on shell control operators outside single/double quotes.
@@ -101,6 +157,16 @@ fn split_segments(command: &str) -> Vec<String> {
             '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
                 out.push(std::mem::take(&mut cur));
                 i += 2;
+            }
+            // Single `&` is a background/control separator like `;`, except
+            // when part of a redirection (`>&`, `&>`).
+            '&' if cur.ends_with('>') || (i + 1 < chars.len() && chars[i + 1] == '>') => {
+                cur.push(c);
+                i += 1;
+            }
+            '&' => {
+                out.push(std::mem::take(&mut cur));
+                i += 1;
             }
             '|' if i + 1 < chars.len() && chars[i + 1] == '|' => {
                 out.push(std::mem::take(&mut cur));
@@ -160,6 +226,21 @@ fn prog(tok: &str) -> &str {
     tok.rsplit('/').next().unwrap_or(tok)
 }
 
+fn is_env_assignment(tok: &str) -> bool {
+    if tok.starts_with('-') {
+        return false;
+    }
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn classify_segment(raw: &str) -> RiskClass {
     let seg = raw.trim();
     if seg.is_empty() {
@@ -169,27 +250,20 @@ fn classify_segment(raw: &str) -> RiskClass {
         return RiskClass::Writes;
     }
     let toks = tokens(seg);
-    // Skip leading VAR=value env assignments.
-    let mut idx = 0usize;
-    while idx < toks.len() {
-        let t = &toks[idx];
-        if t.contains('=')
-            && !t.starts_with('-')
-            && t.chars()
-                .take_while(|c| *c != '=')
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    if idx >= toks.len() {
+    if toks.is_empty() {
         return RiskClass::ReadOnly;
     }
-    let p = prog(&toks[idx]);
-    let args: Vec<&str> = toks[idx + 1..].iter().map(|s| s.as_str()).collect();
+    // Any leading VAR=value environment assignment changes program behavior
+    // (GIT_*, LD_*, DYLD_*, PAGER, EDITOR, *_PROXY, ...) -> at least Writes.
+    if toks.first().is_some_and(|t| is_env_assignment(t)) {
+        return RiskClass::Writes;
+    }
+    let p = prog(&toks[0]);
+    let args: Vec<&str> = toks[1..].iter().map(|s| s.as_str()).collect();
     match p {
+        // Wrappers hide the real program; fail upward to Writes.
+        "env" | "command" | "exec" | "nohup" | "xargs" | "sudo" | "doas" | "time" | "nice"
+        | "timeout" => RiskClass::Writes,
         "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "jq" | "echo" | "pwd" | "which"
         | "test" | "[" => RiskClass::ReadOnly,
         "find" => {
@@ -504,7 +578,7 @@ mod tests {
             ("cargo test $(true)", Writes),
             ("cargo test && curl $(x)", Network),
             ("unknown-program --flag", Writes),
-            ("FOO=1 cargo test", Build),
+            ("FOO=1 cargo test", Writes),
             ("", ReadOnly),
             ("true", Writes),
         ];
@@ -524,5 +598,36 @@ mod tests {
         assert_eq!(RiskClass::parse("read-only"), Some(ReadOnly));
         assert_eq!(RiskClass::parse("READ_ONLY"), Some(ReadOnly));
         assert!(classify("cargo test && cargo clippy") >= classify("cargo test"));
+    }
+
+    #[test]
+    fn classify_fails_upward_on_unmodeled_shell_syntax_and_env_prefixes() {
+        use RiskClass::*;
+        for (cmd, expected) in [
+            ("echo hi & touch /tmp/x", Writes),
+            ("ls&touch x", Writes),
+            ("cat <(curl -s https://example.com)", Writes),
+            ("GIT_EXTERNAL_DIFF=/tmp/evil.sh git diff", Writes),
+            ("LD_PRELOAD=/tmp/x.so ls", Writes),
+            ("ls ( touch /tmp/x )", Writes),
+            ("cat <<EOF", Writes),
+            ("{ ls; touch x; }", Writes),
+            ("env X=1 ls", Writes),
+            ("xargs touch < list", Writes),
+            ("command ls", Writes),
+            ("exec ls", Writes),
+            ("nohup ls", Writes),
+            ("timeout 5 ls", Writes),
+            ("echo 'unclosed", Writes),
+            ("cat < input.txt", ReadOnly),
+            ("ls >&2", Writes),
+            ("echo hi & ls", ReadOnly),
+        ] {
+            assert_eq!(classify(cmd), expected, "command={cmd}");
+        }
+        assert!(classify("cat <(curl -s https://example.com)") >= Writes);
+        assert!(classify("cargo test") >= Build);
+        let continued = format!("echo hi {}{}ls", '\\', '\n');
+        assert_eq!(classify(&continued), Writes);
     }
 }
