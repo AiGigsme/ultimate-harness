@@ -492,6 +492,10 @@ pub fn log_session_end(paths: &HarnessPaths, session_id: &str, reason: &str) {
         session_id,
         json!({"type": "session_end", "reason": reason}),
     );
+    // v0.17 life-5: incrementally refresh adopted tool evidence on session end.
+    if session_id != "adopted" {
+        crate::adopted::evidence::refresh_all_at(&crate::util::harness_home(), &paths.root);
+    }
 }
 
 pub fn read_session_events(paths: &HarnessPaths, id: &str) -> Vec<Value> {

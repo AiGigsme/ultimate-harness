@@ -1404,6 +1404,16 @@ impl AgentSession {
         }));
     }
 
+    fn log_adopted_call(&self, exposed_name: &str, outcome: &str) {
+        if exposed_name.starts_with("adopted_") {
+            let _ = crate::memory::log_event(
+                &self.paths,
+                &self.session_id,
+                crate::adopted::evidence::adopted_call_event(exposed_name, outcome),
+            );
+        }
+    }
+
     fn log_mind_error(&mut self, op: &str, error: &str) {
         self.log_internal(json!({
             "type": crate::mind::events::MIND_ERROR,
@@ -1488,6 +1498,7 @@ impl AgentSession {
             return tools::ToolResult::err(format!("Unknown MCP tool `{exposed_name}`"));
         };
         if self.approval == ApprovalMode::ReadOnly {
+            self.log_adopted_call(exposed_name, "denied");
             return tools::ToolResult::err("MCP tool execution is disabled in read-only mode");
         }
         if self.approval == ApprovalMode::Ask {
@@ -1506,6 +1517,7 @@ impl AgentSession {
                 "Allow MCP tool `{}:{}`?",
                 meta.server, meta.tool_name
             )) {
+                self.log_adopted_call(exposed_name, "denied");
                 return tools::ToolResult::err(format!(
                     "User denied MCP tool `{exposed_name}` on server `{}`",
                     meta.server
@@ -1514,7 +1526,7 @@ impl AgentSession {
         }
         if let Some(slug) = &meta.adopted_cli {
             let home = crate::util::harness_home();
-            return match crate::adopted::run_cli_tool_at(&home, &self.paths.root, slug, args) {
+            let res = match crate::adopted::run_cli_tool_at(&home, &self.paths.root, slug, args) {
                 Ok(text) => tools::ToolResult::ok(format!(
                     "[adopted {}:run]\n{}",
                     slug,
@@ -1525,6 +1537,8 @@ impl AgentSession {
                     crate::mind::neutralize_for_prompt(&e)
                 )),
             };
+            self.log_adopted_call(exposed_name, if res.is_error { "tool_error" } else { "ok" });
+            return res;
         }
         let Some(client) = self
             .mcp
@@ -1535,7 +1549,21 @@ impl AgentSession {
             return tools::ToolResult::err(format!("MCP server `{}` is not running", meta.server));
         };
         let adopted = meta.server.starts_with("adopted_");
-        match client.call_tool(&meta.tool_name, args) {
+        let call_res = client.call_tool(&meta.tool_name, args);
+        if adopted {
+            let outcome = match &call_res {
+                Ok(_) => "ok",
+                Err(e)
+                    if e.to_ascii_lowercase().contains("timeout")
+                        || e.to_ascii_lowercase().contains("timed out") =>
+                {
+                    "timeout"
+                }
+                Err(_) => "tool_error",
+            };
+            self.log_adopted_call(exposed_name, outcome);
+        }
+        match call_res {
             Ok(text) => {
                 let text = if adopted {
                     crate::util::truncate_chars(&crate::mind::neutralize_for_prompt(&text), 12_000)

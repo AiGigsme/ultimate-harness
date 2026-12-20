@@ -2,6 +2,7 @@
 //! sandboxed launch, evidence, decisions, and probation/adopt/retire flows.
 
 use crate::config::HarnessPaths;
+pub mod evidence;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -418,6 +419,7 @@ pub fn start_probation_at(
         decided_at: String::new(),
         decision_reason: String::new(),
         extended: false,
+        evidence: None,
     };
     if let Err(e) = with_registry_lock(home, |reg| {
         reg.retain(|x| x.slug != slug || x.status == "retired");
@@ -757,6 +759,8 @@ pub struct RegistryEntry {
     pub decision_reason: String,
     #[serde(default)]
     pub extended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<evidence::Evidence>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1702,6 +1706,7 @@ mod registry_tests {
             decided_at: String::new(),
             decision_reason: String::new(),
             extended: false,
+            evidence: None,
         }
     }
 
@@ -1920,6 +1925,7 @@ for line in sys.stdin:
             decided_at: String::new(),
             decision_reason: String::new(),
             extended: false,
+            evidence: None,
         };
         save_registry_at(home, std::slice::from_ref(&entry)).unwrap();
         entry
