@@ -1136,11 +1136,25 @@ fn api(
                     );
                 }
             };
-            match crate::orchestrator::start_constructor(
+            let require_tests = match parsed.get("require_tests") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Some(true),
+                    "0" | "false" | "no" | "off" => Some(false),
+                    _ => return json_err("require_tests must be a boolean"),
+                },
+                Some(_) => return json_err("require_tests must be a boolean"),
+            };
+            let opts = crate::orchestrator::ConstructorStartOptions {
+                sandbox_mode,
+                require_tests,
+            };
+            match crate::orchestrator::start_constructor_with_options(
                 &ctx.paths.root,
                 Arc::clone(&ctx.control),
                 &path,
-                sandbox_mode,
+                opts,
             ) {
                 Ok(job) => {
                     let state = ctx
@@ -1820,7 +1834,8 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 </div><div class="sp"></div>
 <div class="card"><h3>Destination &amp; execution</h3>
  <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><select id="constructSandbox" title="Constructor sandbox mode"><option value="">sandbox: auto</option><option value="none">sandbox: none</option><option value="sandbox-exec">sandbox-exec</option><option value="bwrap">bwrap</option><option value="docker">docker</option></select><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
- <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes <b>and passes the detected test command</b> (in the sandboxed worktree), retries no-change/failed/test-failing tasks with manager feedback, and merges verified work before moving on. Conflicts or failed verification after retry keep their worktree for review.</p>
+ <div class="sp"></div><label class="switchrow"><input type="checkbox" id="constructRequireTests" checked> Require tests before merging (task 1 may set up the project unverified; uncheck to merge unverified)</label>
+ <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes <b>and passes the detected test command</b> (in the sandboxed worktree), retries no-change/failed/test-failing tasks with manager feedback, and merges verified work before moving on. With Require tests on, task 1 may merge unverified to set up the project, then task 2 requires a real test command or the job stops <code>needs_tests</code>. Conflicts or failed verification after retry keep their worktree for review.</p>
  <div id="constructStatus" class="muted"></div><div class="sp"></div><div id="constructTasks"></div><div class="sp"></div><pre id="constructLog" style="max-height:260px">No job yet.</pre>
 </div>
 </section>
@@ -2058,7 +2073,7 @@ function renderOrchPlan(plan){
   const cr=el('constructPath');
   if(cr&&!cr.value.trim()&&orchData&&orchData.suggested_destination)cr.value=orchData.suggested_destination;
 }
-function taskStatusClass(st){st=(st||'pending').toLowerCase();if(st==='done'||st==='merged')return 'ok';if(st==='failed')return 'bad';if(st==='running'||st==='partial'||st==='no_changes')return 'warn';return ''}
+function taskStatusClass(st){st=(st||'pending').toLowerCase();if(st==='done'||st==='merged')return 'ok';if(st==='failed')return 'bad';if(st==='running'||st==='partial'||st==='no_changes'||st==='merged_unverified'||st==='needs_tests')return 'warn';return ''}
 function renderOrchChat(conv){
   const box=el('orchChat');if(!box)return;
   if(!conv||!conv.length){box.innerHTML='<span class="muted">No messages yet — describe your idea or click Analyze &amp; Design Plan.</span>';return}
@@ -2078,7 +2093,7 @@ function renderOrchState(d){
   const status=el('constructStatus'),log=el('constructLog'),btn=el('constructStartBtn');
   if(status){
     if(!job){status.innerHTML=st.plan?'<span class="muted">Ready to start.</span>':'<span class="muted">No constructor job yet.</span>'}
-    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}merged ${job.merged||0} · verified ${job.verified||0} · test-fail ${job.verify_failed||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>`}
+    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'||job.status==='needs_tests'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}require_tests ${job.require_tests?'on':'off'} · merged ${job.merged||0} · unverified ${job.merged_unverified||0} · verified ${job.verified||0} · test-fail ${job.verify_failed||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>${job.note?' · '+esc(job.note):''}`}
   }
   if(log&&job)log.textContent=(job.log||[]).join('\n')||'(no log yet)';
   if(btn)btn.disabled=!st.plan||(job&&job.status==='running');
@@ -2115,7 +2130,8 @@ function resetConstructPath(){if(orchData&&orchData.suggested_destination)el('co
 async function startConstructor(){
   const path=el('constructPath').value.trim();
   const sandbox=el('constructSandbox')?el('constructSandbox').value:'';
-  const body={path};if(sandbox)body.sandbox=sandbox;
+  const req=el('constructRequireTests');
+  const body={path};if(sandbox)body.sandbox=sandbox;if(req)body.require_tests=req.checked;
   const btn=el('constructStartBtn');if(btn)btn.disabled=true;el('constructStatus').textContent='Creating project and starting workers…';
   try{const r=await api('/api/constructor/start',{method:'POST',body});toast('Constructor started: '+r.job.project_dir);await loadOrchestrator()}
   catch(e){toast('Constructor failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}

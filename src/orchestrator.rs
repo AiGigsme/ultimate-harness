@@ -49,6 +49,8 @@ pub struct PlanTask {
     pub note: String,
     #[serde(default)]
     pub campaign_task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -101,6 +103,19 @@ pub struct ConstructorJob {
     pub verified: usize,
     #[serde(default)]
     pub verify_failed: usize,
+    #[serde(default)]
+    pub merged_unverified: usize,
+    #[serde(default)]
+    pub require_tests: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Overrides accepted by the Constructor start API.
+#[derive(Clone, Debug, Default)]
+pub struct ConstructorStartOptions {
+    pub sandbox_mode: Option<SandboxMode>,
+    pub require_tests: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -410,6 +425,8 @@ Be concise and practical. When asked for a plan, return ONLY strict JSON with th
 {\"project_name\":\"short-kebab-name\",\"summary\":\"2-4 sentences\",\"stack\":[\"language/tools\"],\
 \"tasks\":[{\"title\":\"short task title\",\"description\":\"self-contained coding task for a worker agent\"}]}. \
 Provide 2-6 concrete, independent tasks suitable for a local worker coding agent in a fresh git repo. \
+The first task must create a minimal runnable test command for the chosen stack (e.g. npm test with one smoke test, cargo test, pytest) unless the destination already has one. \
+Do not assume sibling source repositories exist on disk. \
 No markdown fences, no extra keys outside the JSON.";
 
 pub fn chat(
@@ -532,6 +549,7 @@ pub fn generate_plan(
             status: "pending".to_string(),
             note: String::new(),
             campaign_task_id: String::new(),
+            max_steps: None,
         });
     }
     if tasks_out.is_empty() {
@@ -542,6 +560,7 @@ pub fn generate_plan(
             status: "pending".to_string(),
             note: String::new(),
             campaign_task_id: String::new(),
+            max_steps: None,
         });
     }
     let stack: Vec<String> = raw
@@ -745,16 +764,16 @@ enum VerifyOutcome {
     Failed { cmd: String, detail: String },
 }
 
-fn verify_worktree(wt: &Path, sandbox_mode: Option<SandboxMode>) -> VerifyOutcome {
-    let info = match detect::scan_project(wt) {
-        Ok(i) => i,
-        Err(_) => return VerifyOutcome::Skipped,
-    };
-    let cmd = info
-        .primary()
+fn detect_test_command(root: &Path) -> Option<String> {
+    let info = detect::scan_project(root).ok()?;
+    info.primary()
         .and_then(|s| s.test.clone())
-        .or_else(|| info.stacks.iter().find_map(|s| s.test.clone()));
-    let Some(cmd) = cmd else {
+        .or_else(|| info.stacks.iter().find_map(|s| s.test.clone()))
+        .filter(|c| !c.trim().is_empty())
+}
+
+fn verify_worktree(wt: &Path, sandbox_mode: Option<SandboxMode>) -> VerifyOutcome {
+    let Some(cmd) = detect_test_command(wt) else {
         return VerifyOutcome::Skipped;
     };
     let policy = Config::default().sandbox;
@@ -788,6 +807,7 @@ fn run_constructor_job(
     route: Route,
     director: Option<Route>,
     sandbox_mode: Option<SandboxMode>,
+    require_tests: bool,
 ) {
     let total = plan.tasks.len();
     log_job(
@@ -806,6 +826,7 @@ fn run_constructor_job(
     let paths = HarnessPaths::new(&dest);
     let cfg = Config::default();
     let mut merged = 0usize;
+    let mut merged_unverified = 0usize;
     let mut failed = 0usize;
     let mut empty = 0usize;
     let mut verified = 0usize;
@@ -813,6 +834,26 @@ fn run_constructor_job(
     let mut completed: Vec<String> = Vec::new();
 
     for (i, task) in plan.tasks.iter().enumerate() {
+        if require_tests && i > 0 && detect_test_command(&dest).is_none() {
+            let note = "No test command detected after task 1. Add a test script (or uncheck Require tests) and resume.";
+            log_job(&state, format!("Stopping job: {note}"));
+            if let Ok(mut st) = state.lock() {
+                if let Some(job) = st.constructor.as_mut() {
+                    job.status = "needs_tests".to_string();
+                    job.note = note.to_string();
+                    job.merged = merged;
+                    job.merged_unverified = merged_unverified;
+                    job.failed = failed;
+                    job.empty = empty;
+                    job.verified = verified;
+                    job.verify_failed = verify_failed;
+                    job.current_task.clear();
+                    job.updated_at = utc_now_iso();
+                }
+                persist_locked(&st);
+            }
+            return;
+        }
         set_constructor_progress(&state, i + 1, total, &task.title);
         set_plan_task(&state, i, "running", "", "");
         let mut final_status = "failed".to_string();
@@ -1002,23 +1043,62 @@ fn run_constructor_job(
                                             task.title
                                         ),
                                     );
+                                    if require_tests && i > 0 {
+                                        // Only task 1 may merge unverified to set up the project.
+                                        if attempts >= max_attempts {
+                                            final_status = "failed".to_string();
+                                            final_note = "no test command detected and require_tests is enabled after task 1".to_string();
+                                            failed += 1;
+                                        } else {
+                                            if !ct.worktree.is_empty() && wt_path.is_dir() {
+                                                let _ = tasks::git(
+                                                    &dest,
+                                                    &[
+                                                        "worktree",
+                                                        "remove",
+                                                        "--force",
+                                                        &ct.worktree,
+                                                    ],
+                                                );
+                                                let _ = tasks::git(&dest, &["worktree", "prune"]);
+                                            }
+                                            if !ct.branch.is_empty() {
+                                                let _ = tasks::git(
+                                                    &dest,
+                                                    &["branch", "-D", &ct.branch],
+                                                );
+                                            }
+                                            final_status = "failed".to_string();
+                                            final_note = "verification skipped (no test command)"
+                                                .to_string();
+                                        }
+                                        break;
+                                    }
                                     match tasks::merge_task(&dest, &paths, &ct.id) {
                                         Ok(_) => {
                                             merged += 1;
-                                            final_status = "done".to_string();
+                                            merged_unverified += 1;
+                                            final_status = "merged_unverified".to_string();
                                             final_note = format!(
-                                                "merged into {} project; {}",
+                                                "merged into {} project (unverified: no test command detected); {}",
                                                 dest.display(),
                                                 summary
                                             );
                                             completed.push(format!(
-                                                "- {} → {} (merged)",
+                                                "- {} → {} (merged, unverified)",
                                                 task.title, summary
                                             ));
+                                            if let Ok(mut st) = state.lock() {
+                                                if let Some(job) = st.constructor.as_mut() {
+                                                    job.merged_unverified = merged_unverified;
+                                                    job.updated_at = utc_now_iso();
+                                                }
+                                                persist_locked(&st);
+                                            }
                                             log_job(
                                                 &state,
                                                 format!(
-                                                    "Merged task {}: {} (step {}/{})",
+                                                    "Merged task {}: {} (step {}/{}, unverified)",
                                                     ct.id,
                                                     task.title,
                                                     i + 1,
@@ -1122,6 +1202,7 @@ fn run_constructor_job(
         if let Ok(mut st) = state.lock() {
             if let Some(job) = st.constructor.as_mut() {
                 job.merged = merged;
+                job.merged_unverified = merged_unverified;
                 job.failed = failed;
                 job.empty = empty;
                 job.verified = verified;
@@ -1155,6 +1236,7 @@ fn run_constructor_job(
         if let Some(job) = st.constructor.as_mut() {
             job.status = status.to_string();
             job.merged = merged;
+            job.merged_unverified = merged_unverified;
             job.failed = failed;
             job.empty = empty;
             job.verified = verified;
@@ -1175,6 +1257,24 @@ pub fn start_constructor(
     destination: &str,
     sandbox_mode: Option<SandboxMode>,
 ) -> Result<ConstructorJob, String> {
+    start_constructor_with_options(
+        root,
+        state,
+        destination,
+        ConstructorStartOptions {
+            sandbox_mode,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn start_constructor_with_options(
+    root: &Path,
+    state: Arc<Mutex<ControlState>>,
+    destination: &str,
+    opts: ConstructorStartOptions,
+) -> Result<ConstructorJob, String> {
+    let sandbox_mode = opts.sandbox_mode;
     let plan = {
         let st = state
             .lock()
@@ -1193,6 +1293,13 @@ pub fn start_constructor(
     let requested_sandbox = sandbox_mode.unwrap_or(default_sandbox.mode);
     let resolved_sandbox = ResolvedSandbox::resolve(&default_sandbox, sandbox_mode, None, root)?;
     crate::tools::unattended_unsandboxed_error(requested_sandbox, resolved_sandbox.backend)?;
+    let trusted = crate::config::is_trusted(root);
+    let (base_cfg, _) = HarnessPaths::new(root)
+        .load_config()
+        .effective_for_trust(trusted);
+    let require_tests = opts
+        .require_tests
+        .unwrap_or(base_cfg.constructor.require_tests);
     let route = resolve_route(root, Some("worker"), &["director"])?;
     let director = resolve_route(root, Some("director"), &[]).ok();
     let dest = expand_destination(destination)?;
@@ -1267,6 +1374,9 @@ pub fn start_constructor(
         current_task: String::new(),
         verified: 0,
         verify_failed: 0,
+        merged_unverified: 0,
+        require_tests,
+        note: String::new(),
     };
     {
         let mut st = state
@@ -1284,6 +1394,16 @@ pub fn start_constructor(
     let state2 = Arc::clone(&state);
     let dest2 = dest.clone();
     let plan2 = plan.clone();
-    thread::spawn(move || run_constructor_job(state2, dest2, plan2, route, director, sandbox_mode));
+    thread::spawn(move || {
+        run_constructor_job(
+            state2,
+            dest2,
+            plan2,
+            route,
+            director,
+            sandbox_mode,
+            require_tests,
+        )
+    });
     Ok(job)
 }

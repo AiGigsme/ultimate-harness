@@ -103,14 +103,17 @@ fn drain<R: Read + Send + 'static>(reader: R, echo: bool, to_stderr: bool) -> Jo
 
 #[cfg(unix)]
 fn kill_group(child: &mut std::process::Child) {
-    if let Some(pid) = Some(child.id()) {
+    let pid = child.id() as i32;
+    if pid > 0 {
         // Negative PID targets the whole process group (created via process_group(0)).
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Use the libc kill(2) syscall directly: external `kill` binaries differ on
+        // `--`/negative-PID handling across minimal Linux images.
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            kill(-pid, 9);
+        }
     }
     let _ = child.kill();
 }

@@ -3806,8 +3806,12 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
     );
     assert_eq!(final_state["state"]["constructor"]["status"], "done");
     assert_eq!(final_state["state"]["constructor"]["merged"], 1);
+    assert_eq!(final_state["state"]["constructor"]["merged_unverified"], 1);
     assert_eq!(final_state["state"]["constructor"]["empty"], 0);
-    assert_eq!(final_state["state"]["plan"]["tasks"][0]["status"], "done");
+    assert_eq!(
+        final_state["state"]["plan"]["tasks"][0]["status"],
+        "merged_unverified"
+    );
     let log_text = final_state["state"]["constructor"]["log"]
         .as_array()
         .unwrap()
@@ -5595,4 +5599,224 @@ fn scout_github_token_present_but_never_sent_to_fixture_server() {
             "GitHub token must never be sent to a non-api.github.com fixture server: {req}"
         );
     }
+}
+
+fn spawn_test_dashboard(env: &TestEnv) -> (std::process::Child, u16, String) {
+    use std::io::{BufRead, BufReader};
+    let mut child = env
+        .cmd(&["dashboard", "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Dashboard: ") {
+            url = rest.to_string();
+            break;
+        }
+    }
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "no dashboard url: {url}"
+    );
+    let (host_port, token) = url
+        .trim_start_matches("http://")
+        .split_once("/?token=")
+        .unwrap();
+    let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
+    // Keep draining the dashboard's stdout pipe for the life of the child so
+    // later writes never hit a closed pipe (SIGPIPE would kill the server).
+    thread::spawn(move || {
+        let mut sink = String::new();
+        let _ = reader.read_to_string(&mut sink);
+    });
+    (child, port, token.to_string())
+}
+
+fn wait_constructor_done(port: u16, token: &str) -> Value {
+    for _ in 0..300 {
+        let (_, body) = http_request(port, "GET", "/api/orchestrator", Some(token), None);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let status_field = v["state"]["constructor"]["status"].as_str().unwrap_or("");
+        if status_field != "running" && !status_field.is_empty() {
+            return v;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("constructor job did not finish in time");
+}
+
+#[test]
+fn c1_require_tests_merges_task1_unverified_then_stops_needs_tests() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let plan_json = serde_json::json!({
+        "project_name": "needs-tests-demo",
+        "summary": "Two tasks with no test command.",
+        "stack": ["python"],
+        "tasks": [
+            {"title": "Create hello", "description": "Create hello.txt"},
+            {"title": "Create second", "description": "Create two.txt"}
+        ]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create hello.txt with write_file."}"#),
+    ]);
+    let (builder_base, builder_rx) = scripted_server(vec![
+        tool_call(
+            "b1",
+            "write_file",
+            r#"{"path":"hello.txt","content":"hello\n"}"#,
+        ),
+        final_msg("hello written"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build two files with tests"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("needs-tests-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({"path": dest.to_string_lossy(), "sandbox": "none"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let final_state = wait_constructor_done(port, &token);
+    // Allow any stray task-2 worker request to arrive if the job failed to stop.
+    let _ = builder_rx.recv_timeout(Duration::from_secs(3)).ok();
+    let _ = builder_rx.recv_timeout(Duration::from_secs(3)).ok();
+    assert_eq!(
+        final_state["state"]["constructor"]["status"], "needs_tests",
+        "{}",
+        final_state["state"]["constructor"]
+    );
+    assert_eq!(final_state["state"]["constructor"]["merged"], 1);
+    assert_eq!(final_state["state"]["constructor"]["merged_unverified"], 1);
+    assert!(final_state["state"]["constructor"]["note"]
+        .as_str()
+        .unwrap_or("")
+        .contains(
+            "No test command detected after task 1. Add a test script (or uncheck Require tests) and resume."
+        ));
+    assert_eq!(
+        final_state["state"]["plan"]["tasks"][0]["status"],
+        "merged_unverified"
+    );
+    assert_eq!(
+        final_state["state"]["plan"]["tasks"][1]["status"],
+        "pending"
+    );
+    assert!(
+        builder_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "task 2 must not run when the job stops needs_tests"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn c1_require_tests_false_merges_all_tasks_labeled_merged_unverified() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let plan_json = serde_json::json!({
+        "project_name": "unverified-demo",
+        "summary": "Two tasks merged without tests.",
+        "stack": ["python"],
+        "tasks": [
+            {"title": "Create one", "description": "Create one.txt"},
+            {"title": "Create two", "description": "Create two.txt"}
+        ]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create one.txt."}"#),
+        final_msg(r#"{"instruction":"Create two.txt."}"#),
+    ]);
+    let (builder_base, _builder_rx) = scripted_server(vec![
+        tool_call("b1", "write_file", r#"{"path":"one.txt","content":"1\n"}"#),
+        final_msg("one written"),
+        tool_call("b2", "write_file", r#"{"path":"two.txt","content":"2\n"}"#),
+        final_msg("two written"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build two files without tests"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("unverified-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({
+            "path": dest.to_string_lossy(), "sandbox": "none", "require_tests": false
+        })),
+    );
+    assert_eq!(status, 200, "{body}");
+    let final_state = wait_constructor_done(port, &token);
+    assert_eq!(final_state["state"]["constructor"]["status"], "done");
+    assert_eq!(final_state["state"]["constructor"]["merged"], 2);
+    assert_eq!(final_state["state"]["constructor"]["merged_unverified"], 2);
+    assert_eq!(
+        final_state["state"]["plan"]["tasks"][0]["status"],
+        "merged_unverified"
+    );
+    assert_eq!(
+        final_state["state"]["plan"]["tasks"][1]["status"],
+        "merged_unverified"
+    );
+    assert_eq!(fs::read_to_string(dest.join("one.txt")).unwrap(), "1\n");
+    assert_eq!(fs::read_to_string(dest.join("two.txt")).unwrap(), "2\n");
+    let _ = child.kill();
+    let _ = child.wait();
 }

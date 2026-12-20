@@ -254,6 +254,23 @@ pub struct ModelPrice {
     pub output_per_million: f64,
 }
 
+/// Constructor (Manager/worker build) settings (v0.14.1).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ConstructorConfig {
+    /// Require a detected test command before merging: task 1 may set up the
+    /// project unverified, then the job stops needs_tests before task 2.
+    pub require_tests: bool,
+}
+
+impl Default for ConstructorConfig {
+    fn default() -> Self {
+        Self {
+            require_tests: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -300,6 +317,9 @@ pub struct Config {
     /// Persistent user-level Mind graph configuration (v0.13); trust-gated.
     #[serde(default)]
     pub mind: MindConfig,
+    /// Constructor Manager/worker build settings (v0.14.1); trust-gated.
+    #[serde(default)]
+    pub constructor: ConstructorConfig,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -333,6 +353,7 @@ impl Default for Config {
             hierarchy: HierarchyConfig::default(),
             auto_learn: true,
             mind: MindConfig::default(),
+            constructor: ConstructorConfig::default(),
         }
     }
 }
@@ -461,6 +482,13 @@ impl Config {
                 "Ignoring untrusted project mind config; using default mind settings.".to_string(),
             );
         }
+        let constructor_default = ConstructorConfig::default();
+        if cfg.constructor != constructor_default {
+            warnings.push(
+                "Ignoring untrusted project constructor config; using default constructor settings."
+                    .to_string(),
+            );
+        }
         let defaults = Config::default();
         cfg.provider.clear();
         cfg.model.clear();
@@ -479,6 +507,7 @@ impl Config {
         cfg.roles.clear();
         cfg.hierarchy = HierarchyConfig::default();
         cfg.mind = mind_default;
+        cfg.constructor = constructor_default;
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),
             "auto" | "yes" | "allow" | "yolo"
