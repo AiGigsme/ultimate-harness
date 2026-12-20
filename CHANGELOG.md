@@ -1,5 +1,91 @@
 # Changelog
 
+## v0.17.0 — 2026-12-20 (Lifecycle: frozen adopted tools, evidence, Adopt/Retire/Extend)
+
+- **life-1 — manifest + origin verify chain (`src/adopted/mod.rs`, `src/orchestrator.rs`,
+  `src/bench/risk.rs`, `src/cli.rs`):** strict `uh-tool.json` `ToolManifest`/`ManifestNeeds`
+  (`deny_unknown_fields`), `parse_manifest`/`load_manifest`/`cli_check_manifest`, runtime/name/
+  shell/path/arg validation (no shell wrappers, inline interpreter code, absolute commands, or
+  parent escapes; paths confined to the built project). CLI `uh adopted check-manifest <dir>
+  [--json]`; bench risk: `uh adopted check-manifest|smoke` Build, `list/show/decide` ReadOnly,
+  other adopted commands Writes. `PROMOTION_CONSTRAINTS` gains the exact one-line manifest
+  requirement and origin/promoted plans append the manifest prompt + `uh adopted check-manifest .`
+  verify-chain step.
+- **life-2 — snapshot registry + frozen snapshots:** `RegistryEntry`/`registry.json` (0600) with
+  lock file + stale lock cleanup (`with_registry_lock`), `SnapshotInfo`, `install_snapshot_at`
+  (excludes `.git`/`.harness`/`node_modules`/`.cache`/`target/debug`/`__pycache__`; 500 MB cap;
+  read-only `0444`/`0555` files/dirs under `adopted/<slug>/<short_sha>`; private `0700` scratch),
+  deterministic `snapshot_tree_sha`, and `verify_snapshot` hash check.
+- **life-3 — sandboxed launches + exposure + tamper lockout:** `AdoptedConfig {disabled,
+  allow_unsandboxed}` (project allow always ignored; user-level file/env only);
+  `sandbox::wrap_adopted` / `ResolvedSandbox::wrap_adopted` (bwrap/sandbox-exec/None fail-closed,
+  argv no shell, `HOME`/`TMPDIR`=scratch, network only when approved); adopted launch helpers
+  (`prepare_adopted_launch`, `smoke_at`, `run_cli_tool_at`, `log_adopted_event`,
+  `tamper_events_in_workspace`, exposed `adopted_<slug>_<tool>` / `adopted_<slug>_run` names);
+  MCP registry loads trusted probation/adopted tools (skips disabled; cli kind exposes tool;
+  tamper logged `adopted_tamper` + refused); agent neutralizes/caps adopted output and logs
+  call outcomes. Test `smoke_fails_closed_without_sandbox_and_tamper_is_refused_logged`.
+- **life-4 — probation start + entry bench + satisfied-by pull suppression:** `start_probation_at`
+  + `uh adopted start <candidate-id>` validates Proposed/build_eligible/not archived/built
+  destination/strict manifest/network approval naming tool; generates `probation-entry-<slug>`
+  pack (manifest test command, `uh adopted check-manifest .`, `uh adopted smoke <slug>`), installs
+  snapshot + provisional entry, runs pack with explicit approvals (TTY prompt/`--approve-entry`;
+  network `--approve-network`), rolls back registry/snapshot on failure. Success flips Candidate
+  to Probation with `meta.probation`, sets addressed Gap `meta.satisfied_by`, logs
+  `PROBATION_STARTED`. Attractor pull drops Gaps satisfied by a probation/adopted candidate from
+  other candidates' demand (including SimilarTo pooling). Bench runner prepends a resolvable `uh`
+  dir to PATH and sets `HARNESS_HOME` for entry/verify commands.
+- **life-5 — evidence:** `src/adopted/evidence.rs` collects from session logs (`adopted_call`
+  outcomes ok/tool_error/denied/timeout; distinct available/called sessions; synthetic
+  bench/scout/attract/orchestrator/adopted logs excluded), Mind gap recurrences after `started_at`,
+  Workbench `probation-*-<slug>` runs after `started_at` (latest bench + failed streak), and
+  `adopted_tamper`; reinforces `UsedIn`/`FailedIn` Candidate→Project edges; persists
+  `registry[slug].evidence` and `Candidate.meta.evidence`; refreshes on session end. Agent logs
+  adopted call outcomes.
+- **life-6 — decisions/applications:** `LifecycleConfig` thresholds (defaults 10 sessions, 5
+  min calls, adopt .8, retire .5, max 30 days, max 1 recurrence; clamped/trust-reset). Pure
+  `Decision {Adopt, Retire, Extend, Wait}` + `decide()` order: safety Retire → Adopt → Extend once
+  → Retire after extended window → Wait. Retire auto-applies (registry retired, snapshot moved to
+  `adopted/_retired/<slug>-<ts>`, Candidate Retired `meta.retired`, Gaps lose `satisfied_by` and
+  bump +1.0 with previous-solution body, `RETIRED` log); Adopt applies on click unless trusted
+  `promotion.auto_promote && !needs.network` (Candidate Adopted, `cap:adopted:<slug>` Capability
+  origin sync with Supersedes edges, Gaps Archived + `resolved_by`, `ADOPTED` log); Extend once
+  auto (extended=true + window reset, `PROBATION_EXTENDED`). `evaluate_at`/`preview_decision_at`/
+  `adopt_at`/`auto_apply_all_at`; session-end auto evaluate. Attractor skips retired/on-trial
+  candidates and satisfied gaps. Tests: 25-case decision table + effects/auto-promote test.
+- **life-7 — surfaces:** CLI `uh adopted list|show|decide|adopt|retire|purge` + full help;
+  `uh mind lifecycle [--json]`; help + bash/zsh/fish completions; Mind notes/mind_query append
+  `— try adopted_<slug> (on probation)`; dashboard token-gated `GET /api/lifecycle`,
+  `POST /api/lifecycle/decide|adopt|retire|purge`, Attractor Lifecycle card (funnel/evidence/
+  previews/Adopt/Retire/Decide buttons), Connections adopted source labels; Workbench
+  `probation-weekly-<slug>` suggestions (frozen manifest check + smoke, never auto-run); doctor
+  adopted/probation/adopted/retired counts, pending retired snapshots, fail-closed sandbox warning,
+  tamper events; `promotion.auto_promote` informational instead of reserved warning.
+- **life-8 — evals/fixes:** added `lifecycle-start-guards`, `lifecycle-adopt`,
+  `lifecycle-retire-restores-demand`, `adopted-sandbox-and-tamper` → **26/26 scenarios, 132/132
+  checks**. Fixes found by evals: preview decides collect fresh evidence and honor auto_promote
+  click-free preview; retire makes frozen snapshot root writable before cross-parent rename on
+  macOS; evidence ignores synthetic lifecycle/bench/scout/attractor/orchestrator session logs;
+  CLI mind query prints the probation hint; child env stripping also removes
+  `GITHUB_TOKEN`/`GH_TOKEN`; stabilized property-test input title against random credential
+  markers.
+- **life-9 — docs/release:** README Lifecycle section + updated status/evals, ARCHITECTURE
+  Lifecycle design/threat model, EVALS table + 26/132 baseline, CHANGELOG v0.17.0, version
+  **0.17.0**. Origin/promotion local planning with Ollama thinking models now disables `think`
+  for one-shot plan generation and allows a larger completion budget (8192); Constructor origin
+  verify chains enforce `uh adopted check-manifest .` on the final task rather than intermediate
+  tasks before `uh-tool.json` exists (unit test
+  `origin_manifest_check_is_enforced_on_final_task_not_intermediate_tasks`).
+- **Verification:** **209 unit + 62 CLI + 6 property tests (277 total)**; `uh eval --json`
+  **26/26 scenarios, 132/132 checks**; fmt/clippy clean; suite green on macOS and Linux
+  `rust:latest` without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN` set and unset; version `0.17.0`.
+  Live macOS dogfood loop (real Ollama/local model + live Scout): gap → scout found eligible
+  `pdfsink-rs` → attract → promote produced an origin plan → Constructor ended **partial** (3
+  merged/3 failed; tasks 3/5/6 failed `cargo test` exit 101) → candidate promotion status
+  `partial` → `uh adopted start` refused with `promotion status is partial; start probation
+  requires built`; no entry bench report or probation/adopted state was reached. Exact stall point
+  is recorded in the release report for this branch.
+
 ## v0.16.1 — 2026-12-20 (Workbench risk-classifier security fixes)
 
 - **R-1 — shell syntax fails upward (`src/bench/risk.rs`):** single `&` outside quotes (not `&&`,

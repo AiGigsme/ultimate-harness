@@ -710,14 +710,11 @@ uh mind compact                        # rewrite op logs without losing state
 - **Config (`.harness/config.json`, trust-gated):**
   `"mind": {"enabled": true, "inject": true, "inject_max_chars": 2500, "gap_capture": true}`.
   `inject_max_chars` clamps to `500..=8000`; untrusted project config resets `mind.*` to defaults
-  with a warning. **Reserved scaffold for v0.14–16:** `mind.scout.{enabled=false,
-  explore_ratio=0.2, license_allow=[MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause]}`,
-  `mind.attractor.{enabled=false, threshold=3.0, half_life_days=14.0}`,
-  `mind.promotion.{auto_promote=false, probation_sessions=10}`, plus kinds/statuses
-  `candidate`/`sheet` and `proposed`/`probation`/`adopted`/`retired` and reserved event constants —
-  these parse/round-trip/show as reserved, and `uh doctor` warns when enabled, but there is **no**
-  behavior, function, stub, or CLI command for scout, pull scoring, edge proposal, promotion, or
-  probation in v0.13.
+  with a warning. The v0.13 reserved scaffold (`mind.scout`, `mind.attractor`,
+  `mind.promotion.{auto_promote=false, probation_sessions=10}`, kinds `candidate`/`sheet`, statuses
+  `proposed`/`probation`/`adopted`/`retired`, and event constants) is now real behavior in
+  v0.14–v0.17: Scout (v0.14), Attractor pull/edges/Promote (v0.15), and the Lifecycle
+  probation/Adopt/Retire/Extend loop (v0.17) below.
 
 ## Scout (v0.14.0)
 
@@ -772,7 +769,8 @@ uh scout schedule --print --hour 4 # prints launchd plist (macOS) / crontab line
   rendered by code, not raw model text. Writes land only under `HARNESS_HOME/mind` plus the run log
   in workspace session traces; live runs respect cooldowns (`cooldown_days`, bypassed when gap
   effective demand rises >= 1.0) and budgets (`max_targets`, `max_fetches`, `max_model_calls`,
-  `max_minutes`). `Node.pull` stays `0.0`; promotion/probation/edge-proposal are out of scope.
+  `max_minutes`). Pull scoring, edge proposals, Promote, and the Lifecycle probation/adoption
+  loop are implemented in v0.15–v0.17 (sections below).
 - **Surfaces:** `uh status` prints `scout: last run <ago> · +N candidates (M eligible)`; `uh doctor`
   reports enabled/disabled, model route (local/hosted), enabled sources, GitHub token
   present/absent (never the value), and last run time/result. The Dashboard Memory & Skills Mind
@@ -811,7 +809,7 @@ Pack example:
      "command": "cargo run --release --locked -- eval --json", "timeout_secs": 1800,
      "expect": {"exit_code": 0, "json": [
        {"path": "ok", "op": "eq", "value": true},
-       {"path": "passed", "op": "eq", "value": 22}
+       {"path": "passed", "op": "eq", "value": 26}
      ]}}
   ]
 }
@@ -894,19 +892,102 @@ uh mind promote <candidate-id> [--dest PATH] [--force] [--json]
   Candidate → Confirmed (user or independent scout observation) or Decayed (decay_days or reject);
   Proposed Candidate → Active demotion when pull < threshold×demote_ratio and no promotion recorded.
   Proposed edges are shown for user Confirm/Reject; Promote stores plan origin/require_tests with
-  a neutralized goal template and does not start Construction. Next release (v0.17) will cover
-  probation/adoption/retirement and registering built tools; `promotion.auto_promote` remains inert.
+  a neutralized goal template and does not start Construction. v0.17.0 adds the Lifecycle loop
+  below (probation, evidence, Adopt/Retire/Extend, frozen snapshots, sandboxed launches).
+## Lifecycle (v0.17.0)
+
+The Lifecycle turns a built promoted tool into a frozen, sandboxed, evidence-judged capability.
+Construction is never auto-started; the full loop is user-driven:
+
+```bash
+uh adopted start <candidate-id> --approve-entry [--approve-network] [--sandbox auto] [--json]
+uh adopted list [--json]
+uh adopted show <slug> [--json]
+uh adopted smoke <slug> [--json]
+uh adopted decide [slug] [--apply] [--json]
+uh adopted adopt <slug> [--json]            # explicit click
+uh adopted retire <slug> --reason TEXT [--json]
+uh adopted purge [slug] [--json]
+uh mind lifecycle [--json]
+```
+
+- **Manifest (`uh-tool.json`):** strict `deny_unknown_fields` schema
+  `{manifest_version:1, name, kind:"mcp_stdio"|"cli", command, args, needs:{network}, test_command,
+  description}`. Names are `[a-z0-9-]{1,40}`; no shell wrappers, inline interpreter code, parent
+  escapes, or absolute commands; every path arg must resolve inside the built project.
+  `uh adopted check-manifest <dir> [--json]` validates it; origin/promoted plans get the manifest
+  format prompt and `uh adopted check-manifest .` in their verify chain.
+- **Frozen snapshots:** probation/start installs a read-only (`0444`/`0555`), private, hashed
+  snapshot under `harness_home/adopted/<slug>/<short_sha>/` (excludes `.git`, `.harness`,
+  `node_modules`, `.cache`, `target/debug`, `__pycache__`; 500 MB cap). Registry is
+  `harness_home/adopted/registry.json` (0600) with lock file + stale-lock cleanup. Every launch
+  re-hashes the tree; a mismatch logs `adopted_tamper` and refuses to start.
+- **Sandboxed launches:** adopted tools always launch through `sandbox::wrap_adopted` (bwrap /
+  sandbox-exec) with argv (never a shell), `HOME`/`TMPDIR` set to a private scratch dir, provider
+  credentials stripped from the child env, and output neutralized/capped for the model. With no
+  sandbox backend the launch fails closed unless the **user-level**
+  `~/.ultimate-harness/config.json` `{"adopted":{"allow_unsandboxed":true}}` or
+  `HARNESS_ADOPTED_ALLOW_UNSANDBOXED=1` is set; project config can never unlock it.
+- **Probation start:** requires a Proposed Candidate with `build_eligible=true`, not archived,
+  `meta.promotion.status=="built"`, an existing destination, a valid `uh-tool.json`, and explicit
+  network approval (`--approve-network`) naming the tool when `needs.network`. It creates the
+  `probation-entry-<slug>` bench pack (manifest test command, strict manifest check, sandboxed
+  smoke), installs the snapshot + provisional registry entry, runs the pack with explicit item
+  approvals, and rolls back snapshot/registry on failure. On success the Candidate becomes
+  `Probation` with `meta.probation {slug, started_at, sessions_window, entry_run_id}`; addressed
+  Gaps get `meta.satisfied_by` and contribute zero demand to other candidates' pull.
+- **Evidence (`src/adopted/evidence.rs`):** collected from real session logs (`adopted_call` events
+  with `ok`/`tool_error`/`denied`/`timeout`; synthetic bench/scout/attractor/orchestrator/adopted
+  session logs excluded), Mind gap recurrences after `started_at`, Workbench runs named
+  `probation-*-<slug>`, and `adopted_tamper` events. Summary fields: `calls, ok, errors, denied,
+  sessions_available, sessions_called, recurrences, last_bench, bench_failed_streak,
+  adopted_tamper, updated_at`. Persisted on `registry[slug].evidence` and
+  `Candidate.meta.evidence`; reinforces `UsedIn`/`FailedIn` edges. Refreshed on session end and on
+  demand.
+- **Decisions (`uh adopted decide` / dashboard preview):** pure `decide()` with thresholds in
+  trusted `.harness/config.json` `"lifecycle": {"probation_sessions":10, "min_calls":5,
+  "adopt_success":0.8, "retire_success":0.5, "max_days":30, "max_recurrences":1}` (clamped,
+  trust-reset). Order: safety Retire (two failed probation benches in a row, success below
+  `retire_success` at ≥`min_calls`, unused `max_days`, tamper) → Adopt (enough sessions or calls,
+  success ≥ `adopt_success`, recurrences ≤ max, latest probation bench passed) → Extend once when
+  the window is over → Retire when an extended window expires → Wait. **Retire and Extend
+  auto-apply**; **Adopt requires an explicit click** (`uh adopted adopt`, dashboard button) except
+  trusted `mind.promotion.auto_promote=true` **and** `needs.network=false`. Network tools always
+  require a click.
+- **Effects:** Retire moves the snapshot to `adopted/_retired/<slug>-<ts>/`, marks the registry
+  entry and Candidate `Retired` (`meta.retired`), removes `satisfied_by`, bumps Gap demand `+1.0`,
+  records `previous solution <name> was retired: <reason>` in the Gap body, and logs `RETIRED`;
+  retired candidates are never proposed again. `uh adopted purge` removes retired snapshots. Adopt
+  sets registry/Candidate `Adopted`, creates a Capability `cap:adopted:<slug>` (origin `sync`) with
+  `Supersedes` edges to addressed Gaps, archives those Gaps with `meta.resolved_by`, and logs
+  `ADOPTED`. Extend marks `extended=true` (once), restarts the window, and logs
+  `PROBATION_EXTENDED`.
+- **Surfaces:** CLI `uh adopted check-manifest|smoke|start|list|show|decide|adopt|retire|purge`,
+  `uh mind lifecycle [--json]`, help/completions. Mind notes and `mind_query` append
+  `— try adopted_<slug> (on probation)` for Gaps/Candidates on probation. Dashboard Memory & Skills
+  Attractor section includes a Lifecycle card (funnel counts, evidence rows, previews, Adopt/Retire/
+  Decide buttons, refresh/preview/apply-auto) backed by token-gated `GET /api/lifecycle` and
+  `POST /api/lifecycle/decide|adopt|retire|purge`; Connections shows adopted MCP source labels.
+  Workbench suggestions include `probation-weekly-<slug>` (frozen manifest check + sandboxed smoke,
+  never auto-run). `uh doctor` reports adopted/probation/adopted/retired counts, pending retired
+  snapshots, sandbox availability/fail-closed guidance, and tamper events; `promotion.auto_promote`
+  is now informational rather than a reserved warning.
+- **Config (trusted `.harness/config.json`):** `"adopted": {"disabled": [], "allow_unsandboxed":
+  false}` (`allow_unsandboxed` is always ignored from project config and read only from the
+  user-level file/env) and `"lifecycle"` thresholds above.
+
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **22 scenarios / 106 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **26 scenarios / 132 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
 `compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
 `scout-gap-to-candidate`, `scout-thinking-model`, `scout-injection`,
 `scout-dry-run-and-network-policy`, `attractor-pull-and-proposal`,
 `attractor-edges-propose-decay-reject`, `attractor-promote-handoff`, `bench-run-and-expect`,
-`bench-repair-guard`, `bench-pack-hostile`, `promote-goal-fenced`. `--json` emits a stable report
+`bench-repair-guard`, `bench-pack-hostile`, `promote-goal-fenced`, `lifecycle-start-guards`,
+`lifecycle-adopt`, `lifecycle-retire-restores-demand`, `adopted-sandbox-and-tamper`. `--json` emits a stable report
 (version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
@@ -1086,22 +1167,21 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.16.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.16.1)
-  — **Workbench classifier hardening:** fail-upward shell syntax/flag classification, hardened git
-  env, no batch approval or auto-repair when no sandbox is active, plus all v0.16.0 Workbench
-  features: bench packs (JSON / fenced markdown), code risk classes with approval by class,
-  sandboxed sequential runner with streamed logs and code-evaluated expectations, code-gated
-  repair for environmental failures, dashboard Workbench tab + token-gated APIs, pluggable
-  Constructor verify chain (`job-<id>-t<n>`), UH-generated suggestions, redacted 8 KB reports,
-  CLI `uh bench ...`, proptest property tests, and v0.15 W-0 promotion-goal fence fix. Builds on
-  v0.15.0 Attractor, v0.14.1 Scout/Constructor hardening, and v0.14.0 Scout.
-  `uh-macos-aarch64` (Developer ID signed), `uh-linux-x86_64`, `SHA256SUMS`; verified live
-  self-update with SHA-256 verification.
+- **Latest release:** [`v0.17.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.17.0)
+  — **Lifecycle:** strict `uh-tool.json` manifests, frozen read-only snapshots with hash verification
+  and tamper lockout, sandboxed adopted-tool launches (fail-closed without a backend; `HOME`/scratch;
+  secrets stripped; neutralized output), probation start with generated entry bench packs and
+  rollback, evidence collection with `UsedIn`/`FailedIn`, pure Adopt/Retire/Extend/Wait decisions,
+  click-gated Adopt (auto only for offline tools with `auto_promote`), auto Retire with snapshot
+  archive and Gap demand restoration, one-time auto Extend, lifecycle CLI/Mind/dashboard/doctor
+  surfaces, `probation-weekly-<slug>` suggestions, and four new offline lifecycle evals. Builds on
+  v0.16.1 Workbench classifier hardening, v0.16.0 Workbench, v0.15.0 Attractor, and v0.14.x
+  Scout/Constructor hardening.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 197 unit + 61 end-to-end CLI + 6 property tests (**264 total**); offline `uh eval` =
-  **22 scenarios / 106 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+- **Tests:** 209 unit + 62 end-to-end CLI + 6 property tests (**277 total**); offline `uh eval` =
+  **26 scenarios / 132 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
@@ -1118,6 +1198,7 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   dashboard warning); persistent user-level **Mind** graph (gap capture, capability sync,
   read-only context injection, tools/CLI/REPL/dashboard surfaces); **Attractor** (deterministic
   pull scoring, proposed edge review, Proposed Candidate promotion and Promote → Constructor plan);
+  **Lifecycle** (frozen sandboxed adopted tools, probation evidence, Adopt/Retire/Extend decisions);
   **Scout** (gap → Candidate +
   Sheet research with license gate, dry-run, schedule --print, status/doctor/dashboard surfaces);
   self-update and deterministic offline evals.

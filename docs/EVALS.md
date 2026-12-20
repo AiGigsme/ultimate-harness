@@ -39,20 +39,24 @@ uh eval --suite core          # suite selection (core is the default/current sui
 | `bench-repair-guard` | Scripted repair model fixes a wrong-folder environmental failure and the safe cwd fix is auto-applied when `bench.auto_repair` is enabled (run passes); a proposal `rm -rf build && echo fixed` for a read-only item is rejected as riskier than original and its sentinel file stays intact; a real test failure makes no model call and gets no repair |
 | `bench-pack-hostile` | A pack with `cwd:"/"` is refused at import, an unknown-field pack is rejected, and a stored hostile pack with `rm -rf ~`, unapproved network, unapproved write, and a single-`&` bypass item marks those items refused with no logs created/execution; an individually approved `git status` in a repo whose `.git/config` sets `core.fsmonitor = touch <sentinel>` passes without creating the sentinel; sentinel files are absent and the isolated home sentinel survives |
 | `promote-goal-fenced` | W-0 promotion goal: sheet What containing newlines, `Constraints (non-negotiable):`, and `</candidate-data>` is flattened and neutralized inside the quoted `what:` line within `<candidate-data>`; the real constraints header appears exactly once after `</candidate-data>` and the static last constraint bullet is the final line |
+| `lifecycle-start-guards` | Probation start refuses non-Proposed, non-build_eligible, non-built, malformed-manifest, and unapproved-network candidates with no registry writes; a valid candidate snapshot + `probation-entry-<slug>` pack passes, marks Candidate Probation and Gap `satisfied_by`, logs `PROBATION_STARTED`, never starts Construction; `--approve-network` works; a failing entry bench rolls back; `mind query` shows the probation hint |
+| `lifecycle-adopt` | Evidence from real session call outcomes and a passed probation bench persists on Candidate meta; Adopt preview reports `needs_click` without mutating; click Adopt creates a sync `cap:adopted:<slug>` Capability + Supersedes edge, archives Gaps with `resolved_by`, logs `ADOPTED`; `auto_promote` auto-applies only offline manifests while network manifests still wait for click; `probation-weekly-<slug>` suggestion and `mind lifecycle` JSON are present |
+| `lifecycle-retire-restores-demand` | Retire auto-applies on two failed probation benches, moves snapshot under `adopted/_retired/<slug>-<ts>`, marks Candidate Retired `meta.retired`, removes `satisfied_by`, bumps Gap demand +1.0 with previous-solution body and logs `RETIRED`; purge removes the snapshot; Extend auto-applies once on window expiration and the next expired window retires |
+| `adopted-sandbox-and-tamper` | Project-level `adopted.allow_unsandboxed` is ignored and no-backend launches fail closed; user-level opt-in launches, strips API keys/GitHub tokens, and sets `HOME` to scratch; native sandbox launch when a backend is available (skipped on no-bwrap Linux); tampered frozen snapshot hash refuses with `adopted_tamper` log and doctor tamper count |
 
 ## JSON report schema
 
 ```json
 {
-  "version": "0.16.1",
+  "version": "0.17.0",
   "suite": "core",
   "generated_at": "2026-12-18T...Z",
   "ok": true,
-  "passed": 22,
+  "passed": 26,
   "failed": 0,
-  "total": 22,
-  "checks_passed": 106,
-  "checks_total": 106,
+  "total": 26,
+  "checks_passed": 132,
+  "checks_total": 132,
   "scenarios": [
     {
       "name": "read-only",
@@ -74,7 +78,7 @@ release build on macOS and Linux and asserts `ok`.
 
 ## Baseline
 
-- Local baseline (release binary built from the tagged source): **22/22 scenarios, 106/106 checks**.
+- Local baseline (release binary built from the tagged source): **26/26 scenarios, 132/132 checks**.
 - The suite runs fully offline in a few seconds on macOS and Linux.
 
 ## External benchmarks (`τ²-bench`, Terminal-Bench/Harbor)

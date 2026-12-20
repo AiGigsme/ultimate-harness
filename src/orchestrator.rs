@@ -379,7 +379,7 @@ fn simple_complete(
         ..Default::default()
     });
     let provider = provider_for(route.api);
-    let body = provider
+    let mut body = provider
         .build_body(&provider::ModelRequest {
             model: &route.info.model,
             system,
@@ -391,6 +391,14 @@ fn simple_complete(
             stream: false,
         })
         .map_err(|e| format!("build model request: {e}"))?;
+    // Local Ollama thinking models may spend the whole max_tokens budget in
+    // hidden reasoning and return empty content for plan JSON; request no-think
+    // for these one-shot planning completions (same approach as scout).
+    if route.info.provider.trim().eq_ignore_ascii_case("ollama") {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("think".into(), serde_json::Value::Bool(false));
+        }
+    }
     let url = provider.endpoint_url(&route.info.base_url);
     let headers = provider.request_headers(route.api_key.as_deref());
     let timeout = Duration::from_secs(180);
@@ -695,7 +703,7 @@ pub fn generate_plan_with_extra(
     }
     let user =
         format!("Design a new project for this goal: {goal}\nReturn the strict JSON plan now.");
-    let comp = simple_complete(&route, &system, &[], &user, 1800)?;
+    let comp = simple_complete(&route, &system, &[], &user, 8192)?;
     let raw = parse_plan(&comp.text)?;
     let raw_name = if raw.project_name.trim().is_empty() {
         "uh-project"
@@ -1098,7 +1106,14 @@ fn verify_worktree_at(
     bench_cfg: &crate::config::BenchConfig,
 ) -> VerifyOutcome {
     use crate::bench::risk::effective_class;
-    let chain = resolve_verify_chain(plan, project_verify, wt);
+    let mut chain = resolve_verify_chain(plan, project_verify, wt);
+    // Origin plans append `uh adopted check-manifest .` to their verify chain,
+    // but the uh-tool.json manifest is normally created by a later task. Keep
+    // the manifest gate on the final task (task_index == plan.tasks.len()),
+    // not on intermediate tasks that cannot have the manifest yet.
+    if plan.origin.is_some() && task_index < plan.tasks.len() {
+        chain.retain(|s| s.command.trim() != "uh adopted check-manifest .");
+    }
     if chain.is_empty() {
         return VerifyOutcome::Skipped;
     }
@@ -3264,5 +3279,57 @@ mod verify_chain_tests {
             &crate::config::BenchConfig::default(),
         );
         assert!(matches!(skipped, VerifyOutcome::Skipped));
+    }
+
+    #[test]
+    fn origin_manifest_check_is_enforced_on_final_task_not_intermediate_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        let mut plan = verify_plan(vec![("ok", "echo ok")]);
+        plan.tasks = vec![PlanTask::default(), PlanTask::default()];
+        plan.origin = Some(PlanOrigin {
+            candidate_id: "n_cand".into(),
+            gap_ids: vec![],
+            pull: 1.0,
+            created_at: "2026-12-20T00:00:00Z".into(),
+        });
+        let mid = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-origin",
+            1,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        assert!(matches!(mid, VerifyOutcome::Passed { .. }));
+        let run_mid = load_run_at(&home, "job-construct-origin-t1").unwrap();
+        assert_eq!(
+            run_mid.items.len(),
+            1,
+            "intermediate task skips manifest check"
+        );
+        assert_eq!(run_mid.items[0].id, "ok");
+        let last = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-origin",
+            2,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        assert!(matches!(last, VerifyOutcome::Failed { .. }));
+        let run_last = load_run_at(&home, "job-construct-origin-t2").unwrap();
+        assert!(
+            run_last.items.iter().any(|i| i.id == "check-manifest"),
+            "final task enforces manifest check: {:?}",
+            run_last.items
+        );
     }
 }
