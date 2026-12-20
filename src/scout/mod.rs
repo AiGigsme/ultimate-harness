@@ -72,6 +72,7 @@ pub struct ScoutCandidateSummary {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScoutReport {
     pub run_id: String,
     pub dry_run: bool,
@@ -88,6 +89,15 @@ pub struct ScoutReport {
     pub duration_ms: u128,
     pub fallback_mode: bool,
     pub model_route: Option<String>,
+    pub queries_generated: usize,
+    pub hits_seen: usize,
+    pub filtered_low_relevance: usize,
+    pub filtered_quality_floor: usize,
+    pub filtered_duplicate: usize,
+    pub parse_errors: usize,
+    pub model_errors: usize,
+    pub fetches_used: usize,
+    pub model_calls_used: usize,
     pub candidates: Vec<ScoutCandidateSummary>,
 }
 
@@ -442,7 +452,8 @@ impl Runner {
         }
     }
 
-    fn log_parse_error(&self, phase: &str, e: &think::ScoutCallError) {
+    fn log_parse_error(&mut self, phase: &str, e: &think::ScoutCallError) {
+        self.report.parse_errors += 1;
         let raw = e.reply.as_deref().unwrap_or("");
         let head = truncate_chars(&mind::neutralize_for_prompt(raw), 200);
         self.log(json!({
@@ -528,6 +539,7 @@ impl Runner {
                     think::fallback_queries(gap_title)
                 }
                 Err(e) => {
+                    self.report.model_errors += 1;
                     self.log(json!({
                         "type": "scout_skip",
                         "reason": "model_error",
@@ -584,6 +596,7 @@ impl Runner {
                         return think::fallback_scores(gap_title, gap_body, hits);
                     }
                     Err(e) => {
+                        self.report.model_errors += 1;
                         self.log(json!({
                             "type": "scout_skip",
                             "reason": "model_error",
@@ -614,6 +627,7 @@ impl Runner {
             .unwrap_or_default();
         let mut seen_keys: HashSet<String> = HashSet::new();
         let mut hits: Vec<RawHit> = Vec::new();
+        self.report.queries_generated += queries.len();
         for q in queries {
             if self.check_time() || self.budget_hit() {
                 break;
@@ -635,6 +649,7 @@ impl Runner {
                 }
                 match sources::search_source(&source, q, limit, &self.net) {
                     Ok(found) => {
+                        self.report.hits_seen += found.len();
                         for h in found {
                             if hit_matches_capability(&h, &caps) {
                                 continue;
@@ -642,6 +657,8 @@ impl Runner {
                             let key = mind::candidate_key(&h.url);
                             if seen_keys.insert(key) {
                                 hits.push(h);
+                            } else {
+                                self.report.filtered_duplicate += 1;
                             }
                             if hits.len() >= 12 {
                                 break;
@@ -784,6 +801,7 @@ impl Runner {
                 None
             }
             Err(e) => {
+                self.report.model_errors += 1;
                 self.log(json!({
                     "type": "scout_skip",
                     "reason": "model_error",
@@ -1046,13 +1064,15 @@ impl Runner {
         let limit = (self.cfg.mind.scout.per_target_candidates * 2).clamp(3, 10);
         let hits = self.search_queries(&queries, &target_sources, limit);
         let scores = self.score_hits(&gap_node.title, &gap_node.body, &hits);
-        let mut scored: Vec<(RawHit, f64)> = hits
-            .into_iter()
-            .filter_map(|h| {
-                let rel = *scores.get(h.url.trim()).unwrap_or(&0.0);
-                if rel >= 0.35 { Some((h, rel)) } else { None }
-            })
-            .collect();
+        let mut scored: Vec<(RawHit, f64)> = Vec::new();
+        for h in hits {
+            let rel = *scores.get(h.url.trim()).unwrap_or(&0.0);
+            if rel >= 0.35 {
+                scored.push((h, rel));
+            } else {
+                self.report.filtered_low_relevance += 1;
+            }
+        }
         scored.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1128,11 +1148,14 @@ impl Runner {
                 && !self.net.is_exhausted("hn")
             {
                 if let Ok(hn_hits) = sources::search_source("hn", "mcp", limit, &self.net) {
+                    self.report.hits_seen += hn_hits.len();
                     let mut seen: HashSet<String> =
                         hits.iter().map(|h| mind::candidate_key(&h.url)).collect();
                     for h in hn_hits {
                         if seen.insert(mind::candidate_key(&h.url)) {
                             hits.push(h);
+                        } else {
+                            self.report.filtered_duplicate += 1;
                         }
                     }
                 }
@@ -1142,17 +1165,22 @@ impl Runner {
             let min_stars = self.cfg.mind.scout.explore_min_stars;
             // Exploration storage uses a quality floor, not relevance. A fresh
             // mind has no gap to score against, so relevance must not drop hits.
+            let mut dropped_quality = 0usize;
             hits.retain(|h| {
-                if h.archived || !license::within_18_months(&h.last_activity, now_secs) {
-                    return false;
-                }
                 let floor = if h.source.eq_ignore_ascii_case("hn") {
                     10
                 } else {
                     min_stars
                 };
-                h.stars >= floor
+                let keep = !h.archived
+                    && license::within_18_months(&h.last_activity, now_secs)
+                    && h.stars >= floor;
+                if !keep {
+                    dropped_quality += 1;
+                }
+                keep
             });
+            self.report.filtered_quality_floor += dropped_quality;
             hits.sort_by(|a, b| b.stars.cmp(&a.stars).then_with(|| a.url.cmp(&b.url)));
             hits.truncate(self.cfg.mind.scout.per_target_candidates.max(1));
             let scores = if gap_nodes.is_empty() {
@@ -1410,6 +1438,8 @@ pub fn run(opts: ScoutOptions) -> Result<ScoutReport, String> {
     runner.report.duration_ms = start.elapsed().as_millis();
     runner.report.budget_ended = runner.budget_ended.clone();
     runner.report.fallback_mode = runner.fallback_mode;
+    runner.report.fetches_used = runner.net.request_times().len();
+    runner.report.model_calls_used = runner.model_calls;
     let summary_value = serde_json::to_value(&runner.report).unwrap_or_else(|_| json!({}));
     runner.log(json!({
         "type": mind::events::SCOUT_RUN,
@@ -1424,6 +1454,53 @@ pub fn run(opts: ScoutOptions) -> Result<ScoutReport, String> {
         if opts.dry_run { "dry-run" } else { "complete" },
     );
     Ok(runner.report)
+}
+
+/// One-line explanation for a run that produced zero candidates (human output).
+pub fn zero_candidate_reason(report: &ScoutReport) -> Option<String> {
+    if !report.candidates.is_empty() {
+        return None;
+    }
+    let trace = format!("(see `uh trace {}`)", report.run_id);
+    if report.parse_errors > 0 {
+        return Some(format!(
+            "0 candidates: {} model replies failed to parse {trace}",
+            report.parse_errors
+        ));
+    }
+    if report.model_errors > 0 {
+        return Some(format!(
+            "0 candidates: {} model call(s) failed {trace}",
+            report.model_errors
+        ));
+    }
+    if let Some(budget) = &report.budget_ended {
+        return Some(format!("0 candidates: budget ended ({budget}) {trace}"));
+    }
+    if !report.sources_exhausted.is_empty() {
+        return Some(format!(
+            "0 candidates: sources exhausted ({}) {trace}",
+            report.sources_exhausted.join(", ")
+        ));
+    }
+    if report.filtered_quality_floor > 0 {
+        return Some(format!(
+            "0 candidates: {} hits below quality floor {trace}",
+            report.filtered_quality_floor
+        ));
+    }
+    if report.filtered_low_relevance > 0 {
+        return Some(format!(
+            "0 candidates: {} hits below relevance threshold {trace}",
+            report.filtered_low_relevance
+        ));
+    }
+    if report.hits_seen == 0 {
+        return Some(format!(
+            "0 candidates: no search hits from enabled sources {trace}"
+        ));
+    }
+    Some(format!("0 candidates: no candidates matched {trace}"))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

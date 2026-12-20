@@ -5454,3 +5454,54 @@ fn scout_explore_low_relevance_with_gaps_stores_without_edge() {
         "low-relevance explore hit must be stored without a gap edge: {shown}"
     );
 }
+
+#[test]
+fn scout_zero_candidates_reason_reports_parse_errors() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.run(&["gap", "need a quantum flux capacitor"]);
+    let fixture = scout_fixture_server();
+    let scout_envs = [
+        ("HARNESS_TEST_SCOUT_GITHUB_URL", fixture.as_str()),
+        ("HARNESS_TEST_SCOUT_RAW_URL", fixture.as_str()),
+    ];
+    let prose = "Sure! Here is my answer in plain prose instead of JSON.";
+    let (model_base, _model_rx) = scripted_server(vec![
+        model_content_response(prose),
+        model_content_response(prose),
+    ]);
+    write_scout_config(&env, &model_base, "");
+    let out = env.run_env(&["scout", "--dry-run", "--json"], &scout_envs);
+    assert!(
+        out.status.success(),
+        "scout dry-run failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["candidates_added"], 0, "{rep}");
+    assert!(rep["parse_errors"].as_u64().unwrap() > 0, "{rep}");
+    assert!(rep["hits_seen"].as_u64().unwrap() >= 1, "{rep}");
+    assert!(rep["queries_generated"].as_u64().unwrap() >= 1, "{rep}");
+    assert!(rep["model_calls_used"].as_u64().unwrap() >= 1, "{rep}");
+
+    let (model_base2, _model_rx2) = scripted_server(vec![
+        model_content_response(prose),
+        model_content_response(prose),
+    ]);
+    write_scout_config(&env, &model_base2, "");
+    let human = env.run_env(&["scout", "--dry-run"], &scout_envs);
+    assert!(
+        human.status.success(),
+        "scout human failed: {}{}",
+        stdout(&human),
+        stderr(&human)
+    );
+    let text = stdout(&human);
+    assert!(text.contains("parse_errors"), "{text}");
+    assert!(text.contains("0 candidates:"), "{text}");
+    assert!(text.contains("failed to parse"), "{text}");
+    assert!(text.contains("uh trace scout-"), "{text}");
+}

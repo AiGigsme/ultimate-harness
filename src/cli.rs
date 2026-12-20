@@ -3665,6 +3665,24 @@ fn cmd_scout(args: &[String]) -> i32 {
                                 report.duration_ms
                             ),
                         );
+                        ui::key_value("queries_generated", &report.queries_generated.to_string());
+                        ui::key_value("hits_seen", &report.hits_seen.to_string());
+                        ui::key_value(
+                            "filtered_low_relevance",
+                            &report.filtered_low_relevance.to_string(),
+                        );
+                        ui::key_value(
+                            "filtered_quality_floor",
+                            &report.filtered_quality_floor.to_string(),
+                        );
+                        ui::key_value("filtered_duplicate", &report.filtered_duplicate.to_string());
+                        ui::key_value("parse_errors", &report.parse_errors.to_string());
+                        ui::key_value("model_errors", &report.model_errors.to_string());
+                        ui::key_value("fetches_used", &report.fetches_used.to_string());
+                        ui::key_value("model_calls_used", &report.model_calls_used.to_string());
+                        if let Some(reason) = scout::zero_candidate_reason(&report) {
+                            println!("{reason}");
+                        }
                         ui::key_value("candidates", "");
                         for c in &report.candidates {
                             println!(
