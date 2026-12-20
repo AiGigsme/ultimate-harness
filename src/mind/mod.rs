@@ -1053,6 +1053,29 @@ pub fn mind_notes_block_at(
             neutralize_for_prompt(node.status.label()),
             eff
         );
+        if node.kind == NodeKind::Gap {
+            let mut best: Option<(&Node, f64)> = None;
+            for n in mind.all_nodes() {
+                if n.kind != NodeKind::Candidate || n.status != NodeStatus::Proposed {
+                    continue;
+                }
+                let addresses = mind.all_edges().iter().any(|e| {
+                    e.kind == EdgeKind::Addresses
+                        && ((e.from == n.id && e.to == node.id)
+                            || (e.to == n.id && e.from == node.id))
+                });
+                if addresses && best.as_ref().map(|b| n.pull > b.1).unwrap_or(true) {
+                    best = Some((n, n.pull));
+                }
+            }
+            if let Some((cand, pull)) = best {
+                line.push_str(&format!(
+                    " — candidate: {} (pull ≈{:.1}, proposed)",
+                    neutralize_for_prompt(&cap_single_line(cand.title.trim(), 120)),
+                    pull
+                ));
+            }
+        }
         if matches!(node.kind, NodeKind::Fact | NodeKind::Sheet) && !node.body.trim().is_empty() {
             line.push_str(&format!(
                 "\n  body: {}",
@@ -3150,5 +3173,118 @@ mod meta_tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].title, "Repo new");
         assert_eq!(candidates[0].meta["stars"], 42);
+    }
+}
+
+#[cfg(test)]
+mod attract_context_tests {
+    use super::*;
+    use crate::util::{iso_from_secs, unix_millis};
+
+    #[test]
+    fn notes_gap_line_includes_proposed_candidate_pull() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mind_dir = tmp.path().join("mind");
+        let mut m = Mind::load_at(&mind_dir).unwrap();
+        let now_secs = (unix_millis() / 1000) as u64;
+        let ts = iso_from_secs(now_secs);
+        let gap = Node {
+            id: String::new(),
+            kind: NodeKind::Gap,
+            key: Some("user:need-pdf".into()),
+            title: "Need PDF".into(),
+            body: "pdf".into(),
+            tags: vec![],
+            source: Source::default(),
+            status: NodeStatus::Active,
+            demand: 4.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: ts.clone(),
+            updated: ts.clone(),
+            last_reinforced: ts.clone(),
+            meta: serde_json::Map::new(),
+        };
+        let gap = m.upsert_node(gap).unwrap();
+        let root_canon = fs::canonicalize(tmp.path()).unwrap();
+        let project = Node {
+            id: String::new(),
+            kind: NodeKind::Project,
+            key: Some(format!("project:{}", root_canon.to_string_lossy())),
+            title: "project".into(),
+            body: String::new(),
+            tags: vec![],
+            source: Source::default(),
+            status: NodeStatus::Active,
+            demand: 0.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: ts.clone(),
+            updated: ts.clone(),
+            last_reinforced: ts.clone(),
+            meta: serde_json::Map::new(),
+        };
+        let project = m.upsert_node(project).unwrap();
+        let belongs = Edge {
+            id: String::new(),
+            from: gap.id.clone(),
+            to: project.id.clone(),
+            kind: EdgeKind::BelongsTo,
+            confidence: 1.0,
+            origin: EdgeOrigin::Observed,
+            status: EdgeStatus::Confirmed,
+            created: String::new(),
+            last_reinforced: String::new(),
+            meta: Default::default(),
+        };
+        let _ = m.upsert_edge(belongs).unwrap();
+        let cand = Node {
+            id: String::new(),
+            kind: NodeKind::Candidate,
+            key: Some("candidate:x".into()),
+            title: "acme/<mit-pdf>".into(),
+            body: "pdf".into(),
+            tags: vec![],
+            source: Source::default(),
+            status: NodeStatus::Proposed,
+            demand: 0.0,
+            pull: 4.2,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: ts.clone(),
+            updated: ts.clone(),
+            last_reinforced: ts,
+            meta: serde_json::Map::new(),
+        };
+        let cand = m.upsert_node(cand).unwrap();
+        let edge = Edge {
+            id: String::new(),
+            from: cand.id.clone(),
+            to: gap.id.clone(),
+            kind: EdgeKind::Addresses,
+            confidence: 0.8,
+            origin: EdgeOrigin::Observed,
+            status: EdgeStatus::Confirmed,
+            created: String::new(),
+            last_reinforced: String::new(),
+            meta: Default::default(),
+        };
+        let _ = m.upsert_edge(edge).unwrap();
+        let (block, _ids) = mind_notes_block_at(&mind_dir, tmp.path(), "project", 2500).unwrap();
+        assert!(block.contains("candidate:"), "{block}");
+        assert!(block.contains("pull ≈4.2, proposed"), "{block}");
+        assert!(
+            block.contains("‹mit-pdf›"),
+            "candidate name must be neutralized: {block}"
+        );
+        assert!(!block.contains("<mit-pdf>"), "{block}");
     }
 }

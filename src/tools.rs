@@ -1670,13 +1670,19 @@ fn handle_mind_query_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
     for n in nodes {
         let eff = crate::mind::effective_demand(n, now, 14.0);
         let title = crate::mind::neutralize_for_prompt(&truncate_chars(n.title.trim(), 160));
+        let pull_suffix = if n.kind == crate::mind::NodeKind::Candidate {
+            format!(", pull≈{:.1}", n.pull)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "- [{}:{}] {} (id {}, demand {:.2})\n",
+            "- [{}:{}] {} (id {}, demand {:.2}{})\n",
             crate::mind::neutralize_for_prompt(n.kind.label()),
             crate::mind::neutralize_for_prompt(n.status.label()),
             title,
             crate::mind::neutralize_for_prompt(&n.id),
-            eff
+            eff,
+            pull_suffix
         ));
         if let Some(k) = &n.key {
             out.push_str(&format!(
@@ -1692,9 +1698,14 @@ fn handle_mind_query_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
             ));
         }
         for (edge, other) in mind.neighbors_ranked(&n.id, 3) {
+            let edge_label = match edge.status {
+                crate::mind::EdgeStatus::Candidate => format!("{} (proposed)", edge.kind.label()),
+                crate::mind::EdgeStatus::Decayed => format!("{} (decayed)", edge.kind.label()),
+                crate::mind::EdgeStatus::Confirmed => edge.kind.label().to_string(),
+            };
             out.push_str(&format!(
                 "  └─ {} → [{}] {} ({})\n",
-                crate::mind::neutralize_for_prompt(edge.kind.label()),
+                crate::mind::neutralize_for_prompt(&edge_label),
                 crate::mind::neutralize_for_prompt(other.kind.label()),
                 crate::mind::neutralize_for_prompt(other.title.trim()),
                 crate::mind::neutralize_for_prompt(&other.id),
