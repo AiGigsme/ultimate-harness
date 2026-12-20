@@ -328,6 +328,33 @@ pub fn start_probation_at(
             dest.display()
         ));
     }
+    let expected_head = promo
+        .and_then(|o| o.get("verified_by"))
+        .and_then(|v| v.get("head_commit"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            promo
+                .and_then(|o| o.get("head_commit"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    if let Some(expected) = expected_head {
+        let current = crate::tasks::git(&dest, &["rev-parse", "HEAD"])
+            .map_err(|e| format!("cannot read destination HEAD: {e}"))?
+            .trim()
+            .to_string();
+        if current != expected {
+            return Err(format!(
+                "destination changed since it was verified (expected HEAD {expected}, got {current}); re-run `uh mind promotion verify {}`",
+                cand.id
+            ));
+        }
+    }
     let manifest = load_manifest(&dest)?;
     let slug = manifest.name.clone();
     if manifest.needs.network && !opts.approve_network {

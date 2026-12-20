@@ -2828,6 +2828,13 @@ fn run_constructor_job(
                     .unwrap_or_default();
                 pm.insert("status".into(), serde_json::json!(promo_status));
                 pm.insert("job_id".into(), serde_json::json!(job_id));
+                if promo_status == "built" {
+                    let head = tasks::git(&dest, &["rev-parse", "HEAD"])
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    pm.insert("head_commit".into(), serde_json::json!(head));
+                }
                 pm.insert("updated_at".into(), serde_json::json!(utc_now_iso()));
                 node.meta
                     .insert("promotion".into(), serde_json::Value::Object(pm));
@@ -3305,6 +3312,313 @@ pub fn promote_candidate(
         "plan": plan,
         "dest": dest_s,
         "promotion": promo,
+    }))
+}
+
+#[derive(Clone, Debug)]
+pub struct PromotionVerifyPlan {
+    pub candidate_id: String,
+    pub slug: String,
+    pub dest: PathBuf,
+    pub plan: Plan,
+    pub pack: crate::bench::BenchPack,
+    pub head_commit: String,
+    pub trusted: bool,
+    pub root_cfg: Config,
+    pub sandbox_mode: Option<SandboxMode>,
+}
+
+impl PromotionVerifyPlan {
+    pub fn item_classes(&self) -> Vec<(String, crate::bench::risk::RiskClass)> {
+        self.pack
+            .items
+            .iter()
+            .filter_map(|item| {
+                crate::bench::risk::effective_class(&item.command, item.risk.as_deref())
+                    .ok()
+                    .map(|class| (item.id.clone(), class))
+            })
+            .collect()
+    }
+}
+
+/// Prepare the Workbench pack `promotion-verify-<slug>` for an origin
+/// promotion from the candidate's metadata + stored origin plan + destination
+/// verify chain. Saves the pack; does not execute anything.
+pub fn prepare_promotion_verify(
+    root: &Path,
+    candidate_id: &str,
+    sandbox_mode: Option<SandboxMode>,
+) -> Result<PromotionVerifyPlan, String> {
+    use crate::mind::{Mind, NodeKind};
+    let home = harness_home();
+    let mind_dir = home.join("mind");
+    let mind = Mind::load_at(&mind_dir).map_err(|e| format!("mind: {e}"))?;
+    let cand = mind
+        .get(candidate_id)
+        .or_else(|| mind.find_by_key(NodeKind::Candidate, candidate_id))
+        .cloned()
+        .ok_or_else(|| format!("candidate not found: {candidate_id}"))?;
+    if cand.kind != NodeKind::Candidate {
+        return Err(format!("node {} is not a Candidate", cand.id));
+    }
+    let promo = cand
+        .meta
+        .get("promotion")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            format!(
+                "candidate {} has no meta.promotion (promote it first)",
+                cand.id
+            )
+        })?;
+    let dest_s = promo
+        .get("dest")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "meta.promotion.dest is missing".to_string())?;
+    let dest = PathBuf::from(dest_s);
+    if !dest.is_dir() {
+        return Err(format!(
+            "promotion destination does not exist: {}",
+            dest.display()
+        ));
+    }
+    let state = load_state();
+    let plan = state
+        .plan
+        .clone()
+        .ok_or_else(|| "no origin plan stored for promotion verification".to_string())?;
+    match &plan.origin {
+        Some(origin) if origin.candidate_id == cand.id => {}
+        Some(origin) => {
+            return Err(format!(
+                "stored plan origin is candidate {}, not {}",
+                origin.candidate_id, cand.id
+            ));
+        }
+        None => {
+            return Err(
+                "stored plan is not an origin plan; promotion verification requires an origin plan"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(pid) = promo
+        .get("plan_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if plan.id != pid {
+            return Err(format!(
+                "stored plan {} does not match promotion plan_id {pid}",
+                plan.id
+            ));
+        }
+    }
+    let head_commit = tasks::git(&dest, &["rev-parse", "HEAD"])
+        .map_err(|e| format!("destination has no git HEAD: {e}"))?
+        .trim()
+        .to_string();
+    if head_commit.is_empty() {
+        return Err("destination has no git HEAD".to_string());
+    }
+    let trusted = config::is_trusted(root);
+    let (root_cfg, _) = HarnessPaths::new(root)
+        .load_config()
+        .effective_for_trust(trusted);
+    let project_verify = load_project_verify(root, trusted)?;
+    let chain = resolve_verify_chain(&plan, project_verify.as_deref(), &dest);
+    if chain.is_empty() {
+        return Err("origin plan has no verify steps to run".to_string());
+    }
+    let title = if cand.title.trim().is_empty() {
+        plan.project_name.clone()
+    } else {
+        cand.title.clone()
+    };
+    let mut slug = crate::util::slugify(&title);
+    if slug.is_empty() {
+        slug = "tool".to_string();
+    }
+    let prefix = "promotion-verify-";
+    let budget = 48usize.saturating_sub(prefix.len());
+    if slug.len() > budget {
+        slug.truncate(budget);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        slug = "tool".to_string();
+    }
+    let pack_id = format!("{prefix}{slug}");
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, step) in chain.iter().enumerate() {
+        let mut id = crate::util::slugify(&step.name);
+        if id.is_empty() {
+            id = format!("step-{}", i + 1);
+        }
+        if id.len() > 48 {
+            id.truncate(48);
+            while id.ends_with('-') {
+                id.pop();
+            }
+        }
+        if !seen.insert(id.clone()) {
+            id = format!("{}-{}", id, i + 1);
+            if !seen.insert(id.clone()) {
+                id = format!("step-{}", i + 1);
+                seen.insert(id.clone());
+            }
+        }
+        items.push(crate::bench::BenchItem {
+            id,
+            title: step.name.clone(),
+            why: "Promotion verify chain step".to_string(),
+            cwd: dest.to_string_lossy().to_string(),
+            command: step.command.clone(),
+            risk: step.risk.clone(),
+            timeout_secs: 900,
+            expect: crate::bench::BenchExpect::default(),
+        });
+    }
+    let mut pack = crate::bench::BenchPack {
+        bench_version: 1,
+        id: pack_id,
+        title: format!("Promotion verify for {title}"),
+        source: "uh".to_string(),
+        items,
+    };
+    crate::bench::validate_pack_structure(&mut pack)?;
+    crate::bench::save_pack_at(&home, &pack)?;
+    Ok(PromotionVerifyPlan {
+        candidate_id: cand.id,
+        slug,
+        dest,
+        plan,
+        pack,
+        head_commit,
+        trusted,
+        root_cfg,
+        sandbox_mode,
+    })
+}
+
+/// Run the prepared promotion-verify pack through the normal bench runner with
+/// explicit approvals. All steps pass at destination HEAD -> promotion status
+/// becomes `built` with verified_by {run_id, head_commit, at, source:"verify"};
+/// otherwise status is unchanged and the result names the failing step.
+pub fn run_promotion_verify(
+    root: &Path,
+    prep: &PromotionVerifyPlan,
+    approvals: &crate::bench::run::Approvals,
+) -> Result<serde_json::Value, String> {
+    let sandbox =
+        ResolvedSandbox::resolve(&prep.root_cfg.sandbox, prep.sandbox_mode, None, &prep.dest)?;
+    let requested = prep.sandbox_mode.unwrap_or(prep.root_cfg.sandbox.mode);
+    let home = harness_home();
+    let mut bench_cfg = prep.root_cfg.bench.clone();
+    bench_cfg.enabled = true;
+    bench_cfg.auto_repair = false;
+    let mut opts = crate::bench::run::RunOptions::new(root, &bench_cfg, sandbox, requested);
+    opts.home = home.clone();
+    opts.user_home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from);
+    let handle = crate::bench::run::run_items(&prep.pack, &[], approvals, opts)?;
+    let run = handle.wait()?;
+    let all_pass = run.status == "passed" && run.items.iter().all(|i| i.status == "passed");
+    let failing = run.items.iter().find(|i| i.status != "passed");
+    let head_now = tasks::git(&prep.dest, &["rev-parse", "HEAD"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let head_unchanged = head_now == prep.head_commit;
+    let verified = all_pass && head_unchanged;
+    let now = utc_now_iso();
+    if verified {
+        let mind_dir = home.join("mind");
+        crate::mind::with_mind_lock(&mind_dir, |m| {
+            let mut node = m
+                .get(&prep.candidate_id)
+                .cloned()
+                .ok_or_else(|| format!("candidate disappeared: {}", prep.candidate_id))?;
+            let mut pm = node
+                .meta
+                .get("promotion")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            pm.insert("status".into(), serde_json::json!("built"));
+            pm.insert(
+                "verified_by".into(),
+                serde_json::json!({
+                    "run_id": run.id,
+                    "head_commit": prep.head_commit,
+                    "at": now,
+                    "source": "verify"
+                }),
+            );
+            pm.insert("head_commit".into(), serde_json::json!(prep.head_commit));
+            pm.insert("updated_at".into(), serde_json::json!(now));
+            node.meta
+                .insert("promotion".into(), serde_json::Value::Object(pm));
+            m.upsert_node(node)?;
+            Ok(())
+        })?;
+    }
+    let failing_step = if let Some(item) = failing {
+        Some(format!(
+            "verify step `{}` {} ({}): {}",
+            item.title,
+            item.status,
+            item.class
+                .map(|c| c.label().to_string())
+                .unwrap_or_else(|| "refused".to_string()),
+            item.reasons.join("; ")
+        ))
+    } else if !head_unchanged {
+        Some(format!(
+            "destination HEAD changed during verification (expected {}, got {head_now})",
+            prep.head_commit
+        ))
+    } else {
+        None
+    };
+    let tail = failing
+        .map(|item| {
+            let path = home
+                .join("bench/runs")
+                .join(&run.id)
+                .join(format!("{}.log", item.id));
+            read_tail_lines(&path, 30)
+        })
+        .unwrap_or_default();
+    let report = crate::bench::run::run_dir_at(&home, &run.id)
+        .ok()
+        .map(|dir| crate::bench::report::report_markdown(&run, &dir))
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "ok": verified,
+        "verified": verified,
+        "candidate_id": prep.candidate_id,
+        "slug": prep.slug,
+        "pack_id": prep.pack.id,
+        "run_id": run.id,
+        "run_status": run.status,
+        "head_commit": prep.head_commit,
+        "head_unchanged": head_unchanged,
+        "failing_step": failing_step,
+        "tail": tail,
+        "report": report,
+        "items": run.items.iter().map(|i| serde_json::json!({
+            "id": i.id, "title": i.title, "status": i.status, "class": i.class,
+            "exit_code": i.exit_code, "reasons": i.reasons
+        })).collect::<Vec<_>>()
     }))
 }
 

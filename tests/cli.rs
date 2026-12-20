@@ -7761,3 +7761,189 @@ fn x3_constructor_resume_reruns_only_failed_and_skipped_tasks_and_updates_promot
     let cand = mind.get("n_cand").unwrap();
     assert_eq!(cand.meta["promotion"]["status"], "built", "{:?}", cand.meta);
 }
+
+#[test]
+fn x4_promotion_verify_from_manual_fix_sets_built_and_head_drift_is_refused() {
+    let env = TestEnv::new();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.write(
+        ".harness/config.json",
+        &serde_json::json!({"version": 1, "sandbox": {"mode": "none"}, "bench": {"enabled": true}})
+            .to_string(),
+    );
+    fs::write(
+        env.home.join("config.json"),
+        serde_json::json!({"adopted": {"allow_unsandboxed": true}}).to_string(),
+    )
+    .unwrap();
+    let dest = env.root.join("manual-fixed");
+    fs::create_dir_all(&dest).unwrap();
+    let init_out = Command::new(bin())
+        .args(["init", "--quiet"])
+        .current_dir(&dest)
+        .env("HARNESS_HOME", &env.home)
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, stderr(&out));
+        stdout(&out)
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "t@example.test"]);
+    fs::write(dest.join("placeholder.txt"), "partial\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "partial base"]);
+    let unit_cmd = "python3 -c \"import os,sys; ok=os.path.exists('ok.txt'); print('STEP_OK' if ok else 'STEP_FAILED_OUTPUT'); sys.exit(0 if ok else 1)\"";
+    let plan = serde_json::json!({
+        "id": "plan-x4",
+        "project_name": "manual-fixed",
+        "goal": "manual fixed promotion",
+        "summary": "manual",
+        "stack": ["python"],
+        "tasks": [{"id": "p1", "title": "Build manually", "description": "build", "status": "failed", "note": "partial"}],
+        "model": "manual",
+        "created_at": "2026-12-20T00:00:00Z",
+        "origin": {"candidate_id": "n_x4", "gap_ids": [], "pull": 1.0, "created_at": "2026-12-20T00:00:00Z"},
+        "require_tests": true,
+        "sources": [],
+        "verify": [{"name": "unit", "command": unit_cmd}]
+    });
+    fs::write(
+        env.home.join("orchestrator.json"),
+        serde_json::json!({"plan": plan}).to_string(),
+    )
+    .unwrap();
+    let mind_dir = env.home.join("mind");
+    fs::create_dir_all(&mind_dir).unwrap();
+    fs::write(
+        mind_dir.join("nodes.jsonl"),
+        serde_json::json!({"op":"upsert","node":{"id":"n_x4","kind":"candidate","key":"test:n_x4","title":"pdfsink-rs","body":"built","source":{"origin":"scout"},"status":"proposed","demand":0.0,"pull":0.0,"occurrences":1,"sessions":[],"created":"2026-12-20T00:00:00Z","updated":"2026-12-20T00:00:00Z","last_reinforced":"2026-12-20T00:00:00Z","meta":{"build_eligible":true,"archived":false,"promotion":{"status":"partial","dest":dest.to_string_lossy(),"plan_id":"plan-x4","job_id":"construct-x4"}}}}).to_string()
+            + "\n",
+    )
+    .unwrap();
+    fs::write(mind_dir.join("edges.jsonl"), "").unwrap();
+    // First verify fails: partial stays partial, pack + failing step named.
+    let out = env.run(&["mind", "promotion", "verify", "n_x4", "--yes", "--json"]);
+    assert!(!out.status.success(), "verify must fail on unfixed repo");
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["pack_id"], "promotion-verify-pdfsink-rs", "{v}");
+    assert!(
+        v["failing_step"].as_str().unwrap_or("").contains("unit"),
+        "{v}"
+    );
+    assert!(
+        v["tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("STEP_FAILED_OUTPUT"),
+        "{v}"
+    );
+    assert!(
+        env.home
+            .join("bench/packs/promotion-verify-pdfsink-rs.json")
+            .is_file()
+    );
+    let m = harness::mind::Mind::load_at(&mind_dir).unwrap();
+    assert_eq!(
+        m.get("n_x4").unwrap().meta["promotion"]["status"],
+        "partial"
+    );
+    // Manually fix the destination (manifest + MCP server + test marker) and commit.
+    fs::write(dest.join("ok.txt"), "ok\n").unwrap();
+    fs::write(
+        dest.join("server.py"),
+        r#"import sys, json
+for line in sys.stdin:
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    if req.get("method") == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":req.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"x4","version":"1"}}}), flush=True)
+    elif req.get("method") == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":req.get("id"),"result":{"tools":[{"name":"echo","description":"e","inputSchema":{"type":"object"}}]}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dest.join("uh-tool.json"),
+        serde_json::json!({
+            "manifest_version": 1,
+            "name": "x4-tool",
+            "kind": "mcp_stdio",
+            "command": "python3",
+            "args": ["server.py"],
+            "needs": {"network": false},
+            "test_command": "true",
+            "description": "x4 fixture"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "manual fix"]);
+    let out = env.run(&["mind", "promotion", "verify", "n_x4", "--yes", "--json"]);
+    assert!(
+        out.status.success(),
+        "verify failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["verified"], true);
+    let verified_head = v["head_commit"].as_str().unwrap().to_string();
+    let run_id = v["run_id"].as_str().unwrap().to_string();
+    let m = harness::mind::Mind::load_at(&mind_dir).unwrap();
+    let promo = &m.get("n_x4").unwrap().meta["promotion"];
+    assert_eq!(promo["status"], "built");
+    assert_eq!(promo["verified_by"]["source"], "verify");
+    assert_eq!(promo["verified_by"]["run_id"], run_id.as_str());
+    assert_eq!(promo["verified_by"]["head_commit"], verified_head.as_str());
+    assert!(promo["verified_by"]["at"].as_str().is_some());
+    // Workbench Copy report for the promotion-verify run exists and names the pack/steps.
+    let rep = env.run(&["bench", "report", &run_id]);
+    assert!(rep.status.success(), "{}", stderr(&rep));
+    assert!(stdout(&rep).contains("promotion-verify-pdfsink-rs"));
+    // HEAD moved after verify: probation start refuses with re-verification message.
+    fs::write(dest.join("extra.txt"), "drift\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "drift after verify"]);
+    let out = env.run(&["adopted", "start", "n_x4", "--approve-entry", "--json"]);
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("destination changed since it was verified"),
+        "{text}"
+    );
+    // Restore the verified HEAD and probation can start from the verified build.
+    git(&["reset", "--hard", &verified_head]);
+    let out = env.run(&["adopted", "start", "n_x4", "--approve-entry", "--json"]);
+    assert!(
+        out.status.success(),
+        "probation start failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let m = harness::mind::Mind::load_at(&mind_dir).unwrap();
+    assert_eq!(
+        m.get("n_x4").unwrap().status,
+        harness::mind::NodeStatus::Probation
+    );
+    let out = env.run(&["adopted", "smoke", "x4-tool", "--json"]);
+    assert!(
+        out.status.success(),
+        "smoke failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+}

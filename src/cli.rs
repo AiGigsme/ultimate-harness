@@ -156,7 +156,7 @@ MEMORY & SKILLS
   recall [query]                  Search saved facts
   memory list|add|edit|forget|search|compact|sessions
   gap <text...> [--json]          Record a user gap in the persistent user-level Mind graph
-  mind [stats|lifecycle|list|show|query|gaps|candidates|proposals|confirm|reject|promote|link|archive|sync|compact] [--json]
+  mind [stats|lifecycle|list|show|query|gaps|candidates|proposals|confirm|reject|promote|promotion verify|link|archive|sync|compact] [--json]
                                   Inspect/manage the persistent Mind graph (gaps, capabilities, notes, candidates)
   scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json]
                                   Research top Mind Gaps into Candidates + Sheets (GET-only allowlisted HTTPS)
@@ -2149,7 +2149,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         return if p.flag("--help") { 0 } else { 2 };
     }
     let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract bench adopted constructor skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
-    let sub_hints = "stats lifecycle list show query gaps candidates proposals confirm reject promote link archive sync compact import run report history stop resume check-manifest smoke start decide adopt retire purge --item --approve-safe --approve-item --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
+    let sub_hints = "stats lifecycle list show query gaps candidates proposals confirm reject promote promotion verify link archive sync compact import run report history stop resume check-manifest smoke start decide adopt retire purge --item --approve-safe --approve-item --approve-network --approve-writes --approve-repair --dry-run --json --workspace";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"{sub_hints}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -2893,6 +2893,17 @@ fn cmd_mind_lifecycle(home: &std::path::Path, json_out: bool) -> i32 {
     0
 }
 
+fn promotion_prompt_yes(question: &str) -> bool {
+    use std::io::Write;
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 fn cmd_mind(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -2904,6 +2915,8 @@ fn cmd_mind(args: &[String]) -> i32 {
             ("--eligible", ""),
             ("--proposed", ""),
             ("--force", ""),
+            ("--yes", "-y"),
+            ("--approve-all", ""),
         ],
         &[
             ("--workspace", "-C"),
@@ -2912,6 +2925,8 @@ fn cmd_mind(args: &[String]) -> i32 {
             ("--confidence", ""),
             ("--gap", ""),
             ("--dest", ""),
+            ("--sandbox", ""),
+            ("--approve-item", ""),
         ],
     ) {
         Ok(p) => p,
@@ -2922,7 +2937,7 @@ fn cmd_mind(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh mind [stats|lifecycle|list|show|query|gaps|candidates|proposals|confirm|reject|promote|link|archive|sync|compact] [options]\n\n\
+            "USAGE: uh mind [stats|lifecycle|list|show|query|gaps|candidates|proposals|confirm|reject|promote|promotion verify <candidate-id>|link|archive|sync|compact] [options]\n\n\
 Inspect and manage the persistent user-level Mind graph (~/.ultimate-harness/mind, HARNESS_HOME overrides). Reads are always allowed; --read-only denies mutations (link/archive/sync/compact).\n\n\
 SUBCOMMANDS:\n  stats                         Graph counts, top gaps, skipped lines, last capability sync\n  lifecycle                     Lifecycle funnel + adopted tool status/evidence/decisions\n  list [--kind K] [--limit N] [--all]\n                                List nodes (archived hidden unless --all)\n  show <id|key>                 Show one node and its edges/neighbors\n  query <terms...> [--kind K] [--limit N]\n                                Lexical search over Mind nodes\n  gaps [--limit N] [--all]      Top gaps by decayed effective demand for this project (or all)\n  candidates [--eligible] [--gap ID] [--limit N]\n                                List Candidate nodes sorted by relevance-to-gap then stars\n  proposals [--kind K]\n                                List Candidate-status edges (highest score first)\n  confirm <edge-id>             Confirm a proposed edge (User/Confirmed)\n  reject <edge-id>              Reject a proposed edge (Decayed, meta.rejected=true)\n  promote <candidate-id> [--dest PATH] [--force]\n                                Turn Proposed Candidate into stored Constructor plan (does not start Construction)\n  link <from> <to> <kind> [--confidence F]\n                                Add an edge (belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)\n  archive <id|key>              Archive a node (hidden from search/injection)\n  sync                          Sync built-in/custom/MCP tools and skills into Mind capabilities\n  compact                       Rewrite op logs to snapshots without losing state\n\n\
 OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidence F, --all, --eligible, --gap ID, --dest PATH, --force"
@@ -3421,6 +3436,98 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                         ));
                     }
                     0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "promotion" => {
+            if read_only {
+                return deny_ro("mind promotion verify");
+            }
+            if rest.first().map(|s| s.as_str()) != Some("verify") {
+                ui::err(
+                    "usage: uh mind promotion verify <candidate-id> [--yes|--approve-item ID] [--sandbox MODE] [--json]",
+                );
+                return 2;
+            }
+            let Some(target) = rest.get(1) else {
+                ui::err(
+                    "usage: uh mind promotion verify <candidate-id> [--yes|--approve-item ID] [--sandbox MODE] [--json]",
+                );
+                return 2;
+            };
+            let sandbox_mode = match p.value("--sandbox") {
+                Some(raw) => match SandboxMode::parse(raw) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        ui::err(&e);
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            let prep =
+                match crate::orchestrator::prepare_promotion_verify(&root, target, sandbox_mode) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                };
+            let auto_all = p.flag("--yes") || p.flag("--approve-all");
+            let approve_one = p.value("--approve-item");
+            let mut approvals: crate::bench::run::Approvals = std::collections::BTreeMap::new();
+            for item in &prep.pack.items {
+                let Ok(class) =
+                    crate::bench::risk::effective_class(&item.command, item.risk.as_deref())
+                else {
+                    continue;
+                };
+                let approved = auto_all
+                    || approve_one == Some(item.id.as_str())
+                    || promotion_prompt_yes(&format!(
+                        "Approve {} verify step `{}`?\n  cwd: {}\n  command: {}",
+                        class.label(),
+                        item.title,
+                        item.cwd,
+                        item.command
+                    ));
+                if approved {
+                    approvals.insert(item.id.clone(), vec![class]);
+                }
+            }
+            match crate::orchestrator::run_promotion_verify(&root, &prep, &approvals) {
+                Ok(res) => {
+                    let ok = res["ok"].as_bool().unwrap_or(false);
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if ok {
+                        ui::ok(&format!(
+                            "Promotion verified: {} built at HEAD {} (pack {}, run {})",
+                            res["candidate_id"].as_str().unwrap_or(target),
+                            res["head_commit"].as_str().unwrap_or(""),
+                            res["pack_id"].as_str().unwrap_or(""),
+                            res["run_id"].as_str().unwrap_or("")
+                        ));
+                    } else {
+                        ui::err(&format!(
+                            "Promotion verification failed (run {}): {}",
+                            res["run_id"].as_str().unwrap_or(""),
+                            res["failing_step"]
+                                .as_str()
+                                .unwrap_or("verification did not pass")
+                        ));
+                        if !res["tail"].as_str().unwrap_or("").is_empty() {
+                            println!("{}", res["tail"].as_str().unwrap_or(""));
+                        }
+                    }
+                    if ok { 0 } else { 1 }
                 }
                 Err(e) => {
                     ui::err(&e);

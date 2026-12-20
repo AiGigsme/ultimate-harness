@@ -1810,6 +1810,40 @@ fn api(
                 Err(e) => json_err(e),
             }
         }
+        ("POST", "/api/mind/promotion/verify") => {
+            let candidate_id = parsed
+                .get("candidate_id")
+                .or_else(|| parsed.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if candidate_id.is_empty() {
+                return json_err("candidate_id is required");
+            }
+            let sandbox_mode = match parsed.get("sandbox").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => match crate::sandbox::SandboxMode::parse(s) {
+                    Ok(m) => Some(m),
+                    Err(e) => return json_err(e),
+                },
+                _ => None,
+            };
+            let prep = match crate::orchestrator::prepare_promotion_verify(
+                &ctx.paths.root,
+                candidate_id,
+                sandbox_mode,
+            ) {
+                Ok(p) => p,
+                Err(e) => return json_err(e),
+            };
+            let mut approvals: crate::bench::run::Approvals = std::collections::BTreeMap::new();
+            for (id, class) in prep.item_classes() {
+                approvals.insert(id, vec![class]);
+            }
+            match crate::orchestrator::run_promotion_verify(&ctx.paths.root, &prep, &approvals) {
+                Ok(res) => json_ok(res),
+                Err(e) => json_err(e),
+            }
+        }
         ("POST", "/api/attract/dry-run") | ("POST", "/api/attract/run") => {
             let dry_run = path.ends_with("/dry-run");
             let mut st = ctx.attract.lock().unwrap_or_else(|e| e.into_inner());
@@ -2754,7 +2788,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
  <div class="card"><h3>Build model</h3><div id="constructRoute" class="muted">Loading…</div><p class="muted" id="constructDestNote"></p></div>
 </div><div class="sp"></div>
 <div class="card"><h3>Destination &amp; execution</h3>
- <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><select id="constructSandbox" title="Constructor sandbox mode"><option value="">sandbox: auto</option><option value="none">sandbox: none</option><option value="sandbox-exec">sandbox-exec</option><option value="bwrap">bwrap</option><option value="docker">docker</option></select><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" id="constructResumeBtn" onclick="resumeConstructor()">Resume failed tasks</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
+ <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><select id="constructSandbox" title="Constructor sandbox mode"><option value="">sandbox: auto</option><option value="none">sandbox: none</option><option value="sandbox-exec">sandbox-exec</option><option value="bwrap">bwrap</option><option value="docker">docker</option></select><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" id="constructResumeBtn" onclick="resumeConstructor()">Resume failed tasks</button><button class="btn" id="constructVerifyPromotionBtn" onclick="verifyPromotionFromDashboard()">Verify promotion</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
  <div class="sp"></div><div class="row"><label class="switchrow" style="margin:0"><input type="checkbox" id="constructRequireTests" checked> Require tests before merging (task 1 may set up the project unverified; uncheck to merge unverified)</label><label class="muted">worker max steps <input id="constructWorkerMaxSteps" type="number" min="5" max="100" value="30" style="width:70px"></label></div>
  <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes <b>and passes the detected test command</b> (in the sandboxed worktree), retries no-change/failed/test-failing tasks with manager feedback, and merges verified work before moving on. With Require tests on, task 1 may merge unverified to set up the project, then task 2 requires a real test command or the job stops <code>needs_tests</code>. Conflicts or failed verification after retry keep their worktree for review.</p>
  <div id="constructStatus" class="muted"></div><div class="sp"></div><div id="constructTasks"></div><div class="sp"></div><pre id="constructLog" style="max-height:260px">No job yet.</pre>
@@ -3127,6 +3161,16 @@ async function resumeConstructor(){
   el('constructStatus').textContent='Resuming job '+job.id+' on current destination HEAD…';
   try{const r=await api('/api/constructor/resume',{method:'POST',body:{job_id:job.id}});toast('Resume finished: '+((r.job||{}).status||''));await loadOrchestrator()}
   catch(e){toast('Resume failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}
+}
+async function verifyPromotionFromDashboard(){
+  const plan=orchData&&orchData.state&&orchData.state.plan;
+  const cid=plan&&plan.origin&&plan.origin.candidate_id;
+  if(!cid){toast('No origin promotion plan to verify');return}
+  if(!confirm('Generate and run Workbench pack promotion-verify-* at destination HEAD for candidate '+cid+'? All steps must pass to mark it built.'))return;
+  const btn=el('constructVerifyPromotionBtn');if(btn)btn.disabled=true;
+  el('constructStatus').textContent='Running promotion verification pack…';
+  try{const r=await api('/api/mind/promotion/verify',{method:'POST',body:{candidate_id:cid}});toast('Promotion verify '+(r.ok?'passed — marked built':'failed')+' (run '+(r.run_id||'')+')');await loadOrchestrator();await loadMind()}
+  catch(e){toast('Promotion verify failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}
 }
 // ---------------- PC Mind Map canvas ----------------
 let mapData=null,mapSelected=new Set(),mapNodes=[],mapEdges=[],mapDimmed={},mapSelNode=null,mapRotX=-0.35,mapRotY=0.4,mapZoom=1,mapTargetZoom=1,mapDrag=false,mapLastX=0,mapLastY=0,mapMoved=0,mapHover=null,mapLoopStarted=false,mapW=900,mapH=640;
