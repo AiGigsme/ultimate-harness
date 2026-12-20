@@ -4,6 +4,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -68,7 +70,14 @@ impl CmdOutput {
     }
 }
 
-fn drain<R: Read + Send + 'static>(reader: R, echo: bool, to_stderr: bool) -> JoinHandle<String> {
+type OutputCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+fn drain<R: Read + Send + 'static>(
+    reader: R,
+    echo: bool,
+    to_stderr: bool,
+    on_chunk: Option<OutputCallback>,
+) -> JoinHandle<String> {
     thread::spawn(move || {
         let mut buf = BufReader::new(reader);
         let mut line = Vec::new();
@@ -78,6 +87,9 @@ fn drain<R: Read + Send + 'static>(reader: R, echo: bool, to_stderr: bool) -> Jo
             match buf.read_until(b'\n', &mut line) {
                 Ok(0) => break,
                 Ok(_) => {
+                    if let Some(cb) = &on_chunk {
+                        cb(&line);
+                    }
                     let s = String::from_utf8_lossy(&line);
                     if echo {
                         if to_stderr {
@@ -158,6 +170,34 @@ pub fn run_shell_sandboxed(
     envs: &[(&str, &str)],
     sandbox: &crate::sandbox::ResolvedSandbox,
 ) -> CmdOutput {
+    run_shell_sandboxed_streaming(
+        root,
+        command,
+        timeout_secs,
+        echo,
+        stdin_data,
+        envs,
+        sandbox,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Streaming/controllable variant of [`run_shell_sandboxed`]: `on_chunk`
+/// receives stdout and stderr bytes as lines arrive, and setting `stop`
+/// kills the child process group (result carries no exit code).
+pub fn run_shell_sandboxed_streaming(
+    root: &Path,
+    command: &str,
+    timeout_secs: u64,
+    echo: bool,
+    stdin_data: Option<&str>,
+    envs: &[(&str, &str)],
+    sandbox: &crate::sandbox::ResolvedSandbox,
+    on_chunk: Option<OutputCallback>,
+    stop: Option<Arc<AtomicBool>>,
+) -> CmdOutput {
     let start = Instant::now();
     let env_pairs: Vec<(String, String)> = envs
         .iter()
@@ -216,8 +256,11 @@ pub fn run_shell_sandboxed(
             let _ = stdin.write_all(data.as_bytes());
         }
     }
-    let out_handle = child.stdout.take().map(|r| drain(r, echo, false));
-    let err_handle = child.stderr.take().map(|r| drain(r, echo, true));
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|r| drain(r, echo, false, on_chunk.clone()));
+    let err_handle = child.stderr.take().map(|r| drain(r, echo, true, on_chunk));
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let mut timed_out = false;
@@ -229,6 +272,15 @@ pub fn run_shell_sandboxed(
                 break;
             }
             Ok(None) => {
+                if stop
+                    .as_ref()
+                    .map(|s| s.load(Ordering::Relaxed))
+                    .unwrap_or(false)
+                {
+                    kill_group(&mut child);
+                    let _ = child.wait();
+                    break;
+                }
                 if start.elapsed() >= timeout {
                     timed_out = true;
                     kill_group(&mut child);

@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod risk;
+pub mod run;
 
 use crate::config::BenchConfig;
 use crate::util::{harness_home, write_atomic};
