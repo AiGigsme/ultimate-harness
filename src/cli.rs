@@ -2679,7 +2679,7 @@ fn print_mind_nodes(nodes: &[&mind::Node], query: &str) {
     }
     let now = unix_millis();
     for n in nodes {
-        let eff = mind::effective_demand(n, now);
+        let eff = mind::effective_demand(n, now, 14.0);
         println!(
             "- [{}:{}] {} (id {}, demand {:.2})",
             n.kind.label(),
@@ -2734,7 +2734,7 @@ fn record_gap_text(
         origin: mind::Origin::User,
     };
     let node = mind::record_gap(signal, root, session)?;
-    let eff = mind::effective_demand(&node, unix_millis());
+    let eff = mind::effective_demand(&node, unix_millis(), 14.0);
     Ok((node, eff))
 }
 
@@ -2995,7 +2995,7 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                                 &format!(
                                     "{:.2} (effective {:.2}), occurrences {}",
                                     node.demand,
-                                    mind::effective_demand(&node, unix_millis()),
+                                    mind::effective_demand(&node, unix_millis(), 14.0),
                                     node.occurrences
                                 ),
                             );

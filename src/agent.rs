@@ -1394,7 +1394,7 @@ impl AgentSession {
     }
 
     fn log_mind_gap_node(&mut self, node: &crate::mind::Node, demand_delta: f64) {
-        let effective = crate::mind::effective_demand(node, crate::util::unix_millis());
+        let effective = crate::mind::effective_demand(node, crate::util::unix_millis(), 14.0);
         self.log_internal(json!({
             "type": crate::mind::events::MIND_GAP,
             "key": node.key,

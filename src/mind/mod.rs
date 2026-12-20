@@ -660,6 +660,16 @@ impl Mind {
     }
 
     pub fn search(&self, query: &str, kind: Option<NodeKind>, limit: usize) -> Vec<&Node> {
+        self.search_with_half_life(query, kind, limit, 14.0)
+    }
+
+    pub fn search_with_half_life(
+        &self,
+        query: &str,
+        kind: Option<NodeKind>,
+        limit: usize,
+        half_life_days: f64,
+    ) -> Vec<&Node> {
         let now = unix_millis();
         let q_lower = query.trim().to_ascii_lowercase();
         let q_tokens: HashSet<String> = tokenize(&q_lower).into_iter().collect();
@@ -673,7 +683,7 @@ impl Mind {
                     continue;
                 }
             }
-            let eff = effective_demand(n, now);
+            let eff = effective_demand(n, now, half_life_days);
             if q_lower.is_empty() {
                 scored.push((0.0, eff, n.updated.clone(), n));
                 continue;
@@ -844,6 +854,16 @@ impl Mind {
         limit: usize,
         now_ms: u128,
     ) -> Vec<GapInfo> {
+        self.top_gaps_with_half_life(project_root, limit, now_ms, 14.0)
+    }
+
+    pub fn top_gaps_with_half_life(
+        &self,
+        project_root: Option<&Path>,
+        limit: usize,
+        now_ms: u128,
+        half_life_days: f64,
+    ) -> Vec<GapInfo> {
         let project_key = project_root.map(|p| {
             let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
             format!("project:{}", canon.to_string_lossy())
@@ -874,7 +894,7 @@ impl Mind {
                     title: n.title.clone(),
                     key: n.key.clone(),
                     demand: n.demand,
-                    effective_demand: effective_demand(n, now_ms),
+                    effective_demand: effective_demand(n, now_ms, half_life_days),
                     occurrences: n.occurrences,
                     sessions: n.sessions.len(),
                     project: project.map(|p| p.title),
@@ -951,7 +971,7 @@ pub fn mind_notes_block_at(
     let now = unix_millis();
     let mut selected: Vec<&Node> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for info in mind.top_gaps(Some(project_root), 5, now) {
+    for info in mind.top_gaps_with_half_life(Some(project_root), 5, now, 14.0) {
         if let Some(node) = mind.get(&info.id) {
             if node.status != NodeStatus::Archived && seen.insert(node.id.clone()) {
                 selected.push(node);
@@ -1000,7 +1020,7 @@ pub fn mind_notes_block_at(
     let mut body = String::new();
     let mut included_ids: Vec<String> = Vec::new();
     for node in selected {
-        let eff = effective_demand(node, now);
+        let eff = effective_demand(node, now, 14.0);
         let mut line = format!(
             "- [{}] {} (id: {}; status: {}; demand: {:.2})",
             neutralize_for_prompt(node.kind.label()),
@@ -1860,13 +1880,18 @@ pub fn observe_failure_at(
 
 /// Raw accumulated demand decayed with a 14-day half-life, computed at read
 /// time and never stored.
-pub fn effective_demand(node: &Node, now_ms: u128) -> f64 {
+pub fn effective_demand(node: &Node, now_ms: u128, half_life_days: f64) -> f64 {
     let last_secs = parse_iso_secs(&node.last_reinforced)
         .unwrap_or_else(|| parse_iso_secs(&node.updated).unwrap_or((now_ms / 1000) as u64))
         as u128;
     let last_ms = last_secs.saturating_mul(1000);
     let days = now_ms.saturating_sub(last_ms) as f64 / 86_400_000.0;
-    node.demand * 0.5_f64.powf(days / 14.0)
+    let half_life = if half_life_days.is_finite() && half_life_days > 0.0 {
+        half_life_days
+    } else {
+        14.0
+    };
+    node.demand * 0.5_f64.powf(days / half_life)
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -2197,11 +2222,12 @@ mod tests {
         n.demand = 8.0;
         n.last_reinforced = "2026-01-01T00:00:00Z".into();
         let start = parse_iso_secs(&n.last_reinforced).unwrap() as u128 * 1000;
-        assert!((effective_demand(&n, start) - 8.0).abs() < 1e-9);
+        assert!((effective_demand(&n, start, 14.0) - 8.0).abs() < 1e-9);
         let in_14 = start + 14 * 86_400_000;
-        assert!((effective_demand(&n, in_14) - 4.0).abs() < 1e-9);
+        assert!((effective_demand(&n, in_14, 14.0) - 4.0).abs() < 1e-9);
         let in_28 = start + 28 * 86_400_000;
-        assert!((effective_demand(&n, in_28) - 2.0).abs() < 1e-9);
+        assert!((effective_demand(&n, in_28, 14.0) - 2.0).abs() < 1e-9);
+        assert!((effective_demand(&n, in_14, 7.0) - 2.0).abs() < 1e-9);
     }
 
     #[test]

@@ -130,9 +130,6 @@ impl MindConfig {
     /// Names of reserved flags that are enabled (for "reserved" warnings).
     pub fn reserved_enabled(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        if self.attractor.enabled {
-            out.push("attractor.enabled");
-        }
         if self.promotion.auto_promote {
             out.push("promotion.auto_promote");
         }
@@ -200,6 +197,12 @@ pub struct AttractorConfig {
     pub enabled: bool,
     pub threshold: f64,
     pub half_life_days: f64,
+    pub proposed_edge_weight: f64,
+    pub demote_ratio: f64,
+    pub decay_days: u32,
+    pub max_proposals: usize,
+    pub max_model_calls: usize,
+    pub max_degree: usize,
 }
 
 impl Default for AttractorConfig {
@@ -208,6 +211,12 @@ impl Default for AttractorConfig {
             enabled: false,
             threshold: 3.0,
             half_life_days: 14.0,
+            proposed_edge_weight: 0.5,
+            demote_ratio: 0.7,
+            decay_days: 30,
+            max_proposals: 50,
+            max_model_calls: 20,
+            max_degree: 12,
         }
     }
 }
@@ -415,6 +424,21 @@ impl Config {
         self.mind.scout.timeout_secs = self.mind.scout.timeout_secs.clamp(1, 300);
         self.mind.scout.min_delay_ms = self.mind.scout.min_delay_ms.min(60_000);
         self.mind.scout.max_tokens = self.mind.scout.max_tokens.clamp(512, 16_384);
+        if !self.mind.attractor.half_life_days.is_finite() {
+            self.mind.attractor.half_life_days = 14.0;
+        }
+        self.mind.attractor.half_life_days = self.mind.attractor.half_life_days.clamp(1.0, 365.0);
+        if !self.mind.attractor.threshold.is_finite() {
+            self.mind.attractor.threshold = 3.0;
+        }
+        self.mind.attractor.threshold = self.mind.attractor.threshold.clamp(0.0, 100.0);
+        self.mind.attractor.proposed_edge_weight =
+            self.mind.attractor.proposed_edge_weight.clamp(0.0, 1.0);
+        self.mind.attractor.demote_ratio = self.mind.attractor.demote_ratio.clamp(0.0, 1.0);
+        self.mind.attractor.decay_days = self.mind.attractor.decay_days.min(3650);
+        self.mind.attractor.max_proposals = self.mind.attractor.max_proposals.clamp(1, 1000);
+        self.mind.attractor.max_model_calls = self.mind.attractor.max_model_calls.min(1000);
+        self.mind.attractor.max_degree = self.mind.attractor.max_degree.clamp(1, 1000);
         self.constructor.worker_max_steps = self.constructor.worker_max_steps.clamp(5, 100);
         self
     }
@@ -903,6 +927,12 @@ mod mind_config_tests {
         assert!(!m.attractor.enabled);
         assert!((m.attractor.threshold - 3.0).abs() < 1e-9);
         assert!((m.attractor.half_life_days - 14.0).abs() < 1e-9);
+        assert!((m.attractor.proposed_edge_weight - 0.5).abs() < 1e-9);
+        assert!((m.attractor.demote_ratio - 0.7).abs() < 1e-9);
+        assert_eq!(m.attractor.decay_days, 30);
+        assert_eq!(m.attractor.max_proposals, 50);
+        assert_eq!(m.attractor.max_model_calls, 20);
+        assert_eq!(m.attractor.max_degree, 12);
         assert!(!m.promotion.auto_promote);
         assert_eq!(m.promotion.probation_sessions, 10);
         assert!(m.reserved_enabled().is_empty());
@@ -918,6 +948,12 @@ mod mind_config_tests {
                 enabled: true,
                 threshold: 4.5,
                 half_life_days: 7.0,
+                proposed_edge_weight: 0.25,
+                demote_ratio: 0.5,
+                decay_days: 14,
+                max_proposals: 10,
+                max_model_calls: 5,
+                max_degree: 4,
             },
             promotion: PromotionConfig {
                 auto_promote: true,
@@ -932,7 +968,7 @@ mod mind_config_tests {
         let text = serde_json::to_string_pretty(&cfg).unwrap();
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(back.mind, reserved);
-        assert_eq!(back.mind.reserved_enabled().len(), 2);
+        assert_eq!(back.mind.reserved_enabled(), vec!["promotion.auto_promote"]);
         let (effective, warnings) = cfg.clone().effective_for_trust(false);
         assert_eq!(effective.mind, MindConfig::default());
         assert!(warnings.iter().any(|w| w.contains("mind")));

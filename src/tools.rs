@@ -1668,7 +1668,7 @@ fn handle_mind_query_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
         format!("Mind query `{safe_query}` ({} result(s)):\n", nodes.len())
     };
     for n in nodes {
-        let eff = crate::mind::effective_demand(n, now);
+        let eff = crate::mind::effective_demand(n, now, 14.0);
         let title = crate::mind::neutralize_for_prompt(&truncate_chars(n.title.trim(), 160));
         out.push_str(&format!(
             "- [{}:{}] {} (id {}, demand {:.2})\n",
@@ -1758,7 +1758,7 @@ fn handle_report_gap_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
     };
     match crate::mind::record_gap_at(dir, signal, ctx.root(), Some(&ctx.session_id)) {
         Ok(node) => {
-            let effective = crate::mind::effective_demand(&node, crate::util::unix_millis());
+            let effective = crate::mind::effective_demand(&node, crate::util::unix_millis(), 14.0);
             let _ = memory::log_event(
                 &ctx.paths,
                 &ctx.session_id,
