@@ -973,7 +973,7 @@ fn ensure_dependency_git_exclude(root: &Path) {
     let _ = fs::write(&path, text);
 }
 
-fn run_dependency_install(
+pub fn run_dependency_install(
     state: &Arc<Mutex<ControlState>>,
     dest: &Path,
     root_cfg: &Config,
@@ -989,8 +989,20 @@ fn run_dependency_install(
         return Some(msg);
     }
     let policy = root_cfg.sandbox.clone();
-    let sandbox = ResolvedSandbox::resolve(&policy, sandbox_mode, Some(true), dest)
-        .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
+    let requested = sandbox_mode.unwrap_or(policy.mode);
+    let sandbox = match ResolvedSandbox::resolve(&policy, sandbox_mode, Some(true), dest) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("Dependency install skipped: sandbox could not be resolved ({e})");
+            log_job(state, msg.clone());
+            return Some(msg);
+        }
+    };
+    if let Err(e) = crate::tools::unattended_unsandboxed_error(requested, sandbox.backend) {
+        let msg = format!("Dependency install skipped: {e}");
+        log_job(state, msg.clone());
+        return Some(msg);
+    }
     log_job(
         state,
         format!(
@@ -2144,6 +2156,48 @@ mod constructor_path_tests {
         .unwrap();
         let cmd = detect_install_command(tmp4.path()).unwrap();
         assert!(cmd.contains("python3 -m venv .venv"), "{cmd}");
+    }
+
+    #[test]
+    fn dependency_install_fails_closed_on_resolve_error_and_auto_none_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().canonicalize().unwrap();
+        fs::write(dest.join("package.json"), "{\"name\":\"x\"}").unwrap();
+        let state = Arc::new(Mutex::new(ControlState {
+            constructor: Some(ConstructorJob {
+                id: "job-h2".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let cfg = Config::default();
+        let unavailable = [
+            SandboxMode::SandboxExec,
+            SandboxMode::Bwrap,
+            SandboxMode::Docker,
+        ]
+        .into_iter()
+        .find(|m| !crate::sandbox::backend_available(*m));
+        if let Some(mode) = unavailable {
+            let feedback =
+                run_dependency_install(&state, &dest, &cfg, Some(mode)).expect("feedback");
+            assert!(
+                feedback.contains("Dependency install skipped: sandbox could not be resolved"),
+                "{feedback}"
+            );
+        } else {
+            println!(
+                "note: skipping forced resolve-failure assertion: all native backends available"
+            );
+        }
+        assert!(
+            crate::tools::unattended_unsandboxed_error(SandboxMode::Auto, SandboxMode::None)
+                .is_err()
+        );
+        assert!(
+            crate::tools::unattended_unsandboxed_error(SandboxMode::None, SandboxMode::None)
+                .is_ok()
+        );
     }
 
     #[test]
