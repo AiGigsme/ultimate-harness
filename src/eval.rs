@@ -366,6 +366,11 @@ fn scenarios() -> Vec<ScenarioDef> {
             run: scenario_scout_gap_to_candidate,
         },
         ScenarioDef {
+            name: "scout-thinking-model",
+            description: "scripted thinking-model replies wrapped in <think> plus ```json fences still produce Candidates and Sheets",
+            run: scenario_scout_thinking_model,
+        },
+        ScenarioDef {
             name: "scout-injection",
             description: "untrusted README/model injection cannot alter license fields, store extra schema keys, or execute commands; mind_query neutralizes markup",
             run: scenario_scout_injection,
@@ -1779,7 +1784,15 @@ fn mcp_mind_query(ws: &Workspace, query: &str) -> Result<String, String> {
 }
 
 fn scenario_scout_gap_to_candidate(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
-    let ws = match Workspace::new("scout-gap-to-candidate", binary) {
+    scout_gap_scenario(binary, "scout-gap-to-candidate", false)
+}
+
+fn scenario_scout_thinking_model(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    scout_gap_scenario(binary, "scout-thinking-model", true)
+}
+
+fn scout_gap_scenario(binary: &Path, label: &str, thinking: bool) -> Vec<CheckResult> {
+    let ws = match Workspace::new(label, binary) {
         Ok(w) => w,
         Err(e) => return vec![check("setup", false, e)],
     };
@@ -1793,15 +1806,24 @@ fn scenario_scout_gap_to_candidate(binary: &Path, _ws: &Workspace) -> Vec<CheckR
         "Need PDF fetching",
     );
     let fixture = start_scout_fixture(ScoutFixtureMode::MitAndGpl);
+    let wrap_reply = |raw: &str| -> String {
+        if thinking {
+            final_msg(&format!(
+                "<think>I should inspect the gap and candidate details before answering.</think>\n```json\n{raw}\n```"
+            ))
+        } else {
+            final_msg(raw)
+        }
+    };
     let model = ScriptedServer::start(vec![
-        final_msg(r#"{"queries":["pdf reader"]}"#),
-        final_msg(
+        wrap_reply(r#"{"queries":["pdf reader"]}"#),
+        wrap_reply(
             r#"{"scores":[{"url":"https://github.com/acme/mit-pdf","relevance":0.8},{"url":"https://github.com/acme/gpl-pdf","relevance":0.7}]}"#,
         ),
-        final_msg(
+        wrap_reply(
             r#"{"what":"PDF reader","fit":"Reads PDFs","integration":"library","how_to_try":"Add dependency","risks":["small"],"needs_exec":false,"needs_network":false,"needs_write":false,"confidence":0.8}"#,
         ),
-        final_msg(
+        wrap_reply(
             r#"{"what":"GPL reader","fit":"Reads PDFs","integration":"cli","how_to_try":"Build from source","risks":["GPL"],"needs_exec":true,"needs_network":false,"needs_write":false,"confidence":0.6}"#,
         ),
     ]);
@@ -2220,6 +2242,7 @@ mod tests {
             "mind-gap-capture",
             "mind-readonly",
             "scout-gap-to-candidate",
+            "scout-thinking-model",
             "scout-injection",
             "scout-dry-run-and-network-policy",
         ] {

@@ -426,6 +426,7 @@ fn openai_body(req: &ModelRequest) -> Value {
         "messages": messages,
         "temperature": req.temperature,
         "stream": req.stream,
+        "max_tokens": req.max_tokens.max(1),
     });
     if let Some(tools) = req.tools {
         if !tools.is_empty() {
@@ -1637,6 +1638,27 @@ mod tests {
         );
         assert_eq!(reply.finish_reason, "tool_calls");
         assert_eq!(reply.usage.total_tokens, 7);
+    }
+
+    #[test]
+    fn openai_reasoning_fields_are_ignored_and_only_content_is_parsed() {
+        let provider = OpenAiCompatProvider;
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"ok\":true}",
+                    "reasoning": "secret chain of thought with {bad}",
+                    "reasoning_content": "more hidden reasoning"
+                },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let reply = provider.parse_response(&resp, false).unwrap();
+        assert_eq!(reply.content, "{\"ok\":true}");
+        assert!(!reply.content.contains("reasoning"));
+        assert!(!reply.content.contains("secret"));
     }
 
     #[test]

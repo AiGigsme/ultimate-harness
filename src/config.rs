@@ -156,6 +156,7 @@ pub struct ScoutConfig {
     pub max_fetches: usize,
     pub max_model_calls: usize,
     pub max_minutes: u64,
+    pub max_tokens: u32,
     pub cooldown_days: u64,
     pub max_bytes: usize,
     pub timeout_secs: u64,
@@ -181,6 +182,7 @@ impl Default for ScoutConfig {
             max_fetches: 60,
             max_model_calls: 25,
             max_minutes: 15,
+            max_tokens: 4096,
             cooldown_days: 3,
             max_bytes: 1_000_000,
             timeout_secs: 20,
@@ -381,6 +383,7 @@ impl Config {
         self.mind.scout.max_bytes = self.mind.scout.max_bytes.clamp(1024, 32 * 1024 * 1024);
         self.mind.scout.timeout_secs = self.mind.scout.timeout_secs.clamp(1, 300);
         self.mind.scout.min_delay_ms = self.mind.scout.min_delay_ms.min(60_000);
+        self.mind.scout.max_tokens = self.mind.scout.max_tokens.clamp(512, 16_384);
         self
     }
 
@@ -844,6 +847,7 @@ mod mind_config_tests {
         assert!(m.gap_capture);
         assert!(!m.scout.enabled);
         assert!((m.scout.explore_ratio - 0.2).abs() < 1e-9);
+        assert_eq!(m.scout.max_tokens, 4096);
         assert_eq!(
             m.scout.license_allow,
             vec![
@@ -901,6 +905,30 @@ mod mind_config_tests {
         }
         .normalized();
         assert_eq!(clamped.mind.inject_max_chars, 500);
+        let tokens = Config {
+            mind: MindConfig {
+                scout: ScoutConfig {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(tokens.mind.scout.max_tokens, 512);
+        let tokens_hi = Config {
+            mind: MindConfig {
+                scout: ScoutConfig {
+                    max_tokens: 99_999,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(tokens_hi.mind.scout.max_tokens, 16_384);
     }
 
     #[test]

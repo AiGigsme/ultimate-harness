@@ -55,31 +55,47 @@ impl TestEnv {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(bin());
+        // Seal tests from host credentials/provider/config environment: remove
+        // every HARNESS_* variable plus GitHub/provider tokens and endpoints,
+        // then set only the isolated test values below.
+        let mut remove: Vec<String> = std::env::vars()
+            .map(|(k, _)| k)
+            .filter(|k| k.starts_with("HARNESS_"))
+            .collect();
+        remove.extend(
+            [
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "OLLAMA_HOST",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "XAI_API_KEY",
+                "GEMINI_API_KEY",
+                "GROQ_API_KEY",
+                "OPENROUTER_API_KEY",
+                "DEEPSEEK_API_KEY",
+                "MISTRAL_API_KEY",
+                "TOGETHER_API_KEY",
+                "FIREWORKS_API_KEY",
+                "HARNESS_API_KEY",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        for p in harness::provider::builtin_profiles() {
+            if !p.env_key.trim().is_empty() {
+                remove.push(p.env_key.to_string());
+            }
+        }
+        for var in remove {
+            c.env_remove(var);
+        }
         c.args(args)
             .current_dir(&self.root)
             .env("HARNESS_HOME", &self.home)
             .env("HARNESS_SECRETS_BACKEND", "file")
             .env("NO_COLOR", "1")
             .env("HARNESS_NO_COLOR", "1");
-        for var in [
-            "HARNESS_BASE_URL",
-            "HARNESS_MODEL",
-            "HARNESS_API_KEY",
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "XAI_API_KEY",
-            "GEMINI_API_KEY",
-            "GROQ_API_KEY",
-            "OPENROUTER_API_KEY",
-            "DEEPSEEK_API_KEY",
-            "MISTRAL_API_KEY",
-            "TOGETHER_API_KEY",
-            "FIREWORKS_API_KEY",
-            "HARNESS_TIMEOUT_SECS",
-            "HARNESS_UPDATE_REPO",
-        ] {
-            c.env_remove(var);
-        }
         c
     }
 
@@ -1664,9 +1680,9 @@ fn eval_suite_runs_offline_and_saves_report() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("eval JSON");
     assert_eq!(report["ok"], true, "{}", report);
     assert_eq!(report["failed"], 0);
-    assert_eq!(report["total"], 14);
+    assert_eq!(report["total"], 15);
     assert_eq!(report["checks_passed"], report["checks_total"]);
-    assert_eq!(report["checks_total"], 75);
+    assert_eq!(report["checks_total"], 80);
     let scenarios = report["scenarios"].as_array().unwrap();
     let names: Vec<&str> = scenarios
         .iter()
@@ -1685,6 +1701,7 @@ fn eval_suite_runs_offline_and_saves_report() {
         "mind-gap-capture",
         "mind-readonly",
         "scout-gap-to-candidate",
+        "scout-thinking-model",
         "scout-injection",
         "scout-dry-run-and-network-policy",
     ] {

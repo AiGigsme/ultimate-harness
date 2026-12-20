@@ -360,10 +360,6 @@ fn hit_matches_capability(hit: &RawHit, caps: &HashSet<String>) -> bool {
     caps.contains(&norm(name)) && !norm(name).is_empty()
 }
 
-fn is_parse_error(e: &str) -> bool {
-    e.contains("parse error") || e.contains("schema:")
-}
-
 fn apply_repo_enrichment(hit: &mut RawHit, v: &Value) -> String {
     let mut branch = "HEAD".to_string();
     if let Some(s) = v.get("description").and_then(|x| x.as_str()) {
@@ -423,6 +419,7 @@ struct Runner {
     route: Option<crate::orchestrator::Route>,
     model_usable: bool,
     fallback_mode: bool,
+    think_flag_supported: bool,
     run_id: String,
     dry_run: bool,
     report: ScoutReport,
@@ -437,6 +434,24 @@ struct Runner {
 impl Runner {
     fn log(&self, event: Value) {
         let _ = memory::log_event(&self.paths, &self.run_id, event);
+    }
+
+    fn log_think_flag_if_disabled(&mut self, was_supported: bool) {
+        if was_supported && !self.think_flag_supported {
+            self.log(json!({"type": "scout_think_flag_unsupported"}));
+        }
+    }
+
+    fn log_parse_error(&self, phase: &str, e: &think::ScoutCallError) {
+        let raw = e.reply.as_deref().unwrap_or("");
+        let head = truncate_chars(&mind::neutralize_for_prompt(raw), 200);
+        self.log(json!({
+            "type": "scout_parse_error",
+            "phase": phase,
+            "error": truncate_chars(&e.message, 300),
+            "reply_head": head,
+            "reply_len": raw.chars().count(),
+        }));
     }
 
     fn drain_exhausted(&mut self) {
@@ -493,18 +508,23 @@ impl Runner {
             if !self.model_call_allowed() {
                 return think::fallback_queries(gap_title);
             }
+            let was_supported = self.think_flag_supported;
             let res = match self.route.as_ref() {
-                Some(route) => think::generate_queries(route, gap_title, gap_body, stack),
-                None => Err("no model route".into()),
+                Some(route) => think::generate_queries(
+                    route,
+                    gap_title,
+                    gap_body,
+                    stack,
+                    self.cfg.mind.scout.max_tokens,
+                    &mut self.think_flag_supported,
+                ),
+                None => Err(think::ScoutCallError::model("no model route")),
             };
+            self.log_think_flag_if_disabled(was_supported);
             match res {
                 Ok(q) => q,
-                Err(e) if is_parse_error(&e) => {
-                    self.log(json!({
-                        "type": "scout_parse_error",
-                        "phase": "queries",
-                        "error": truncate_chars(&e, 300),
-                    }));
+                Err(e) if e.parse => {
+                    self.log_parse_error("queries", &e);
                     think::fallback_queries(gap_title)
                 }
                 Err(e) => {
@@ -512,7 +532,7 @@ impl Runner {
                         "type": "scout_skip",
                         "reason": "model_error",
                         "phase": "queries",
-                        "error": truncate_chars(&e, 300),
+                        "error": truncate_chars(&e.message, 300),
                     }));
                     self.model_usable = false;
                     self.fallback_mode = true;
@@ -535,10 +555,19 @@ impl Runner {
         }
         if self.model_usable {
             if self.model_call_allowed() {
+                let was_supported = self.think_flag_supported;
                 let res = match self.route.as_ref() {
-                    Some(route) => think::generate_relevance(route, gap_title, gap_body, hits),
-                    None => Err("no model route".into()),
+                    Some(route) => think::generate_relevance(
+                        route,
+                        gap_title,
+                        gap_body,
+                        hits,
+                        self.cfg.mind.scout.max_tokens,
+                        &mut self.think_flag_supported,
+                    ),
+                    None => Err(think::ScoutCallError::model("no model route")),
                 };
+                self.log_think_flag_if_disabled(was_supported);
                 match res {
                     Ok(scores) => {
                         let mut map: HashMap<String, f64> = HashMap::new();
@@ -550,12 +579,8 @@ impl Runner {
                         }
                         return map;
                     }
-                    Err(e) if is_parse_error(&e) => {
-                        self.log(json!({
-                            "type": "scout_parse_error",
-                            "phase": "relevance",
-                            "error": truncate_chars(&e, 300),
-                        }));
+                    Err(e) if e.parse => {
+                        self.log_parse_error("relevance", &e);
                         return think::fallback_scores(gap_title, gap_body, hits);
                     }
                     Err(e) => {
@@ -563,7 +588,7 @@ impl Runner {
                             "type": "scout_skip",
                             "reason": "model_error",
                             "phase": "relevance",
-                            "error": truncate_chars(&e, 300),
+                            "error": truncate_chars(&e.message, 300),
                         }));
                         self.model_usable = false;
                         self.fallback_mode = true;
@@ -738,20 +763,24 @@ impl Runner {
         if !self.model_call_allowed() {
             return None;
         }
+        let was_supported = self.think_flag_supported;
         let res = match self.route.as_ref() {
-            Some(route) => {
-                think::generate_sheet(route, gap_title, &hit.name, &hit.description, readme)
-            }
-            None => Err("no model route".into()),
+            Some(route) => think::generate_sheet(
+                route,
+                gap_title,
+                &hit.name,
+                &hit.description,
+                readme,
+                self.cfg.mind.scout.max_tokens,
+                &mut self.think_flag_supported,
+            ),
+            None => Err(think::ScoutCallError::model("no model route")),
         };
+        self.log_think_flag_if_disabled(was_supported);
         match res {
             Ok(sheet) => Some(sheet),
-            Err(e) if is_parse_error(&e) => {
-                self.log(json!({
-                    "type": "scout_parse_error",
-                    "phase": "sheet",
-                    "error": truncate_chars(&e, 300),
-                }));
+            Err(e) if e.parse => {
+                self.log_parse_error("sheet", &e);
                 None
             }
             Err(e) => {
@@ -759,7 +788,7 @@ impl Runner {
                     "type": "scout_skip",
                     "reason": "model_error",
                     "phase": "sheet",
-                    "error": truncate_chars(&e, 300),
+                    "error": truncate_chars(&e.message, 300),
                 }));
                 self.model_usable = false;
                 self.fallback_mode = true;
@@ -1268,6 +1297,7 @@ pub fn run(opts: ScoutOptions) -> Result<ScoutReport, String> {
         route,
         model_usable,
         fallback_mode,
+        think_flag_supported: true,
         run_id: run_id.clone(),
         dry_run: opts.dry_run,
         report,
@@ -1293,6 +1323,7 @@ pub fn run(opts: ScoutOptions) -> Result<ScoutReport, String> {
         "max_fetches": cfg.mind.scout.max_fetches,
         "max_model_calls": cfg.mind.scout.max_model_calls,
         "max_minutes": cfg.mind.scout.max_minutes,
+        "max_tokens": cfg.mind.scout.max_tokens,
     }));
 
     let snapshot = mind::Mind::load_at(&mind_dir).map_err(|e| format!("mind: {e}"))?;
