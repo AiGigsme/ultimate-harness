@@ -6295,7 +6295,7 @@ fn c5_dependency_install_runs_once_with_network_and_reruns_after_manifest_change
         .join("\n");
     assert_eq!(
         log_text
-            .matches("Dependency install running `npm install` with network=true")
+            .matches("Dependency install running `npm install --ignore-scripts` with network=true")
             .count(),
         2,
         "install should run after each package.json change: {log_text}"
@@ -6307,7 +6307,7 @@ fn c5_dependency_install_runs_once_with_network_and_reruns_after_manifest_change
         .collect();
     assert_eq!(
         lines,
-        vec!["install", "install"],
+        vec!["install --ignore-scripts", "install --ignore-scripts"],
         "fake npm log: {invocations:?}"
     );
     let _ = child.kill();

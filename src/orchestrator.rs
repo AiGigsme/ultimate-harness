@@ -915,24 +915,36 @@ fn verify_worktree(wt: &Path, sandbox_mode: Option<SandboxMode>) -> VerifyOutcom
 }
 
 /// Detect the single dependency install command from project manifests.
-pub fn detect_install_command(root: &Path) -> Option<String> {
+pub fn detect_install_command(root: &Path, install_scripts: bool) -> Option<String> {
+    let ignore = if install_scripts {
+        ""
+    } else {
+        " --ignore-scripts"
+    };
     if root.join("pnpm-lock.yaml").is_file() {
-        return Some("pnpm install".to_string());
+        return Some(format!("pnpm install{ignore}"));
+    }
+    if root.join("yarn.lock").is_file() {
+        return Some(format!("yarn install{ignore}"));
     }
     if root.join("package.json").is_file() {
         if root.join("package-lock.json").is_file() {
-            return Some("npm ci".to_string());
+            return Some(format!("npm ci{ignore}"));
         }
-        return Some("npm install".to_string());
+        return Some(format!("npm install{ignore}"));
     }
     if root.join("Cargo.toml").is_file() {
         return Some("cargo fetch".to_string());
     }
     if root.join("requirements.txt").is_file() {
-        return Some(
-            "if [ ! -x .venv/bin/pip ]; then python3 -m venv .venv; fi && .venv/bin/pip install -r requirements.txt"
-                .to_string(),
-        );
+        let pip_args = if install_scripts {
+            String::new()
+        } else {
+            " --only-binary=:all:".to_string()
+        };
+        return Some(format!(
+            "if [ ! -x .venv/bin/pip ]; then python3 -m venv .venv; fi && .venv/bin/pip install{pip_args} -r requirements.txt"
+        ));
     }
     if root.join("pyproject.toml").is_file() {
         return Some(
@@ -979,7 +991,8 @@ pub fn run_dependency_install(
     root_cfg: &Config,
     sandbox_mode: Option<SandboxMode>,
 ) -> Option<String> {
-    let cmd = detect_install_command(dest)?;
+    let install_scripts = root_cfg.constructor.install_scripts;
+    let cmd = detect_install_command(dest, install_scripts)?;
     ensure_dependency_git_exclude(dest);
     if !root_cfg.sandbox.build_network {
         let msg = format!(
@@ -1006,7 +1019,7 @@ pub fn run_dependency_install(
     log_job(
         state,
         format!(
-            "Dependency install running `{cmd}` with network=true (sandbox {}, 10-minute timeout)",
+            "Dependency install running `{cmd}` with network=true (sandbox {}, install_scripts={install_scripts}, 10-minute timeout)",
             sandbox.label()
         ),
     );
@@ -1021,8 +1034,13 @@ pub fn run_dependency_install(
         );
         None
     } else {
+        let scripts_note = if install_scripts {
+            ""
+        } else {
+            " Some packages may need build scripts; set constructor.install_scripts=true to allow."
+        };
         let detail = format!(
-            "Dependency install failed (network=true): `{cmd}` — {} — {}",
+            "Dependency install failed (network=true, install_scripts={install_scripts}): `{cmd}` — {} — {}.{scripts_note}",
             out.summary_line(),
             crate::util::head_tail_chars(out.combined().trim(), 800, 1200)
         );
@@ -2122,39 +2140,77 @@ mod constructor_path_tests {
     fn install_command_detection_and_manifest_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        assert!(detect_install_command(root).is_none());
+        assert!(detect_install_command(root, false).is_none());
         let a = manifest_snapshot(root);
         fs::write(root.join("package.json"), "{\"name\":\"x\"}").unwrap();
-        assert_eq!(detect_install_command(root).as_deref(), Some("npm install"));
+        assert_eq!(
+            detect_install_command(root, false).as_deref(),
+            Some("npm install --ignore-scripts")
+        );
+        assert_eq!(
+            detect_install_command(root, true).as_deref(),
+            Some("npm install")
+        );
         let b = manifest_snapshot(root);
         assert_ne!(a, b);
         fs::write(root.join("package-lock.json"), "{}").unwrap();
-        assert_eq!(detect_install_command(root).as_deref(), Some("npm ci"));
+        assert_eq!(
+            detect_install_command(root, false).as_deref(),
+            Some("npm ci --ignore-scripts")
+        );
+        assert_eq!(
+            detect_install_command(root, true).as_deref(),
+            Some("npm ci")
+        );
         fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: 9\n").unwrap();
         assert_eq!(
-            detect_install_command(root).as_deref(),
+            detect_install_command(root, false).as_deref(),
+            Some("pnpm install --ignore-scripts")
+        );
+        assert_eq!(
+            detect_install_command(root, true).as_deref(),
             Some("pnpm install")
+        );
+        let tmp_yarn = tempfile::tempdir().unwrap();
+        fs::write(tmp_yarn.path().join("yarn.lock"), "# yarn\n").unwrap();
+        assert_eq!(
+            detect_install_command(tmp_yarn.path(), false).as_deref(),
+            Some("yarn install --ignore-scripts")
+        );
+        assert_eq!(
+            detect_install_command(tmp_yarn.path(), true).as_deref(),
+            Some("yarn install")
         );
         let tmp2 = tempfile::tempdir().unwrap();
         fs::write(tmp2.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
         assert_eq!(
-            detect_install_command(tmp2.path()).as_deref(),
+            detect_install_command(tmp2.path(), false).as_deref(),
+            Some("cargo fetch")
+        );
+        assert_eq!(
+            detect_install_command(tmp2.path(), true).as_deref(),
             Some("cargo fetch")
         );
         let tmp3 = tempfile::tempdir().unwrap();
         fs::write(tmp3.path().join("requirements.txt"), "flask\n").unwrap();
-        let cmd = detect_install_command(tmp3.path()).unwrap();
+        let cmd = detect_install_command(tmp3.path(), false).unwrap();
+        assert!(
+            cmd.contains(".venv/bin/pip install --only-binary=:all: -r requirements.txt"),
+            "{cmd}"
+        );
+        let cmd = detect_install_command(tmp3.path(), true).unwrap();
         assert!(
             cmd.contains(".venv/bin/pip install -r requirements.txt"),
             "{cmd}"
         );
+        assert!(!cmd.contains("--only-binary"));
         let tmp4 = tempfile::tempdir().unwrap();
         fs::write(
             tmp4.path().join("pyproject.toml"),
             "[project]\nname=\"x\"\n",
         )
         .unwrap();
-        let cmd = detect_install_command(tmp4.path()).unwrap();
+        let cmd = detect_install_command(tmp4.path(), false).unwrap();
         assert!(cmd.contains("python3 -m venv .venv"), "{cmd}");
     }
 

@@ -263,6 +263,9 @@ pub struct ConstructorConfig {
     pub require_tests: bool,
     /// Worker step budget per Constructor task (clamped 5..=100).
     pub worker_max_steps: usize,
+    /// Allow npm/pnpm/yarn lifecycle scripts and pip source builds during the
+    /// manager dependency install step (default false).
+    pub install_scripts: bool,
 }
 
 impl Default for ConstructorConfig {
@@ -270,6 +273,7 @@ impl Default for ConstructorConfig {
         Self {
             require_tests: true,
             worker_max_steps: 30,
+            install_scripts: false,
         }
     }
 }
@@ -886,6 +890,7 @@ mod mind_config_tests {
         assert_eq!(m.scout.max_tokens, 4096);
         assert!(ConstructorConfig::default().require_tests);
         assert_eq!(ConstructorConfig::default().worker_max_steps, 30);
+        assert!(!ConstructorConfig::default().install_scripts);
         assert_eq!(
             m.scout.license_allow,
             vec![
@@ -985,6 +990,18 @@ mod mind_config_tests {
         }
         .normalized();
         assert_eq!(high_steps.constructor.worker_max_steps, 100);
+        let untrusted = Config {
+            constructor: ConstructorConfig {
+                require_tests: false,
+                worker_max_steps: 99,
+                install_scripts: true,
+            },
+            ..Default::default()
+        };
+        let (eff, warnings) = untrusted.effective_for_trust(false);
+        assert_eq!(eff.constructor, ConstructorConfig::default());
+        assert!(warnings.iter().any(|w| w.contains("constructor config")));
+        assert!(!eff.constructor.install_scripts);
     }
 
     #[test]
