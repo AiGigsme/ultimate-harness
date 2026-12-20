@@ -415,6 +415,35 @@ impl ResolvedSandbox {
         network_approved: bool,
         allow_unsandboxed: bool,
     ) -> Result<WrappedCommand, String> {
+        self.wrap_adopted_with_runtime(
+            install_dir,
+            scratch_dir,
+            workspace_dir,
+            command,
+            args,
+            network_approved,
+            allow_unsandboxed,
+            None,
+            None,
+        )
+    }
+
+    /// v0.17.1: adopted tools must not read the user's home (ssh/aws/credentials)
+    /// or /root, while still reading their frozen snapshot, workspace, scratch
+    /// and (if the manifest runtime lives under HOME) its exact install prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_adopted_with_runtime(
+        &self,
+        install_dir: &Path,
+        scratch_dir: &Path,
+        workspace_dir: &Path,
+        command: &str,
+        args: &[String],
+        network_approved: bool,
+        allow_unsandboxed: bool,
+        runtime_prefix: Option<&Path>,
+        harness_home: Option<&Path>,
+    ) -> Result<WrappedCommand, String> {
         let install = fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
         let scratch = fs::canonicalize(scratch_dir).unwrap_or_else(|_| scratch_dir.to_path_buf());
         let workspace =
@@ -422,6 +451,36 @@ impl ResolvedSandbox {
         let inst_s = install.to_string_lossy().to_string();
         let scratch_s = scratch.to_string_lossy().to_string();
         let ws_s = workspace.to_string_lossy().to_string();
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
+            let p = PathBuf::from(h);
+            fs::canonicalize(&p).unwrap_or(p)
+        });
+        let mut hidden: Vec<PathBuf> = Vec::new();
+        if let Some(h) = &home {
+            hidden.push(h.clone());
+        }
+        let root_dir = PathBuf::from("/root");
+        if root_dir.exists() && home.as_deref() != Some(root_dir.as_path()) {
+            hidden.push(root_dir);
+        }
+        if let Some(hh) = harness_home {
+            let hh_c = fs::canonicalize(hh).unwrap_or_else(|_| hh.to_path_buf());
+            let under_home = home
+                .as_ref()
+                .map(|h| hh_c == *h || hh_c.starts_with(h))
+                .unwrap_or(false);
+            if !under_home && hh_c != Path::new("/") && !hidden.iter().any(|p| p == &hh_c) {
+                hidden.push(hh_c);
+            }
+        }
+        let runtime = runtime_prefix
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            .filter(|p| home.as_deref() != Some(p.as_path()));
+        let runtime_s = runtime.as_ref().map(|p| p.to_string_lossy().to_string());
+        let hidden_s: Vec<String> = hidden
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
         let mut env = vec![
             ("HOME".to_string(), scratch_s.clone()),
             ("TMPDIR".to_string(), scratch_s.clone()),
@@ -454,6 +513,13 @@ impl ResolvedSandbox {
                     "/proc".into(),
                     "--tmpfs".into(),
                     "/tmp".into(),
+                ]);
+                // Hide sensitive trees first, then later mounts win for the
+                // paths this adopted tool actually needs.
+                for hp in &hidden_s {
+                    argv.extend(["--tmpfs".into(), hp.clone()]);
+                }
+                argv.extend([
                     "--ro-bind".into(),
                     inst_s.clone(),
                     inst_s.clone(),
@@ -463,6 +529,11 @@ impl ResolvedSandbox {
                     "--bind".into(),
                     scratch_s.clone(),
                     scratch_s.clone(),
+                ]);
+                if let Some(rps) = &runtime_s {
+                    argv.extend(["--ro-bind".into(), rps.clone(), rps.clone()]);
+                }
+                argv.extend([
                     "--chdir".into(),
                     inst_s.clone(),
                     "--setenv".into(),
@@ -503,6 +574,22 @@ impl ResolvedSandbox {
                     profile.push_str(&format!("  (literal \"{dev}\")\n"));
                 }
                 profile.push_str(")\n");
+                for hp in &hidden_s {
+                    profile.push_str(&format!(
+                        "(deny file-read* (subpath \"{}\"))\n",
+                        escape_profile_path(hp)
+                    ));
+                }
+                profile.push_str(&format!(
+                    "(allow file-read* (subpath \"{}\") (subpath \"{}\") (subpath \"{}\")",
+                    escape_profile_path(&inst_s),
+                    escape_profile_path(&ws_s),
+                    escape_profile_path(&scratch_s)
+                ));
+                if let Some(rps) = &runtime_s {
+                    profile.push_str(&format!(" (subpath \"{}\")", escape_profile_path(rps)));
+                }
+                profile.push_str(")\n");
                 env.push(("TMPDIR".into(), scratch_s.clone()));
                 let mut argv = vec!["-p".into(), profile, command.to_string()];
                 argv.extend(args.iter().cloned());
@@ -536,6 +623,34 @@ pub fn wrap_adopted(
         args,
         network_approved,
         allow_unsandboxed,
+    )
+}
+
+/// Free-function wrapper for adopted launches with runtime prefix + harness home
+/// confinement (v0.17.1).
+#[allow(clippy::too_many_arguments)]
+pub fn wrap_adopted_with_runtime(
+    sandbox: &ResolvedSandbox,
+    install_dir: &Path,
+    scratch_dir: &Path,
+    workspace_dir: &Path,
+    command: &str,
+    args: &[String],
+    network_approved: bool,
+    allow_unsandboxed: bool,
+    runtime_prefix: Option<&Path>,
+    harness_home: Option<&Path>,
+) -> Result<WrappedCommand, String> {
+    sandbox.wrap_adopted_with_runtime(
+        install_dir,
+        scratch_dir,
+        workspace_dir,
+        command,
+        args,
+        network_approved,
+        allow_unsandboxed,
+        runtime_prefix,
+        harness_home,
     )
 }
 
@@ -771,6 +886,112 @@ mod tests {
             args.iter()
                 .any(|a| a.contains(&format!("{}:{}", root.display(), root.display())))
         );
+    }
+
+    #[test]
+    fn adopted_wrappers_hide_home_before_reallowing_needed_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let install = root.join("install");
+        let scratch = root.join("scratch");
+        let ws = root.join("ws");
+        let runtime = root.join("runtime-node");
+        let hhome = root.join("harness-home");
+        for d in [&install, &scratch, &ws, &runtime, &hhome] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| {
+                let p = PathBuf::from(h);
+                fs::canonicalize(&p).unwrap_or(p)
+            })
+            .expect("HOME set for test");
+        let home_s = home.to_string_lossy().to_string();
+        let install_s = install.to_string_lossy().to_string();
+        let ws_s = ws.to_string_lossy().to_string();
+        let scratch_s = scratch.to_string_lossy().to_string();
+        let runtime_s = runtime.to_string_lossy().to_string();
+        let hhome_s = hhome.to_string_lossy().to_string();
+        // bwrap argv: tmpfs HOME comes before re-binds of install/workspace/scratch/runtime.
+        let (prog, args, _) = resolved(SandboxMode::Bwrap, false)
+            .wrap_adopted_with_runtime(
+                &install,
+                &scratch,
+                &ws,
+                "python3",
+                &[],
+                false,
+                false,
+                Some(&runtime),
+                Some(&hhome),
+            )
+            .unwrap();
+        assert_eq!(prog, "bwrap");
+        // Ensure the actual --tmpfs HOME pair precedes re-binds.
+        let tmpfs_pair = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == home_s);
+        let install_pair = args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == install_s && w[2] == install_s);
+        let ws_pair = args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == ws_s && w[2] == ws_s);
+        let scratch_pair = args
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == scratch_s && w[2] == scratch_s);
+        let runtime_pair = args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == runtime_s && w[2] == runtime_s);
+        assert!(tmpfs_pair.is_some(), "missing --tmpfs HOME: {args:?}");
+        assert!(install_pair.is_some() && ws_pair.is_some() && scratch_pair.is_some());
+        assert!(tmpfs_pair.unwrap() < install_pair.unwrap());
+        assert!(tmpfs_pair.unwrap() < ws_pair.unwrap());
+        assert!(tmpfs_pair.unwrap() < scratch_pair.unwrap());
+        assert!(
+            runtime_pair.is_some(),
+            "runtime prefix must be re-bound: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == hhome_s)
+        );
+        // sandbox-exec profile: deny HOME before allow of needed paths.
+        let (prog2, args2, _) = resolved(SandboxMode::SandboxExec, false)
+            .wrap_adopted_with_runtime(
+                &install,
+                &scratch,
+                &ws,
+                "python3",
+                &[],
+                false,
+                false,
+                Some(&runtime),
+                Some(&hhome),
+            )
+            .unwrap();
+        assert_eq!(prog2, "/usr/bin/sandbox-exec");
+        let profile = &args2[1];
+        let deny_home = format!(
+            "(deny file-read* (subpath \"{}\"))",
+            escape_profile_path(&home_s)
+        );
+        let deny_hh = format!(
+            "(deny file-read* (subpath \"{}\"))",
+            escape_profile_path(&hhome_s)
+        );
+        let allow_idx = profile.find("(allow file-read*").expect("allow file-read*");
+        let deny_idx = profile.find(&deny_home).expect("deny HOME");
+        assert!(deny_idx < allow_idx, "deny must precede allow: {profile}");
+        assert!(profile.contains(&deny_hh), "{profile}");
+        let allow_tail = &profile[allow_idx..];
+        for p in [&install_s, &ws_s, &scratch_s, &runtime_s] {
+            assert!(
+                allow_tail.contains(&format!("(subpath \"{}\")", escape_profile_path(p))),
+                "allow missing {p}: {profile}"
+            );
+        }
     }
 
     #[test]

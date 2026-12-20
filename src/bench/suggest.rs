@@ -412,6 +412,7 @@ mod tests {
             decision_reason: String::new(),
             extended: false,
             evidence: None,
+            runtime_prefix: None,
         };
         let pack = probation_pack(&entry, Path::new("/tmp/ws")).expect("pack");
         assert_eq!(pack.id, "probation-weekly-pdf-text");

@@ -406,6 +406,14 @@ pub fn start_probation_at(
     let snapshot = install_snapshot_at(home, &slug, &dest)?;
     let started_at = crate::util::utc_now_iso();
     let network_approved = manifest.needs.network && opts.approve_network;
+    let runtime_prefix = if is_runtime_command(manifest.command.trim()) {
+        let cmd = manifest.command.trim();
+        let res = resolve_runtime(cmd)
+            .map_err(|e| format!("cannot resolve runtime `{cmd}` while starting probation: {e}"))?;
+        res.prefix.map(|p| p.to_string_lossy().to_string())
+    } else {
+        None
+    };
     let entry = RegistryEntry {
         slug: slug.clone(),
         candidate_id: cand.id.clone(),
@@ -420,6 +428,7 @@ pub fn start_probation_at(
         decision_reason: String::new(),
         extended: false,
         evidence: None,
+        runtime_prefix,
     };
     if let Err(e) = with_registry_lock(home, |reg| {
         reg.retain(|x| x.slug != slug || x.status == "retired");
@@ -1644,6 +1653,10 @@ pub struct RegistryEntry {
     pub extended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<evidence::Evidence>,
+    /// Install prefix of a PATH-resolved runtime under HOME (e.g. nvm/pyenv/asdf
+    /// versioned dir or ~/.cargo/bin); None for system runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_prefix: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1652,6 +1665,162 @@ pub struct SnapshotInfo {
     pub tree_sha: String,
     pub install_dir: PathBuf,
     pub scratch_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeResolution {
+    pub path: PathBuf,
+    pub prefix: Option<PathBuf>,
+}
+
+fn is_runtime_command(command: &str) -> bool {
+    matches!(command, "node" | "python3" | "deno" | "bun")
+}
+
+fn canonicalish_path(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn find_executable_in_path(command: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(command);
+        let md = match fs::metadata(&cand) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !md.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(cand);
+    }
+    None
+}
+
+fn runtime_prefix_under_home(bin: &Path, home: &Path) -> Result<Option<PathBuf>, String> {
+    let hc = canonicalish_path(home);
+    if !bin.starts_with(&hc) || bin == hc {
+        return Ok(None);
+    }
+    let rel = bin
+        .strip_prefix(&hc)
+        .map_err(|_| format!("runtime `{}` is not under HOME", bin.display()))?;
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    let prefix = if comps.len() >= 5 && comps[0] == ".nvm" && comps[1] == "versions" {
+        // ~/.nvm/versions/node/v22.x/bin/node -> ~/.nvm/versions/node/v22.x
+        hc.join(&comps[0])
+            .join(&comps[1])
+            .join(&comps[2])
+            .join(&comps[3])
+    } else if comps.len() >= 4 && comps[0] == ".pyenv" && comps[1] == "versions" {
+        // ~/.pyenv/versions/3.12.1/bin/python3 -> ~/.pyenv/versions/3.12.1
+        hc.join(&comps[0]).join(&comps[1]).join(&comps[2])
+    } else if comps.len() >= 5 && comps[0] == ".asdf" && comps[1] == "installs" {
+        // ~/.asdf/installs/python/3.12.1/bin/python -> ~/.asdf/installs/python/3.12.1
+        hc.join(&comps[0])
+            .join(&comps[1])
+            .join(&comps[2])
+            .join(&comps[3])
+    } else if comps.len() >= 2
+        && matches!(comps[0].as_str(), ".cargo" | ".local" | ".bun")
+        && comps[1] == "bin"
+    {
+        // Direct bin directories under HOME must never bind their parent
+        // (~/.cargo can contain credentials); bind only the bin directory.
+        hc.join(&comps[0]).join("bin")
+    } else if let Some(idx) = comps.iter().position(|c| c == "bin") {
+        if idx == 0 {
+            hc.join("bin")
+        } else {
+            let parent: PathBuf = hc.join(comps[..idx].iter().collect::<PathBuf>());
+            if parent == hc { hc.join("bin") } else { parent }
+        }
+    } else {
+        let parent = bin
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| hc.clone());
+        if parent == hc {
+            return Err(format!(
+                "runtime `{}` is directly under HOME with no confined install prefix",
+                bin.display()
+            ));
+        }
+        parent
+    };
+    if prefix == hc || !prefix.starts_with(&hc) {
+        return Err(format!(
+            "runtime `{}` has no confined install prefix under HOME",
+            bin.display()
+        ));
+    }
+    Ok(Some(prefix))
+}
+
+/// Resolve a manifest runtime command against an explicit PATH/HOME (unit
+/// tests + production). System binaries return prefix None; binaries under
+/// HOME return their exact install/version prefix.
+pub fn resolve_runtime_with(
+    command: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Result<RuntimeResolution, String> {
+    if !is_runtime_command(command) {
+        return Ok(RuntimeResolution {
+            path: PathBuf::new(),
+            prefix: None,
+        });
+    }
+    let found = find_executable_in_path(command, path_var)
+        .ok_or_else(|| format!("runtime `{command}` not found in PATH"))?;
+    let canon = fs::canonicalize(&found)
+        .map_err(|e| format!("resolve runtime `{}`: {e}", found.display()))?;
+    let prefix = match home {
+        Some(h) => runtime_prefix_under_home(&canon, h)?,
+        None => None,
+    };
+    Ok(RuntimeResolution {
+        path: canon,
+        prefix,
+    })
+}
+
+pub fn resolve_runtime(command: &str) -> Result<RuntimeResolution, String> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    resolve_runtime_with(command, path_var.as_deref(), home.as_deref())
+}
+
+fn guard_adopted_workspace(workspace: &Path, harness_home: &Path) -> Result<(), String> {
+    let user_home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    if let Some(reason) =
+        crate::bench::sensitive_cwd_reason(workspace, harness_home, user_home.as_deref())
+    {
+        return Err(format!(
+            "refusing to launch adopted tools in this workspace ({reason})"
+        ));
+    }
+    Ok(())
 }
 
 pub fn adopted_dir_at(home: &Path) -> PathBuf {
@@ -2122,6 +2291,7 @@ pub fn prepare_adopted_launch(
     home: &Path,
     extra_args: &[String],
 ) -> Result<AdoptedLaunch, String> {
+    guard_adopted_workspace(workspace, home)?;
     verify_snapshot(entry)?;
     let install = PathBuf::from(&entry.install_dir);
     let scratch = adopted_dir_at(home).join(&entry.slug).join("scratch");
@@ -2130,14 +2300,29 @@ pub fn prepare_adopted_launch(
     let sandbox = crate::sandbox::ResolvedSandbox::resolve(policy, None, Some(network), workspace)?;
     let allow = allow_unsandboxed_at(home);
     let cmd = entry.manifest.command.trim();
-    let resolved_cmd = if matches!(cmd, "node" | "python3" | "deno" | "bun") {
+    let runtime_prefix_path: Option<PathBuf> = if is_runtime_command(cmd) {
+        let res = resolve_runtime(cmd).map_err(|_| {
+            "runtime changed since probation start; re-run uh adopted start".to_string()
+        })?;
+        let expected = entry.runtime_prefix.clone();
+        let got = res.prefix.as_ref().map(|p| p.to_string_lossy().to_string());
+        if got != expected {
+            return Err(
+                "runtime changed since probation start; re-run uh adopted start".to_string(),
+            );
+        }
+        res.prefix
+    } else {
+        None
+    };
+    let resolved_cmd = if is_runtime_command(cmd) {
         cmd.to_string()
     } else {
         install.join(cmd).to_string_lossy().to_string()
     };
     let mut inner_args = entry.manifest.args.clone();
     inner_args.extend(extra_args.iter().cloned());
-    let (program, args, env) = crate::sandbox::wrap_adopted(
+    let (program, args, env) = crate::sandbox::wrap_adopted_with_runtime(
         &sandbox,
         &install,
         &scratch,
@@ -2146,6 +2331,8 @@ pub fn prepare_adopted_launch(
         &inner_args,
         network,
         allow,
+        runtime_prefix_path.as_deref(),
+        Some(home),
     )?;
     Ok(AdoptedLaunch {
         program,
@@ -2590,6 +2777,7 @@ mod registry_tests {
             decision_reason: String::new(),
             extended: false,
             evidence: None,
+            runtime_prefix: None,
         }
     }
 
@@ -2809,6 +2997,7 @@ for line in sys.stdin:
             decision_reason: String::new(),
             extended: false,
             evidence: None,
+            runtime_prefix: None,
         };
         save_registry_at(home, std::slice::from_ref(&entry)).unwrap();
         entry
@@ -3556,6 +3745,7 @@ mod decision_tests {
             decision_reason: String::new(),
             extended: false,
             evidence: None,
+            runtime_prefix: None,
         };
         with_registry_lock(home, |reg| {
             reg.retain(|x| x.slug != slug);
@@ -3803,5 +3993,136 @@ mod decision_tests {
         let rep = evaluate_at(&home, &ws, "ext-tool", later).unwrap();
         assert_eq!(rep.decision, Decision::Retire, "{rep:?}");
         assert!(rep.applied && rep.status == "retired", "{rep:?}");
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    fn make_exe(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn runtime_prefix_resolution_versioned_dirs_and_system_binaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("fake-home");
+        fs::create_dir_all(&home).unwrap();
+        let home = fs::canonicalize(&home).unwrap();
+        // nvm layout -> versioned prefix.
+        let nvm_node = home.join(".nvm/versions/node/v22.1.0/bin/node");
+        make_exe(&nvm_node);
+        let path = std::ffi::OsString::from(nvm_node.parent().unwrap());
+        let r = resolve_runtime_with("node", Some(&path), Some(&home)).unwrap();
+        assert_eq!(
+            r.prefix,
+            Some(fs::canonicalize(home.join(".nvm/versions/node/v22.1.0")).unwrap())
+        );
+        // pyenv layout -> versioned prefix.
+        let py_bin = home.join(".pyenv/versions/3.12.1/bin/python3");
+        make_exe(&py_bin);
+        let path = std::ffi::OsString::from(py_bin.parent().unwrap());
+        let r = resolve_runtime_with("python3", Some(&path), Some(&home)).unwrap();
+        assert_eq!(
+            r.prefix,
+            Some(fs::canonicalize(home.join(".pyenv/versions/3.12.1")).unwrap())
+        );
+        // ~/.cargo/bin -> only the bin dir, never all of ~/.cargo.
+        let cargo_bin = home.join(".cargo/bin/node");
+        make_exe(&cargo_bin);
+        let path = std::ffi::OsString::from(cargo_bin.parent().unwrap());
+        let r = resolve_runtime_with("node", Some(&path), Some(&home)).unwrap();
+        assert_eq!(
+            r.prefix,
+            Some(fs::canonicalize(home.join(".cargo/bin")).unwrap())
+        );
+        assert_ne!(r.prefix.as_deref(), Some(home.as_path()));
+        // System binary outside HOME -> None.
+        let sys = tmp.path().join("system/bin/node");
+        make_exe(&sys);
+        let path = std::ffi::OsString::from(sys.parent().unwrap());
+        let r = resolve_runtime_with("node", Some(&path), Some(&home)).unwrap();
+        assert!(r.prefix.is_none(), "{r:?}");
+    }
+
+    fn snapshot_entry(home: &Path, tmp: &Path) -> RegistryEntry {
+        let proj = tmp.join("proj-guard");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("server.py"), "print('ok')\n").unwrap();
+        fs::write(
+            proj.join("uh-tool.json"),
+            serde_json::json!({
+                "manifest_version": 1,
+                "name": "guard-tool",
+                "kind": "mcp_stdio",
+                "command": "python3",
+                "args": ["server.py"],
+                "needs": {"network": false},
+                "test_command": "true",
+                "description": "guard fixture"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let manifest = load_manifest(&proj).unwrap();
+        let snap = install_snapshot_at(home, "guard-tool", &proj).unwrap();
+        RegistryEntry {
+            slug: "guard-tool".into(),
+            candidate_id: "n_guard".into(),
+            gap_ids: vec![],
+            status: "probation".into(),
+            tree_sha: snap.tree_sha,
+            install_dir: snap.install_dir.to_string_lossy().to_string(),
+            manifest,
+            network_approved: false,
+            started_at: "2026-12-20T00:00:00Z".into(),
+            decided_at: String::new(),
+            decision_reason: String::new(),
+            extended: false,
+            evidence: None,
+            runtime_prefix: None,
+        }
+    }
+
+    #[test]
+    fn runtime_changed_and_home_as_workspace_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("harness-home");
+        fs::create_dir_all(&home).unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let mut entry = snapshot_entry(&home, tmp.path());
+        let policy = crate::sandbox::SandboxPolicy::default();
+        // Sanity: matching system python3 prefix (None) passes runtime check.
+        // Mismatched recorded prefix refuses before launching.
+        entry.runtime_prefix = Some("/definitely/not/the-current/runtime".into());
+        let err = prepare_adopted_launch(&entry, &policy, &ws, &home, &[]).unwrap_err();
+        assert!(
+            err.contains("runtime changed since probation start; re-run uh adopted start"),
+            "{err}"
+        );
+        entry.runtime_prefix = None;
+        // Workspace == $HOME is refused.
+        let user_home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .expect("HOME set");
+        let err = guard_adopted_workspace(&user_home, &home).unwrap_err();
+        assert!(err.contains("refusing to launch adopted tools"), "{err}");
+        // Workspace containing harness home is refused.
+        let parent = tmp.path().join("contains-home");
+        let nested_home = parent.join("hh");
+        fs::create_dir_all(&nested_home).unwrap();
+        let err = guard_adopted_workspace(&parent, &nested_home).unwrap_err();
+        assert!(err.contains("refusing to launch adopted tools"), "{err}");
+        // Normal workspace passes guard.
+        guard_adopted_workspace(&ws, &home).unwrap();
     }
 }

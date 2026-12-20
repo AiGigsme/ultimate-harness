@@ -522,6 +522,7 @@ mod tests {
             decision_reason: String::new(),
             extended: false,
             evidence: None,
+            runtime_prefix: None,
         };
         crate::adopted::save_registry_at(&home, std::slice::from_ref(&entry)).unwrap();
         // Latest probation bench passed.

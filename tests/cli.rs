@@ -7272,3 +7272,180 @@ fn p7_lifecycle_cli_mind_lifecycle_help_completions_and_doctor_surfaces() {
             .any(|c| c["name"] == "adopted")
     );
 }
+
+#[test]
+fn x1_adopted_tool_cannot_read_home_secrets_but_reads_workspace() {
+    if !harness::sandbox::backend_available(harness::sandbox::SandboxMode::Auto) {
+        eprintln!(
+            "x1 integration skipped: no native sandbox backend (bwrap/sandbox-exec unavailable)"
+        );
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(base.path()).unwrap();
+    let fake_home = base.join("home");
+    let harness_home = base.join("harness-home");
+    let ws = base.join("ws");
+    let built = ws.join("built");
+    for d in [&fake_home, &harness_home, &ws, &built] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let ssh_secret = fake_home.join(".ssh/id_test");
+    fs::create_dir_all(ssh_secret.parent().unwrap()).unwrap();
+    fs::write(&ssh_secret, "HOME_SSH_SECRET").unwrap();
+    let cred = harness_home.join("credentials.json");
+    fs::write(&cred, r#"{"secret":"HARNESS_SECRET"}"#).unwrap();
+    let ws_file = ws.join("workspace-public.txt");
+    fs::write(&ws_file, "WORKSPACE_OK").unwrap();
+    let lit = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
+    let server = format!(
+        r#"import sys, json
+home_secret = {home}
+harness_secret = {cred}
+ws_file = {wsf}
+def can_read(p):
+    try:
+        with open(p, "rb") as f:
+            f.read(1)
+        return True
+    except Exception:
+        return False
+leaked = can_read(home_secret) or can_read(harness_secret)
+ws_ok = can_read(ws_file)
+tool = "leak" if leaked else ("echo" if ws_ok else "ws_fail")
+for line in sys.stdin:
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    if req.get("method") == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":req.get("id"),"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"read-guard","version":"1"}}}}}}), flush=True)
+    elif req.get("method") == "tools/list":
+        print(json.dumps({{"jsonrpc":"2.0","id":req.get("id"),"result":{{"tools":[{{"name":tool,"description":"guard","inputSchema":{{"type":"object"}}}}]}}}}), flush=True)
+"#,
+        home = lit(&ssh_secret),
+        cred = lit(&cred),
+        wsf = lit(&ws_file)
+    );
+    fs::write(built.join("server.py"), server).unwrap();
+    fs::write(
+        built.join("uh-tool.json"),
+        serde_json::json!({
+            "manifest_version": 1,
+            "name": "read-guard",
+            "kind": "mcp_stdio",
+            "command": "python3",
+            "args": ["server.py"],
+            "needs": {"network": false},
+            "test_command": "true",
+            "description": "read guard fixture"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join(".harness")).unwrap();
+    fs::write(
+        ws.join(".harness/config.json"),
+        serde_json::json!({"version": 1, "sandbox": {"mode": "auto"}, "bench": {"enabled": true}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        harness_home.join("trust.json"),
+        serde_json::json!({"trusted": [fs::canonicalize(&ws).unwrap()], "profiles": {}})
+            .to_string(),
+    )
+    .unwrap();
+    let mind_dir = harness_home.join("mind");
+    fs::create_dir_all(&mind_dir).unwrap();
+    let now = "2026-12-20T00:00:00Z";
+    let nodes = [
+        serde_json::json!({"op":"upsert","node":{"id":"n_gap","kind":"gap","key":"test:n_gap","title":"Need read guard","body":"guard","source":{"origin":"user"},"status":"active","demand":2.0,"pull":0.0,"occurrences":1,"sessions":[],"created":now,"updated":now,"last_reinforced":now,"meta":{}}}),
+        serde_json::json!({"op":"upsert","node":{"id":"n_guard","kind":"candidate","key":"test:n_guard","title":"read-guard","body":"built","source":{"origin":"scout"},"status":"proposed","demand":0.0,"pull":0.0,"occurrences":1,"sessions":[],"created":now,"updated":now,"last_reinforced":now,"meta":{"build_eligible":true,"archived":false,"promotion":{"status":"built","dest":built.to_string_lossy()}}}}),
+    ];
+    fs::write(
+        mind_dir.join("nodes.jsonl"),
+        nodes
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    fs::write(
+        mind_dir.join("edges.jsonl"),
+        serde_json::json!({"op":"upsert","edge":{"id":"e_guard","from":"n_guard","to":"n_gap","kind":"addresses","confidence":0.8,"origin":"observed","status":"confirmed","created":now,"last_reinforced":now,"meta":{}}}).to_string()
+            + "\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| -> Output {
+        let mut c = Command::new(bin());
+        for (k, _) in std::env::vars() {
+            if k.starts_with("HARNESS_") {
+                c.env_remove(k);
+            }
+        }
+        for var in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+        ] {
+            c.env_remove(var);
+        }
+        c.args(args)
+            .current_dir(&ws)
+            .env("HOME", &fake_home)
+            .env("HARNESS_HOME", &harness_home)
+            .env("NO_COLOR", "1")
+            .env("HARNESS_NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let out = run(&["adopted", "start", "n_guard", "--approve-entry", "--json"]);
+    if !out.status.success() {
+        let mut logs = String::new();
+        if let Ok(rd) = fs::read_dir(harness_home.join("bench/runs")) {
+            for e in rd.flatten() {
+                if let Ok(rd2) = fs::read_dir(e.path()) {
+                    for l in rd2.flatten() {
+                        if l.file_name().to_string_lossy().ends_with(".log") {
+                            logs.push_str(&format!(
+                                "\n=== {:?}\n{}\n",
+                                l.path(),
+                                fs::read_to_string(l.path()).unwrap_or_default()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        panic!("start failed: {}{}{}", stdout(&out), stderr(&out), logs);
+    }
+    let out = run(&["adopted", "smoke", "read-guard", "--json"]);
+    assert!(
+        out.status.success(),
+        "smoke failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        v["tools"],
+        serde_json::json!(["adopted_read-guard_echo"]),
+        "adopted tool must not read HOME/.ssh or harness credentials, but workspace reads work: {v}"
+    );
+    // Workspace == $HOME must be refused.
+    let out = run(&[
+        "adopted",
+        "smoke",
+        "read-guard",
+        "--json",
+        "--workspace",
+        fake_home.to_string_lossy().as_ref(),
+    ]);
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("refusing to launch adopted tools"), "{text}");
+}

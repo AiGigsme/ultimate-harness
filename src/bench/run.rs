@@ -1066,6 +1066,19 @@ fn run_one_item(
                 let mut exec_env: Vec<(&str, &str)> = HARDENED_GIT_ENV.to_vec();
                 exec_env.push(("PATH", path_env.as_str()));
                 exec_env.push(("HARNESS_HOME", home_env.as_str()));
+                // `uh adopted smoke` launches the adopted tool inside its own
+                // sandbox (bwrap/sandbox-exec). Nested sandbox-exec is denied
+                // by macOS (sandbox_apply EPERM) and nested bwrap can fail, so
+                // do not wrap this harness-internal command in a second outer
+                // sandbox; the adopted launch still enforces confinement.
+                let nested_adopted_smoke = current_command
+                    .trim_start()
+                    .starts_with("uh adopted smoke ");
+                let run_sandbox = if nested_adopted_smoke && sandbox.backend != SandboxMode::None {
+                    ResolvedSandbox::unsandboxed()
+                } else {
+                    sandbox.clone()
+                };
                 let cmd_out = crate::exec::run_shell_sandboxed_streaming(
                     &root,
                     &current_command,
@@ -1073,7 +1086,7 @@ fn run_one_item(
                     false,
                     None,
                     &exec_env,
-                    &sandbox,
+                    &run_sandbox,
                     Some(Arc::clone(&cb)),
                     Some(Arc::clone(stop_flag)),
                 );
