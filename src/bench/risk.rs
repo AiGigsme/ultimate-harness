@@ -264,13 +264,32 @@ fn classify_segment(raw: &str) -> RiskClass {
         // Wrappers hide the real program; fail upward to Writes.
         "env" | "command" | "exec" | "nohup" | "xargs" | "sudo" | "doas" | "time" | "nice"
         | "timeout" => RiskClass::Writes,
-        "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "jq" | "echo" | "pwd" | "which"
-        | "test" | "[" => RiskClass::ReadOnly,
+        "ls" | "cat" | "head" | "wc" | "echo" | "pwd" | "which" | "test" | "[" => {
+            RiskClass::ReadOnly
+        }
+        "tail" => {
+            if tail_writes(&args) {
+                RiskClass::Writes
+            } else {
+                RiskClass::ReadOnly
+            }
+        }
+        "grep" | "rg" => {
+            if grep_like_writes(&args) {
+                RiskClass::Writes
+            } else {
+                RiskClass::ReadOnly
+            }
+        }
+        "jq" => {
+            if jq_writes(&args) {
+                RiskClass::Writes
+            } else {
+                RiskClass::ReadOnly
+            }
+        }
         "find" => {
-            if args
-                .iter()
-                .any(|a| *a == "-delete" || *a == "-exec" || *a == "-execdir" || *a == "-ok")
-            {
+            if find_writes(&args) {
                 RiskClass::Writes
             } else {
                 RiskClass::ReadOnly
@@ -352,7 +371,170 @@ fn classify_segment(raw: &str) -> RiskClass {
     }
 }
 
+/// Heuristic for "path looks outside cwd": absolute, home-relative or `..`.
+fn looks_outside_cwd(path: &str) -> bool {
+    let p = path.trim().trim_matches(['"', '\'']);
+    if p.is_empty() {
+        return true;
+    }
+    if p.starts_with('/') || p.starts_with('~') {
+        return true;
+    }
+    p.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn grep_like_writes(args: &[&str]) -> bool {
+    for a in args {
+        if *a == "--" {
+            break;
+        }
+        if matches!(*a, "--pre" | "--pre-glob" | "--search-zip" | "--file")
+            || a.starts_with("--pre=")
+            || a.starts_with("--pre-glob=")
+            || a.starts_with("--search-zip=")
+            || a.starts_with("--file=")
+        {
+            return true;
+        }
+        // Short clusters like -z / -f (or combined -nzf) are denied.
+        if a.starts_with('-')
+            && !a.starts_with("--")
+            && a.len() > 1
+            && a[1..].chars().any(|c| c == 'z' || c == 'f')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_writes(args: &[&str]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            *a,
+            "-delete"
+                | "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+                | "-fls"
+        )
+    })
+}
+
+fn tail_writes(args: &[&str]) -> bool {
+    for a in args {
+        if *a == "--" {
+            break;
+        }
+        if *a == "--follow" || a.starts_with("--follow=") || *a == "--retry" {
+            return true;
+        }
+        if a.starts_with('-')
+            && !a.starts_with("--")
+            && a.len() > 1
+            && a[1..].chars().any(|c| c == 'f' || c == 'F')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn jq_writes(args: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            break;
+        }
+        if let Some(rest) = a
+            .strip_prefix("--rawfile=")
+            .or_else(|| a.strip_prefix("--slurpfile="))
+        {
+            let mut parts = rest.split_whitespace();
+            let _var = parts.next();
+            let path = parts.next().unwrap_or("");
+            if looks_outside_cwd(path) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--rawfile" || a == "--slurpfile" {
+            let path = args.get(i + 2).copied().unwrap_or("");
+            if looks_outside_cwd(path) {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--from-file=") {
+            if looks_outside_cwd(rest) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--from-file" || a == "-f" {
+            let path = args.get(i + 1).copied().unwrap_or("");
+            if looks_outside_cwd(path) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with("-f") && !a.starts_with("--") && a.len() > 2 && looks_outside_cwd(&a[2..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn classify_git(args: &[&str]) -> RiskClass {
+    // Deny config-driven/extension flags and option paths leading outside cwd.
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            break;
+        }
+        if a == "-C" || a == "--git-dir" || a == "--work-tree" {
+            let val = args.get(i + 1).copied().unwrap_or("");
+            if looks_outside_cwd(val) {
+                return RiskClass::Writes;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a
+            .strip_prefix("--git-dir=")
+            .or_else(|| a.strip_prefix("--work-tree="))
+        {
+            if looks_outside_cwd(rest) {
+                return RiskClass::Writes;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "-c" | "--config-env" | "--exec-path" | "--output" | "--ext-diff" | "--textconv" | "-o"
+        ) || a.starts_with("--output")
+            || a.starts_with("--config-env=")
+            || a.starts_with("--exec-path=")
+            || (a.starts_with("-o") && !a.starts_with("--"))
+            || (a.starts_with("-c") && !a.starts_with("--"))
+        {
+            return RiskClass::Writes;
+        }
+        i += 1;
+    }
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i];
@@ -629,5 +811,71 @@ mod tests {
         assert!(classify("cargo test") >= Build);
         let continued = format!("echo hi {}{}ls", '\\', '\n');
         assert_eq!(classify(&continued), Writes);
+    }
+
+    #[test]
+    fn classify_readonly_programs_allowlist_flags() {
+        use RiskClass::*;
+        for (cmd, expected) in [
+            ("rg --pre=sh pattern .", Writes),
+            ("rg --pre-glob '*.rs' foo .", Writes),
+            ("rg -z foo", Writes),
+            ("grep -f patterns file", Writes),
+            ("grep --file=/tmp/patterns file", Writes),
+            ("grep -n foo file", ReadOnly),
+            ("rg -n --glob '*.rs' foo .", ReadOnly),
+            ("find . -fprint /tmp/out", Writes),
+            ("find . -fprint0 /tmp/out", Writes),
+            ("find . -fprintf /tmp/out '%p'", Writes),
+            ("find . -fls /tmp/out", Writes),
+            ("find . -ok rm {} +", Writes),
+            ("find . -okdir rm {} +", Writes),
+            ("find . -name '*.rs'", ReadOnly),
+            ("git -C /etc status", Writes),
+            ("git -C sub status", ReadOnly),
+            ("git --git-dir=/tmp/repo status", Writes),
+            ("git --work-tree /tmp/wt status", Writes),
+            ("git -c core.pager=evil status", Writes),
+            ("git --config-env=core.pager=EVIL status", Writes),
+            ("git --exec-path=/tmp status", Writes),
+            ("git diff --output=/tmp/out", Writes),
+            ("git log -o /tmp/out", Writes),
+            ("git diff --ext-diff", Writes),
+            ("git show --textconv HEAD", Writes),
+            ("git log --oneline -5", ReadOnly),
+            ("tail -f log", Writes),
+            ("tail -F log", Writes),
+            ("tail --follow=name log", Writes),
+            ("tail -n 5 log", ReadOnly),
+            ("jq --rawfile x /etc/passwd .", Writes),
+            ("jq --slurpfile x /tmp/a .", Writes),
+            ("jq -f /tmp/filter.jq .", Writes),
+            ("jq -f local.jq .", ReadOnly),
+            ("jq .ok data.json", ReadOnly),
+            ("head -n 5 f", ReadOnly),
+            ("cat -n f", ReadOnly),
+            ("ls -la", ReadOnly),
+            ("wc -l f", ReadOnly),
+            ("echo -n hi", ReadOnly),
+            ("pwd -P", ReadOnly),
+            ("which -a cargo", ReadOnly),
+            ("test -f x", ReadOnly),
+            ("[ -f x ]", ReadOnly),
+        ] {
+            assert_eq!(classify(cmd), expected, "command={cmd}");
+        }
+        // Every item in the review's bypass list is at least Writes.
+        for cmd in [
+            "echo hi & touch /tmp/x",
+            "cat <(curl -s https://example.com)",
+            "GIT_EXTERNAL_DIFF=/tmp/evil.sh git diff",
+            "LD_PRELOAD=/tmp/x.so ls",
+            "rg --pre=sh pattern .",
+            "find . -fprint /tmp/out",
+            "git diff --output=/tmp/out",
+            "ls ( touch /tmp/x )",
+        ] {
+            assert!(classify(cmd) >= Writes, "bypass command={cmd}");
+        }
     }
 }
