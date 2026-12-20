@@ -187,6 +187,10 @@ pub struct Node {
     pub updated: String,
     #[serde(default)]
     pub last_reinforced: String,
+    /// Structured metadata set by code (e.g. Candidate/Sheet scout fields).
+    /// Omitted from JSON when empty so old op-log lines remain compatible.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub meta: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -520,6 +524,13 @@ impl Mind {
                 "refusing to store what looks like a secret or credential in mind".to_string(),
             );
         }
+        let meta_json = serde_json::to_string(&n.meta).map_err(|e| e.to_string())?;
+        if meta_json.len() > 4096 {
+            return Err(format!(
+                "mind node meta exceeds 4 KB limit ({} bytes)",
+                meta_json.len()
+            ));
+        }
         n.title = sanitize_text(&n.title, TITLE_LIMIT);
         n.body = sanitize_text(&n.body, BODY_LIMIT);
         n.updated = if n.updated.trim().is_empty() {
@@ -645,6 +656,7 @@ impl Mind {
                 created: now.clone(),
                 updated: now.clone(),
                 last_reinforced: now,
+                meta: serde_json::Map::new(),
             };
             if let Some(s) = session {
                 record_session(&mut n.sessions, s);
@@ -1136,6 +1148,7 @@ pub fn sync_capabilities_at(
                     created: now.clone(),
                     updated: now.clone(),
                     last_reinforced: now.clone(),
+                    meta: serde_json::Map::new(),
                 };
                 mind.upsert_node(node)?;
             }
@@ -1253,6 +1266,56 @@ fn tokenize(s: &str) -> Vec<String> {
     out
 }
 
+/// Canonical candidate URL: lowercase scheme/host, strip query/fragment,
+/// trailing slashes, and a trailing `.git`.
+pub fn canonical_candidate_url(url: &str) -> String {
+    let mut s = url.trim().to_string();
+    if let Some(i) = s.find('#') {
+        s.truncate(i);
+    }
+    if let Some(i) = s.find('?') {
+        s.truncate(i);
+    }
+    if let Some((scheme_raw, rest)) = s.split_once("://") {
+        let scheme = scheme_raw.to_ascii_lowercase();
+        let (host_port, path_raw) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let mut host = host_port.to_ascii_lowercase();
+        if host.ends_with(":443") && scheme == "https" {
+            host.truncate(host.len() - 4);
+        } else if host.ends_with(":80") && scheme == "http" {
+            host.truncate(host.len() - 3);
+        }
+        let mut path = path_raw.to_string();
+        while path.ends_with('/') {
+            path.pop();
+        }
+        if path.to_ascii_lowercase().ends_with(".git") {
+            let new_len = path.len() - 4;
+            path.truncate(new_len);
+        }
+        while path.ends_with('/') {
+            path.pop();
+        }
+        format!("{scheme}://{host}{path}")
+    } else {
+        while s.ends_with('/') {
+            s.pop();
+        }
+        s.to_ascii_lowercase()
+    }
+}
+
+pub fn candidate_key(url: &str) -> String {
+    format!("candidate:{}", canonical_candidate_url(url))
+}
+
+pub fn sheet_key(candidate_node_id: &str) -> String {
+    format!("sheet:{candidate_node_id}")
+}
+
 pub fn node_id(kind: NodeKind, key: Option<&str>, title: &str, created: &str) -> String {
     let seed = match key {
         Some(k) if !k.is_empty() => format!("{}:{}", kind.label(), k),
@@ -1360,6 +1423,7 @@ fn record_gap_on(
             created: now.clone(),
             updated: now.clone(),
             last_reinforced: now,
+            meta: serde_json::Map::new(),
         };
         mind.upsert_node(node)?
     };
@@ -1916,6 +1980,7 @@ mod tests {
             created: now.clone(),
             updated: now.clone(),
             last_reinforced: now,
+            meta: serde_json::Map::new(),
         }
     }
 
@@ -2313,6 +2378,7 @@ mod gap_tests {
             created: String::new(),
             updated: String::new(),
             last_reinforced: String::new(),
+            meta: serde_json::Map::new(),
         };
         cap.created = utc_now_iso();
         cap.updated = cap.created.clone();
@@ -2553,6 +2619,7 @@ mod notes_tests {
             created: now.clone(),
             updated: now.clone(),
             last_reinforced: now,
+            meta: serde_json::Map::new(),
         };
         mind.upsert_node(node).unwrap()
     }
@@ -2743,6 +2810,7 @@ mod fence_tests {
             created: now.clone(),
             updated: now.clone(),
             last_reinforced: now,
+            meta: serde_json::Map::new(),
         };
         let fact = {
             let mut mind = Mind::load_at(&dir).unwrap();
@@ -2882,5 +2950,130 @@ mod concurrency_tests {
             .expect("compact race gap exists");
         assert_eq!(node.demand, 100.0);
         assert_eq!(node.occurrences, 100);
+    }
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+
+    fn node_with_key(kind: NodeKind, key: &str, title: &str) -> Node {
+        let now = utc_now_iso();
+        Node {
+            id: String::new(),
+            kind,
+            key: Some(key.to_string()),
+            title: title.to_string(),
+            body: "body".to_string(),
+            tags: vec![],
+            source: Source::default(),
+            status: NodeStatus::Active,
+            demand: 0.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: now.clone(),
+            updated: now.clone(),
+            last_reinforced: now,
+            meta: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn old_op_log_lines_without_meta_still_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let line = serde_json::json!({
+            "op": "upsert",
+            "node": {
+                "id": "n_old",
+                "kind": "fact",
+                "key": "fact:old",
+                "title": "old node",
+                "body": "legacy line"
+            }
+        });
+        fs::write(tmp.path().join("nodes.jsonl"), format!("{line}\n")).unwrap();
+        let mind = Mind::load_at(tmp.path()).unwrap();
+        let n = mind.get("n_old").expect("old node loads");
+        assert_eq!(n.title, "old node");
+        assert!(n.meta.is_empty());
+    }
+
+    #[test]
+    fn node_meta_serialized_cap_is_4kb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mind = Mind::load_at(tmp.path()).unwrap();
+        let mut n = node_with_key(NodeKind::Fact, "fact:big-meta", "big meta");
+        n.meta.insert(
+            "blob".to_string(),
+            serde_json::Value::String("x".repeat(5000)),
+        );
+        let err = mind.upsert_node(n).unwrap_err();
+        assert!(err.contains("meta exceeds 4 KB"), "{err}");
+        let mut ok = node_with_key(NodeKind::Fact, "fact:small-meta", "small meta");
+        ok.meta.insert(
+            "source".to_string(),
+            serde_json::Value::String("github".into()),
+        );
+        let saved = mind.upsert_node(ok).unwrap();
+        let reloaded = Mind::load_at(tmp.path()).unwrap();
+        assert_eq!(reloaded.get(&saved.id).unwrap().meta["source"], "github");
+    }
+
+    #[test]
+    fn candidate_url_key_canonicalizes_variants_to_one_key() {
+        let variants = [
+            "https://github.com/Owner/Repo",
+            "https://GitHub.com/Owner/Repo",
+            "HTTPS://GITHUB.COM/Owner/Repo/",
+            "https://github.com/Owner/Repo.git",
+            "https://github.com/Owner/Repo?tab=readme",
+            "https://github.com/Owner/Repo#readme",
+            "  https://github.com/Owner/Repo.git/?x=1#frag  ",
+            "https://github.com:443/Owner/Repo/",
+        ];
+        for v in variants {
+            assert_eq!(
+                candidate_key(v),
+                "candidate:https://github.com/Owner/Repo",
+                "variant {v}"
+            );
+        }
+        let sheet = sheet_key("n_candidate123");
+        assert_eq!(sheet, "sheet:n_candidate123");
+    }
+
+    #[test]
+    fn rescouted_candidate_updates_rather_than_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = candidate_key("https://github.com/Owner/Repo.git");
+        let mut mind = Mind::load_at(tmp.path()).unwrap();
+        let mut first = node_with_key(NodeKind::Candidate, &key, "Repo old");
+        first
+            .meta
+            .insert("stars".to_string(), serde_json::json!(10));
+        let saved1 = mind.upsert_node(first).unwrap();
+        let mut second = node_with_key(
+            NodeKind::Candidate,
+            &candidate_key("https://GitHub.com/Owner/Repo?ref=main"),
+            "Repo new",
+        );
+        second
+            .meta
+            .insert("stars".to_string(), serde_json::json!(42));
+        second.updated = "2026-12-20T00:00:00Z".to_string();
+        let saved2 = mind.upsert_node(second).unwrap();
+        assert_eq!(saved1.id, saved2.id);
+        let reloaded = Mind::load_at(tmp.path()).unwrap();
+        let candidates: Vec<&Node> = reloaded
+            .all_nodes()
+            .into_iter()
+            .filter(|n| n.kind == NodeKind::Candidate)
+            .collect();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].title, "Repo new");
+        assert_eq!(candidates[0].meta["stars"], 42);
     }
 }

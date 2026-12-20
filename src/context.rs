@@ -355,6 +355,7 @@ mod tests {
                 created: now.clone(),
                 updated: now.clone(),
                 last_reinforced: now,
+                meta: serde_json::Map::new(),
             };
             mind.upsert_node(fact).unwrap();
         }

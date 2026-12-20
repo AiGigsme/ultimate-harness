@@ -2452,6 +2452,7 @@ mod mind_tool_tests {
                 created: now.clone(),
                 updated: now.clone(),
                 last_reinforced: now,
+                meta: serde_json::Map::new(),
             };
             mind.upsert_node(node).unwrap();
         }
@@ -2501,6 +2502,7 @@ mod mind_query_fence_tests {
                 created: now.clone(),
                 updated: now.clone(),
                 last_reinforced: now,
+                meta: serde_json::Map::new(),
             };
             mind.upsert_node(node).unwrap();
         }
@@ -2546,6 +2548,7 @@ mod mind_query_neighbor_tests {
             created: now.clone(),
             updated: now.clone(),
             last_reinforced: now,
+            meta: serde_json::Map::new(),
         }
     }
 
