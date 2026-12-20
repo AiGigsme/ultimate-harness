@@ -22,6 +22,7 @@ use crate::mind;
 use crate::plays::{self, PlayRunOptions};
 use crate::provider::{self, ApiKind, TargetRequest, UserSelection};
 use crate::sandbox::{self, ResolvedSandbox, SandboxMode};
+use crate::scout;
 use crate::skills;
 use crate::tasks;
 use crate::tools::{self, ApprovalMode};
@@ -155,8 +156,15 @@ MEMORY & SKILLS
   recall [query]                  Search saved facts
   memory list|add|edit|forget|search|compact|sessions
   gap <text...> [--json]          Record a user gap in the persistent user-level Mind graph
-  mind [stats|list|show|query|gaps|link|archive|sync|compact] [--json]
-                                  Inspect/manage the persistent Mind graph (gaps, capabilities, notes)
+  mind [stats|list|show|query|gaps|candidates|link|archive|sync|compact] [--json]
+                                  Inspect/manage the persistent Mind graph (gaps, capabilities, notes, candidates)
+  scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json]
+                                  Research top Mind Gaps into Candidates + Sheets (GET-only allowlisted HTTPS)
+  scout status [--json]           Recent scout runs, eligible gaps/cooldowns, source health
+  scout schedule --print [--hour H]
+                                  Print (never install) a launchd plist / crontab line for daily scout
+  mind candidates [--eligible] [--gap ID] [--limit N] [--json]
+                                  List researched Candidates sorted by relevance then stars
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
   learn [latest|SESSION] [--json] Distill a session into a learned skill + memory fact
   campaign <task>... [--concurrency N] [--background] [--json]
@@ -2131,7 +2139,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -2798,12 +2806,14 @@ fn cmd_mind(args: &[String]) -> i32 {
             ("--json", ""),
             ("--read-only", ""),
             ("--all", ""),
+            ("--eligible", ""),
         ],
         &[
             ("--workspace", "-C"),
             ("--limit", ""),
             ("--kind", ""),
             ("--confidence", ""),
+            ("--gap", ""),
         ],
     ) {
         Ok(p) => p,
@@ -2814,10 +2824,10 @@ fn cmd_mind(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh mind [stats|list|show|query|gaps|link|archive|sync|compact] [options]\n\n\
+            "USAGE: uh mind [stats|list|show|query|gaps|candidates|link|archive|sync|compact] [options]\n\n\
 Inspect and manage the persistent user-level Mind graph (~/.ultimate-harness/mind, HARNESS_HOME overrides). Reads are always allowed; --read-only denies mutations (link/archive/sync/compact).\n\n\
-SUBCOMMANDS:\n  stats                         Graph counts, top gaps, skipped lines, last capability sync\n  list [--kind K] [--limit N] [--all]\n                                List nodes (archived hidden unless --all)\n  show <id|key>                 Show one node and its edges/neighbors\n  query <terms...> [--kind K] [--limit N]\n                                Lexical search over Mind nodes\n  gaps [--limit N] [--all]      Top gaps by decayed effective demand for this project (or all)\n  link <from> <to> <kind> [--confidence F]\n                                Add an edge (belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)\n  archive <id|key>              Archive a node (hidden from search/injection)\n  sync                          Sync built-in/custom/MCP tools and skills into Mind capabilities\n  compact                       Rewrite op logs to snapshots without losing state\n\n\
-OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidence F, --all"
+SUBCOMMANDS:\n  stats                         Graph counts, top gaps, skipped lines, last capability sync\n  list [--kind K] [--limit N] [--all]\n                                List nodes (archived hidden unless --all)\n  show <id|key>                 Show one node and its edges/neighbors\n  query <terms...> [--kind K] [--limit N]\n                                Lexical search over Mind nodes\n  gaps [--limit N] [--all]      Top gaps by decayed effective demand for this project (or all)\n  candidates [--eligible] [--gap ID] [--limit N]\n                                List Candidate nodes sorted by relevance-to-gap then stars\n  link <from> <to> <kind> [--confidence F]\n                                Add an edge (belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)\n  archive <id|key>              Archive a node (hidden from search/injection)\n  sync                          Sync built-in/custom/MCP tools and skills into Mind capabilities\n  compact                       Rewrite op logs to snapshots without losing state\n\n\
+OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidence F, --all, --eligible, --gap ID"
         );
         return 0;
     }
@@ -3117,6 +3127,83 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
             }
             0
         }
+        "candidates" => {
+            let mut limit = 50usize;
+            if let Some(raw) = p.value("--limit") {
+                match raw.parse::<usize>() {
+                    Ok(n) => limit = n.clamp(1, 500),
+                    Err(_) => {
+                        ui::err(&format!("invalid --limit `{raw}`"));
+                        return 2;
+                    }
+                }
+            }
+            match mind::Mind::load_at(&dir) {
+                Ok(m) => {
+                    let rows =
+                        scout::candidate_rows(&m, p.flag("--eligible"), p.value("--gap"), limit);
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"candidates": rows, "count": rows.len()})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if rows.is_empty() {
+                        println!("{}", ui::dim("No matching candidates."));
+                    } else {
+                        for row in &rows {
+                            let meta = &row["meta"];
+                            let name = row["title"].as_str().unwrap_or("?");
+                            let url = row["url"].as_str().unwrap_or("");
+                            let stars = row["stars"].as_u64().unwrap_or(0);
+                            let rel = row["relevance"].as_f64().unwrap_or(0.0);
+                            let lic = if row["license_verified"].as_bool().unwrap_or(false) {
+                                "license ✓"
+                            } else {
+                                "license ✗"
+                            };
+                            let elig = if row["build_eligible"].as_bool().unwrap_or(false) {
+                                "eligible"
+                            } else {
+                                "not eligible"
+                            };
+                            let gaps: Vec<String> = row["linked_gaps"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|g| g["title"].as_str().map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            println!(
+                                "- {} · {} · stars {} · {} · {} · relevance {:.2}{}",
+                                name,
+                                url,
+                                stars,
+                                lic,
+                                elig,
+                                rel,
+                                if gaps.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · gaps: {}", gaps.join(", "))
+                                }
+                            );
+                            if let Some(ls) = meta.get("license_source").and_then(|v| v.as_str()) {
+                                println!("    license_source: {ls}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            }
+            0
+        }
         "link" => {
             if read_only {
                 return deny_ro("mind link");
@@ -3281,6 +3368,334 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
             ui::err(&format!("unknown mind subcommand `{other}`"));
             eprintln!("Run `uh mind --help` for subcommands.");
             2
+        }
+    }
+}
+
+fn format_seconds_ago(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+fn scout_last_run_line(paths: &HarnessPaths) -> String {
+    match scout::last_run(paths) {
+        Some(run) => {
+            let ended = crate::mind::parse_iso_secs(&run.ended_at).unwrap_or(0);
+            let now = crate::mind::parse_iso_secs(&crate::util::utc_now_iso()).unwrap_or(0);
+            let ago = format_seconds_ago(now.saturating_sub(ended));
+            format!(
+                "last run {} · +{} candidates ({} eligible)",
+                ago, run.candidates_added, run.build_eligible
+            )
+        }
+        None => "last run never · +0 candidates (0 eligible)".to_string(),
+    }
+}
+
+fn cmd_scout(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--dry-run", ""),
+            ("--explore-only", ""),
+            ("--no-explore", ""),
+            ("--json", ""),
+            ("--print", ""),
+        ],
+        &[
+            ("--workspace", "-C"),
+            ("--gap", ""),
+            ("--targets", ""),
+            ("--hour", ""),
+        ],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE:\n  uh scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json] [--workspace PATH]\n  uh scout status [--json] [--workspace PATH]\n  uh scout schedule --print [--hour H]\n\nResearch the mind's top Gaps into Candidates + Sheets. Live runs require mind.scout.enabled=true in trusted workspace config; --dry-run fetches/researches and logs the run without writing mind nodes or cooldowns. Network is HTTPS GET only against allowlisted hosts with bounded size/redirects/delay; no code execution, cloning, or downloads. --explore-only skips targeted gap research; --no-explore skips the ~explore_ratio exploration share; --targets N overrides max_targets; --gap filters to one Gap id/key. `schedule --print` prints a launchd plist (macOS) or crontab line (Linux) for daily `uh scout --json` at --hour (default 4) without installing anything."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let sub = p.positionals.first().map(|s| s.as_str());
+    match sub {
+        Some("status") => {
+            let paths = HarnessPaths::new(&root);
+            let snap = scout::status_snapshot(&paths);
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::header(&format!("Scout status — {}", root.display()));
+                ui::key_value(
+                    "enabled",
+                    if snap["enabled"].as_bool().unwrap_or(false) {
+                        "yes"
+                    } else {
+                        "no (live runs disabled; --dry-run still works)"
+                    },
+                );
+                let route = &snap["model_route"];
+                ui::key_value(
+                    "model route",
+                    &if route.is_null() {
+                        "unavailable (fallback keyword mode)".to_string()
+                    } else {
+                        format!(
+                            "{} ({})",
+                            route["label"].as_str().unwrap_or("?"),
+                            if route["local"].as_bool().unwrap_or(false) {
+                                "local"
+                            } else {
+                                "hosted"
+                            }
+                        )
+                    },
+                );
+                let sources: Vec<String> = snap["sources"]["enabled"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ui::key_value(
+                    "sources",
+                    &format!(
+                        "{} · github token {} · searxng {}",
+                        sources.join(", "),
+                        if snap["sources"]["github_token_present"]
+                            .as_bool()
+                            .unwrap_or(false)
+                        {
+                            "present"
+                        } else {
+                            "absent"
+                        },
+                        if snap["sources"]["searxng_configured"]
+                            .as_bool()
+                            .unwrap_or(false)
+                        {
+                            "configured"
+                        } else {
+                            "not configured"
+                        }
+                    ),
+                );
+                let runs = snap["runs"].as_array().cloned().unwrap_or_default();
+                if runs.is_empty() {
+                    ui::key_value("runs", "(none)");
+                } else {
+                    ui::key_value("runs", "");
+                    for r in &runs {
+                        println!(
+                            "    - {} [{}] +{} candidate(s), {} sheet(s), {} eligible, {}s{}{}",
+                            r["run_id"].as_str().unwrap_or("?"),
+                            if r["dry_run"].as_bool().unwrap_or(false) {
+                                "dry-run"
+                            } else {
+                                "live"
+                            },
+                            r["candidates_added"].as_u64().unwrap_or(0),
+                            r["sheets_written"].as_u64().unwrap_or(0),
+                            r["build_eligible"].as_u64().unwrap_or(0),
+                            r["duration_ms"].as_u64().unwrap_or(0) / 1000,
+                            r["budget_ended"]
+                                .as_str()
+                                .map(|b| format!(" · budget={b}"))
+                                .unwrap_or_default(),
+                            if r["fallback_mode"].as_bool().unwrap_or(false) {
+                                " · fallback"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                }
+                let gaps = snap["next_gaps"].as_array().cloned().unwrap_or_default();
+                if gaps.is_empty() {
+                    ui::key_value("next gaps", "(none)");
+                } else {
+                    ui::key_value("next gaps", "");
+                    for g in &gaps {
+                        println!(
+                            "    - {} [{}] effective demand {:.2} · {}{}",
+                            g["title"].as_str().unwrap_or("?"),
+                            g["key"].as_str().unwrap_or("-"),
+                            g["effective_demand"].as_f64().unwrap_or(0.0),
+                            if g["eligible"].as_bool().unwrap_or(false) {
+                                "eligible"
+                            } else {
+                                "cooldown"
+                            },
+                            g["last_scouted_at"]
+                                .as_str()
+                                .map(|a| format!(" · last {}", a))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+            }
+            0
+        }
+        Some("schedule") => {
+            let hour = match p.value("--hour") {
+                Some(raw) => match raw.trim().parse::<u32>() {
+                    Ok(h) if h <= 23 => h,
+                    _ => {
+                        ui::err(&format!("invalid --hour `{raw}` (expected 0-23)"));
+                        return 2;
+                    }
+                },
+                None => 4,
+            };
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("uh"));
+            let log = harness_home().join("mind").join("scout").join("scout.log");
+            println!("{}", scout::schedule_text(&exe, hour, &log));
+            0
+        }
+        Some(other) => {
+            ui::err(&format!("unknown scout subcommand `{other}`"));
+            eprintln!("Run `uh scout --help` for usage.");
+            2
+        }
+        None => {
+            let targets = match p.value("--targets") {
+                Some(raw) => match raw.trim().parse::<usize>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        ui::err(&format!("invalid --targets `{raw}`"));
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            let opts = scout::ScoutOptions {
+                root: root.clone(),
+                dry_run: p.flag("--dry-run"),
+                gap: p
+                    .value("--gap")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                explore_only: p.flag("--explore-only"),
+                no_explore: p.flag("--no-explore"),
+                targets,
+            };
+            match scout::run(opts) {
+                Ok(report) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::header(&format!(
+                            "Scout {} {}",
+                            report.run_id,
+                            if report.dry_run {
+                                "(dry run — no mind writes)"
+                            } else {
+                                ""
+                            }
+                        ));
+                        ui::key_value("targets researched", &report.targets_researched.to_string());
+                        if report.targets_skipped_cooldown > 0 {
+                            ui::key_value(
+                                "skipped (cooldown)",
+                                &report.targets_skipped_cooldown.to_string(),
+                            );
+                        }
+                        ui::key_value(
+                            "candidates",
+                            &format!(
+                                "+{} added, {} updated",
+                                report.candidates_added, report.candidates_updated
+                            ),
+                        );
+                        ui::key_value("sheets written", &report.sheets_written.to_string());
+                        ui::key_value(
+                            "license",
+                            &format!(
+                                "{} verified · {} build-eligible",
+                                report.license_verified, report.build_eligible
+                            ),
+                        );
+                        if !report.sources_exhausted.is_empty() {
+                            ui::key_value(
+                                "sources exhausted",
+                                &report.sources_exhausted.join(", "),
+                            );
+                        }
+                        ui::key_value(
+                            "budget",
+                            report.budget_ended.as_deref().unwrap_or("not exhausted"),
+                        );
+                        ui::key_value(
+                            "mode",
+                            &format!(
+                                "{} · route {} · {}ms",
+                                if report.fallback_mode {
+                                    "fallback keyword mode"
+                                } else {
+                                    "model"
+                                },
+                                report.model_route.as_deref().unwrap_or("(fallback)"),
+                                report.duration_ms
+                            ),
+                        );
+                        ui::key_value("candidates", "");
+                        for c in &report.candidates {
+                            println!(
+                                "    - [{}] {} · {} · {} · relevance {:.2}{}{}",
+                                c.source,
+                                c.name,
+                                c.url,
+                                if c.build_eligible {
+                                    "build-eligible"
+                                } else if c.license_verified {
+                                    "license ✓ / not eligible"
+                                } else {
+                                    "license-blocked"
+                                },
+                                c.relevance,
+                                if c.has_sheet {
+                                    " · sheet"
+                                } else {
+                                    " · no-sheet"
+                                },
+                                if c.explore { " · explore" } else { "" }
+                            );
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
         }
     }
 }
@@ -4047,6 +4462,8 @@ fn cmd_status(args: &[String]) -> i32 {
         })
     });
     let mind_info = mind_stats_info(&cfg);
+    let scout_line = scout_last_run_line(&paths);
+    let scout_run = scout::last_run(&paths);
     if p.flag("--json") {
         let v = json!({
             "version": VERSION,
@@ -4080,6 +4497,10 @@ fn cmd_status(args: &[String]) -> i32 {
             "latest_session": latest,
             "project_state_at": info.as_ref().map(|i| i.generated_at.clone()),
             "mind": mind_info,
+            "scout": {
+                "summary": scout_line,
+                "last_run": scout_run,
+            },
         });
         println!(
             "{}",
@@ -4179,6 +4600,7 @@ fn cmd_status(args: &[String]) -> i32 {
         ),
     );
     ui::key_value("mind", &mind_info_line(&mind_info));
+    println!("scout: {scout_line}");
     ui::key_value(
         "sessions",
         &format!(
@@ -5464,6 +5886,63 @@ fn cmd_doctor(args: &[String]) -> i32 {
         }
         Err(e) => checks.push(check_value("mind", "warn", &format!("unavailable: {e}"))),
     }
+    let scout_cfg = &cfg.mind.scout;
+    let scout_route = match crate::orchestrator::preview_route(
+        &paths.root,
+        Some("scout"),
+        &["worker", "director"],
+    ) {
+        Ok(r) => format!("{} ({})", r.label, if r.local { "local" } else { "hosted" }),
+        Err(e) => format!("unavailable ({e})"),
+    };
+    let github_token_present = crate::credentials::env_or_stored("GITHUB_TOKEN")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let last_run_desc = match scout::last_run(&paths) {
+        Some(r) => format!(
+            "{} at {} result: {} ({}, +{} candidate(s), {} eligible, {}s{})",
+            r.run_id,
+            if r.ended_at.is_empty() {
+                r.started_at.as_str()
+            } else {
+                r.ended_at.as_str()
+            },
+            if r.budget_ended.is_some() {
+                "budget-ended"
+            } else {
+                "completed"
+            },
+            if r.dry_run { "dry-run" } else { "live" },
+            r.candidates_added,
+            r.build_eligible,
+            r.duration_ms / 1000,
+            r.budget_ended
+                .as_deref()
+                .map(|b| format!(", budget={b}"))
+                .unwrap_or_default(),
+        ),
+        None => "never".to_string(),
+    };
+    checks.push(check_value(
+        "scout",
+        "pass",
+        &format!(
+            "{}; model route for scout: {}; sources: [{}]; github token: {}; last run: {}",
+            if scout_cfg.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            scout_route,
+            scout_cfg.sources.join(", "),
+            if github_token_present {
+                "present"
+            } else {
+                "absent"
+            },
+            last_run_desc
+        ),
+    ));
     let custom = plays::load_custom_plays(&paths);
     checks.push(match custom {
         Ok(p) => check_value(
@@ -6000,6 +6479,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "recall",
     "gap",
     "mind",
+    "scout",
     "skill",
     "skills",
     "hooks",
@@ -6041,6 +6521,9 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--note",
     "--suite",
     "--session",
+    "--gap",
+    "--hour",
+    "--targets",
 ];
 const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--yes",
@@ -6067,6 +6550,9 @@ const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--apply",
     "--no-init",
     "--allow-home",
+    "--explore-only",
+    "--no-explore",
+    "--eligible",
 ];
 
 /// Split `uh --workspace X understand --json` into `uh understand --workspace X --json`.
@@ -6175,6 +6661,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "completions" => cmd_completions(rest),
         "gap" => cmd_gap(rest),
         "mind" => cmd_mind(rest),
+        "scout" => cmd_scout(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];
             a.extend_from_slice(rest);

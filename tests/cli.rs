@@ -4791,3 +4791,447 @@ fn unsandboxed_auto_guard_end_to_end() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+// ---- Scout v0.14 fixture server + tests ----
+fn model_content_response(content: &str) -> String {
+    serde_json::json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string()
+}
+
+/// Local fixture server implementing the GitHub/raw/license endpoints used by
+/// scout tests (no real network). Returns base URL `http://127.0.0.1:PORT`.
+fn scout_fixture_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let search = include_str!("fixtures/scout/github_search.json");
+        let license = include_str!("fixtures/scout/github_license.json");
+        let repo = r#"{"full_name":"acme/pdf-reader","description":"Read PDFs in Rust","stargazers_count":123,"pushed_at":"2026-11-01T00:00:00Z","archived":false,"language":"Rust","license":{"spdx_id":"MIT"},"default_branch":"main"}"#;
+        loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let path = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, body): (u16, String) = if path.contains("/search/repositories") {
+                (200, search.to_string())
+            } else if path.contains("/repos/acme/pdf-reader/license") {
+                (200, license.to_string())
+            } else if path.contains("/repos/acme/pdf-reader") {
+                (200, repo.to_string())
+            } else if path.contains("README.md") {
+                (
+                    200,
+                    "PDF reader README excerpt: parse pdf files.".to_string(),
+                )
+            } else {
+                (404, "{\"message\":\"Not Found\"}".to_string())
+            };
+            let reason = if status == 200 { "OK" } else { "Not Found" };
+            let out = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(out.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+fn scout_model_responses() -> Vec<String> {
+    vec![
+        model_content_response(r#"{"queries":["pdf reader"]}"#),
+        model_content_response(
+            r#"{"scores":[{"url":"https://github.com/acme/pdf-reader","relevance":0.8},{"url":"https://github.com/acme/old-scan","relevance":0.1}]}"#,
+        ),
+        model_content_response(
+            r#"{"what":"Reads PDFs","fit":"Fits the PDF gap","integration":"library","how_to_try":"Add as dependency","risks":["small maintainer base"],"needs_exec":false,"needs_network":false,"needs_write":false,"confidence":0.7}"#,
+        ),
+    ]
+}
+
+fn snapshot_dir(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = match fs::read_dir(dir) {
+        Ok(rd) => rd
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().to_string(),
+                    fs::read(e.path()).unwrap_or_default(),
+                )
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    files
+}
+
+fn write_scout_config(env: &TestEnv, model_base: &str, extra_scout: &str) {
+    let text = format!(
+        r#"{{"version":1,"hierarchy":{{"scout":{{"provider":"custom","model":"scout-model","base_url":"{}"}}}},"mind":{{"scout":{{"enabled":true,"sources":["github"],"explore_ratio":0.0,"max_targets":1,"per_target_candidates":3,"max_fetches":30,"max_model_calls":20,"max_minutes":5,"min_delay_ms":0{extra_scout}}}}}}}"#,
+        model_base
+    );
+    env.write(".harness/config.json", &text);
+}
+
+#[test]
+fn scout_dry_run_live_pipeline_cooldown_demand_bypass_status_and_candidates() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.run(&["gap", "need a pdf reader"]);
+    let fixture = scout_fixture_server();
+    let (model_base, _model_rx) = scripted_server(scout_model_responses());
+    write_scout_config(&env, &model_base, "");
+    let scout_envs = [
+        ("HARNESS_TEST_SCOUT_GITHUB_URL", fixture.as_str()),
+        ("HARNESS_TEST_SCOUT_RAW_URL", fixture.as_str()),
+    ];
+    let mind_dir = env.home.join("mind");
+    let before = snapshot_dir(&mind_dir);
+    let out = env.run_env(&["scout", "--dry-run", "--json"], &scout_envs);
+    assert!(
+        out.status.success(),
+        "scout dry-run failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let dry: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["targets_researched"], 1, "{dry}");
+    assert_eq!(dry["candidates_added"], 1, "{dry}");
+    assert_eq!(dry["sheets_written"], 1, "{dry}");
+    assert_eq!(dry["license_verified"], 1, "{dry}");
+    assert_eq!(dry["build_eligible"], 1, "{dry}");
+    assert_eq!(dry["candidates"][0]["name"], "acme/pdf-reader");
+    assert_eq!(dry["candidates"][0]["dry_run"], true);
+    assert_eq!(
+        before,
+        snapshot_dir(&mind_dir),
+        "dry-run must not write mind nodes/counters"
+    );
+    // Run log exists and is marked dry.
+    let trace = env.run(&["trace", "latest", "--json"]);
+    assert!(trace.status.success(), "{}", stderr(&trace));
+    let ev: Value = serde_json::from_slice(&trace.stdout).unwrap();
+    let session_id = ev["session"].as_str().unwrap_or("");
+    assert!(session_id.starts_with("scout-"), "latest trace: {ev}");
+    let start = ev["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e.get("type").and_then(|t| t.as_str()) == Some("scout_run"))
+        .expect("scout_run event");
+    assert_eq!(start["dry_run"], true);
+
+    // Live run writes Candidate + Sheet + Addresses edge and license metadata.
+    let (model_base2, _model_rx2) = scripted_server(scout_model_responses());
+    write_scout_config(&env, &model_base2, "");
+    let out = env.run_env(&["scout", "--json"], &scout_envs);
+    assert!(
+        out.status.success(),
+        "live scout failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let live: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(live["dry_run"], false);
+    assert_eq!(live["candidates_added"], 1, "{live}");
+    assert_eq!(live["sheets_written"], 1, "{live}");
+    assert_eq!(live["build_eligible"], 1, "{live}");
+    assert_eq!(live["fallback_mode"], false, "{live}");
+    let out = env.run(&["mind", "candidates", "--eligible", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let cands: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cands["count"], 1, "{cands}");
+    let candidate = &cands["candidates"][0];
+    assert_eq!(candidate["title"], "acme/pdf-reader");
+    assert_eq!(candidate["meta"]["build_eligible"], true);
+    assert_eq!(candidate["meta"]["license_verified"], true);
+    assert_eq!(candidate["meta"]["license_source"], "license_file");
+    assert_eq!(candidate["meta"]["source"], "github");
+    assert_eq!(candidate["meta"]["stars"], 123);
+    assert!(
+        candidate["linked_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["title"] == "need a pdf reader")
+    );
+    assert!(
+        !candidate["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "license-blocked" || t == "no-sheet")
+    );
+
+    // Cooldown skip on immediate re-run: no research, no candidates added.
+    let out = env.run_env(&["scout", "--json"], &scout_envs);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let cooled: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cooled["targets_skipped_cooldown"], 1, "{cooled}");
+    assert_eq!(cooled["targets_researched"], 0, "{cooled}");
+    assert_eq!(cooled["candidates_added"], 0, "{cooled}");
+
+    // Demand rise >= 1.0 bypasses cooldown and updates existing candidate.
+    env.run(&["gap", "need a pdf reader"]);
+    let (model_base3, _model_rx3) = scripted_server(scout_model_responses());
+    write_scout_config(&env, &model_base3, "");
+    let out = env.run_env(&["scout", "--json"], &scout_envs);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let renewed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(renewed["targets_researched"], 1, "{renewed}");
+    assert_eq!(renewed["candidates_added"], 0, "{renewed}");
+    assert_eq!(renewed["candidates_updated"], 1, "{renewed}");
+    let out = env.run(&["mind", "candidates", "--json"]);
+    let cands: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cands["count"], 1, "re-scout updates instead of duplicating");
+
+    // scout status shows recent runs, cooldown state and source health.
+    let out = env.run(&["scout", "status", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(status["runs"].as_array().unwrap().len() >= 4, "{status}");
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["sources"]["github_token_present"], false);
+    assert!(
+        status["next_gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["title"] == "need a pdf reader")
+    );
+
+    // schedule --print only prints and never installs/creates files.
+    let out = env.run(&["scout", "schedule", "--print", "--hour", "5"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("scout") && text.contains("--json"), "{text}");
+    assert!(text.contains("scout.log"), "{text}");
+    assert!(text.contains('5'), "{text}");
+    assert!(
+        !env.home.join("mind/scout").exists(),
+        "schedule --print must not create install/log directories"
+    );
+
+    // doctor reports scout enabled/model/sources/token/last run (never token value).
+    let out = env.run(&["doctor", "--json"]);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let scout_check = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "scout")
+        .expect("doctor scout check");
+    let detail = scout_check["detail"].as_str().unwrap();
+    assert!(detail.contains("enabled"), "{detail}");
+    assert!(detail.contains("sources: [github]"), "{detail}");
+    assert!(detail.contains("github token: absent"), "{detail}");
+    assert!(detail.contains("last run:"), "{detail}");
+
+    // uh status prints the one-line scout summary.
+    let out = env.run(&["status"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("scout: last run "),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("candidates ("), "{}", stdout(&out));
+}
+
+#[test]
+fn scout_budget_exhaustion_and_unreachable_model_fallback_no_sheet() {
+    // Budget exhaustion (max_minutes=0) ends cleanly and reports which budget.
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.run(&["gap", "need a pdf reader"]);
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"hierarchy":{"scout":{"provider":"custom","model":"scout-model","base_url":"http://127.0.0.1:1/v1"}},"mind":{"scout":{"enabled":true,"sources":["github"],"explore_ratio":0.0,"max_minutes":0,"min_delay_ms":0}}}"#,
+    );
+    let out = env.run(&["scout", "--json"]);
+    assert!(
+        out.status.success(),
+        "budget-exhausted scout should finish cleanly: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["budget_ended"], "max_minutes", "{rep}");
+    assert_eq!(rep["targets_researched"], 0, "{rep}");
+
+    // Unreachable model -> deterministic keyword fallback, candidates tagged no-sheet.
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.run(&["gap", "need a pdf reader"]);
+    let fixture = scout_fixture_server();
+    write_scout_config(&env, "http://127.0.0.1:1/v1", "");
+    let scout_envs = [
+        ("HARNESS_TEST_SCOUT_GITHUB_URL", fixture.as_str()),
+        ("HARNESS_TEST_SCOUT_RAW_URL", fixture.as_str()),
+    ];
+    let out = env.run_env(&["scout", "--json"], &scout_envs);
+    assert!(
+        out.status.success(),
+        "fallback scout failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["fallback_mode"], true, "{rep}");
+    assert_eq!(rep["candidates_added"], 1, "{rep}");
+    assert_eq!(rep["sheets_written"], 0, "{rep}");
+    assert_eq!(rep["candidates"][0]["has_sheet"], false, "{rep}");
+    let out = env.run(&["mind", "candidates", "--json"]);
+    let cands: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let tags: Vec<&str> = cands["candidates"][0]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(tags.contains(&"no-sheet"), "tags={tags:?}");
+}
+
+#[test]
+fn scout_dashboard_dry_run_requires_token_and_candidates_filter() {
+    use std::io::{BufRead, BufReader};
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"hierarchy":{"scout":{"provider":"custom","model":"m","base_url":"http://127.0.0.1:1/v1"}},"mind":{"scout":{"sources":[],"explore_ratio":0.0}}}"#,
+    );
+    let mind_dir = env.home.join("mind");
+    fs::create_dir_all(&mind_dir).unwrap();
+    let now = "2026-12-20T00:00:00Z";
+    let nodes = [
+        serde_json::json!({"op":"upsert","node":{"id":"n_cand_ok","kind":"candidate","key":"candidate:https://github.com/acme/pdf-reader","title":"acme/pdf-reader","url":"https://github.com/acme/pdf-reader","status":"active","pull":0.0,"created":now,"updated":now,"last_reinforced":now,"meta":{"build_eligible":true,"license_verified":true,"license_source":"license_file","source":"github","stars":123}}}),
+        serde_json::json!({"op":"upsert","node":{"id":"n_cand_blocked","kind":"candidate","key":"candidate:https://github.com/acme/gpl-tool","title":"acme/gpl-tool","url":"https://github.com/acme/gpl-tool","status":"active","pull":0.0,"created":now,"updated":now,"last_reinforced":now,"meta":{"build_eligible":false,"license_verified":false,"license_source":"license_file","source":"github","stars":999}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    fs::write(mind_dir.join("nodes.jsonl"), nodes).unwrap();
+    let out = env.run(&["mind", "candidates", "--eligible", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let eligible: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(eligible["count"], 1, "{eligible}");
+    assert_eq!(eligible["candidates"][0]["title"], "acme/pdf-reader");
+    let out = env.run(&["mind", "candidates", "--json"]);
+    let all: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(all["count"], 2, "{all}");
+
+    let mut child = env
+        .cmd(&["dashboard", "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Dashboard: ") {
+            url = rest.to_string();
+            break;
+        }
+    }
+    assert!(url.starts_with("http://127.0.0.1:"), "no url: {url}");
+    let (host_port, token) = url
+        .trim_start_matches("http://")
+        .split_once("/?token=")
+        .unwrap();
+    let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
+    let (status, html) = http_request(port, "GET", "/", Some(token), None);
+    assert_eq!(status, 200);
+    assert!(html.contains("Run scout (dry run)"), "missing scout button");
+    assert!(
+        html.contains("mindCandidateRows"),
+        "missing candidates table"
+    );
+
+    // Token required for the dry-run endpoint.
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/scout/dry-run",
+        None,
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 403);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/scout/dry-run",
+        Some(token),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let started: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["status"], "running");
+    let (status, body) = http_request(port, "GET", "/api/scout/status", Some(token), None);
+    assert_eq!(status, 200, "{body}");
+    let st: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        ["running", "done", "idle", "error"].contains(&st["status"].as_str().unwrap_or("")),
+        "{st}"
+    );
+    let (status, body) = http_request(
+        port,
+        "GET",
+        "/api/mind/candidates?limit=5",
+        Some(token),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let cands: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cands["ok"], true);
+    assert_eq!(cands["count"], 2, "{cands}");
+    let _ = child.kill();
+    let _ = child.wait();
+}

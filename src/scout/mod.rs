@@ -92,11 +92,11 @@ pub struct ScoutReport {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct ScoutLastEntry {
+pub(crate) struct ScoutLastEntry {
     #[serde(default)]
-    at: String,
+    pub(crate) at: String,
     #[serde(default)]
-    demand_at: f64,
+    pub(crate) demand_at: f64,
 }
 
 fn compact_utc_stamp() -> String {
@@ -110,7 +110,7 @@ fn now_epoch_secs() -> u64 {
     crate::mind::parse_iso_secs(&utc_now_iso()).unwrap_or(0)
 }
 
-fn load_scout_last(mind_dir: &std::path::Path) -> BTreeMap<String, ScoutLastEntry> {
+pub(crate) fn load_scout_last(mind_dir: &std::path::Path) -> BTreeMap<String, ScoutLastEntry> {
     let Some(m) = mind::Mind::load_at(mind_dir).ok() else {
         return BTreeMap::new();
     };
@@ -120,7 +120,7 @@ fn load_scout_last(mind_dir: &std::path::Path) -> BTreeMap<String, ScoutLastEntr
     serde_json::from_value::<BTreeMap<String, ScoutLastEntry>>(v).unwrap_or_default()
 }
 
-fn cooldown_blocks(
+pub(crate) fn cooldown_blocks(
     entry: &ScoutLastEntry,
     current_effective_demand: f64,
     cooldown_days: u64,
@@ -1380,6 +1380,316 @@ pub fn run(opts: ScoutOptions) -> Result<ScoutReport, String> {
         if opts.dry_run { "dry-run" } else { "complete" },
     );
     Ok(runner.report)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScoutRunLog {
+    pub run_id: String,
+    pub dry_run: bool,
+    pub started_at: String,
+    pub ended_at: String,
+    pub targets_researched: usize,
+    pub candidates_added: usize,
+    pub candidates_updated: usize,
+    pub sheets_written: usize,
+    pub license_verified: usize,
+    pub build_eligible: usize,
+    pub sources_exhausted: Vec<String>,
+    pub budget_ended: Option<String>,
+    pub duration_ms: u128,
+    pub fallback_mode: bool,
+    pub model_route: Option<String>,
+}
+
+/// Recent scout runs from workspace session traces (`scout-*` session logs),
+/// newest first, capped to `limit`.
+pub fn recent_runs(paths: &HarnessPaths, limit: usize) -> Vec<ScoutRunLog> {
+    let mut out = Vec::new();
+    for sess in memory::list_sessions(paths) {
+        if !sess.id.starts_with("scout-") {
+            continue;
+        }
+        let events = memory::read_session_events(paths, &sess.id);
+        let mut start_ts = String::new();
+        let mut end_ts = String::new();
+        let mut end_event: Option<Value> = None;
+        for ev in &events {
+            if ev.get("type").and_then(|t| t.as_str()) == Some(mind::events::SCOUT_RUN) {
+                match ev.get("phase").and_then(|p| p.as_str()).unwrap_or("") {
+                    "start" => {
+                        start_ts = ev
+                            .get("ts")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                    "end" => {
+                        end_ts = ev
+                            .get("ts")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        end_event = Some(ev.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(end) = end_event else {
+            continue;
+        };
+        let report = end
+            .get("report")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<ScoutReport>(v).ok())
+            .unwrap_or_default();
+        out.push(ScoutRunLog {
+            run_id: report.run_id.clone(),
+            dry_run: end
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(report.dry_run),
+            started_at: start_ts,
+            ended_at: end_ts,
+            targets_researched: report.targets_researched,
+            candidates_added: report.candidates_added,
+            candidates_updated: report.candidates_updated,
+            sheets_written: report.sheets_written,
+            license_verified: report.license_verified,
+            build_eligible: report.build_eligible,
+            sources_exhausted: report.sources_exhausted,
+            budget_ended: report.budget_ended,
+            duration_ms: report.duration_ms,
+            fallback_mode: report.fallback_mode,
+            model_route: report.model_route,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.ended_at
+            .cmp(&a.ended_at)
+            .then_with(|| b.run_id.cmp(&a.run_id))
+    });
+    out.truncate(limit.max(1));
+    out
+}
+
+pub fn last_run(paths: &HarnessPaths) -> Option<ScoutRunLog> {
+    recent_runs(paths, 1).into_iter().next()
+}
+
+/// Candidate JSON rows for CLI/status/dashboard, sorted by relevance-to-gap
+/// descending then stars descending then name. `gap_filter` accepts a Gap id
+/// or key. `eligible_only` keeps `meta.build_eligible == true`.
+pub fn candidate_rows(
+    m: &mind::Mind,
+    eligible_only: bool,
+    gap_filter: Option<&str>,
+    limit: usize,
+) -> Vec<Value> {
+    let gap_node_id: Option<String> = gap_filter.map(|g| {
+        let g = g.trim();
+        if let Some(n) = m.get(g) {
+            n.id.clone()
+        } else {
+            m.all_nodes()
+                .into_iter()
+                .find(|n| n.kind == NodeKind::Gap && n.key.as_deref() == Some(g))
+                .map(|n| n.id.clone())
+                .unwrap_or_else(|| g.to_string())
+        }
+    });
+    let mut rows: Vec<(f64, u64, String, Value)> = Vec::new();
+    for c in m.all_nodes() {
+        if c.kind != NodeKind::Candidate || c.status == NodeStatus::Archived {
+            continue;
+        }
+        if eligible_only && c.meta.get("build_eligible").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let mut relevance = 0.0f64;
+        let mut linked_gaps: Vec<Value> = Vec::new();
+        let mut matched_filter = gap_node_id.is_none();
+        for (edge, other) in m.neighbors(&c.id) {
+            if other.kind != NodeKind::Gap {
+                continue;
+            }
+            linked_gaps.push(json!({"id": other.id, "title": other.title, "key": other.key}));
+            if matches!(edge.kind, EdgeKind::Addresses | EdgeKind::SimilarTo) {
+                relevance = relevance.max(edge.confidence);
+            }
+            if let Some(gid) = &gap_node_id {
+                if other.id == *gid
+                    && matches!(edge.kind, EdgeKind::Addresses | EdgeKind::SimilarTo)
+                {
+                    matched_filter = true;
+                    relevance = edge.confidence;
+                }
+            }
+        }
+        if !matched_filter {
+            continue;
+        }
+        let stars = c.meta.get("stars").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut value = serde_json::to_value(c).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("relevance".into(), json!(relevance));
+            obj.insert("linked_gaps".into(), json!(linked_gaps));
+            obj.insert("stars".into(), json!(stars));
+            obj.insert(
+                "license_verified".into(),
+                json!(
+                    c.meta
+                        .get("license_verified")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                ),
+            );
+            obj.insert(
+                "build_eligible".into(),
+                json!(
+                    c.meta
+                        .get("build_eligible")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                ),
+            );
+        }
+        rows.push((relevance, stars, c.title.clone(), value));
+    }
+    rows.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    rows.truncate(limit.max(1));
+    rows.into_iter().map(|r| r.3).collect()
+}
+
+/// Status snapshot for `uh scout status --json` (read-only).
+pub fn status_snapshot(paths: &HarnessPaths) -> Value {
+    let trusted = crate::config::is_trusted(&paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    let runs = recent_runs(paths, 10);
+    let mind_dir = harness_home().join("mind");
+    let mind_snap = mind::Mind::load_at(&mind_dir).ok();
+    let now_ms = unix_millis();
+    let now_secs = now_epoch_secs();
+    let last_map = load_scout_last(&mind_dir);
+    let mut next_gaps: Vec<Value> = Vec::new();
+    let mut cooldowns = serde_json::Map::new();
+    if let Some(m) = &mind_snap {
+        for (gid, entry) in &last_map {
+            cooldowns.insert(
+                gid.clone(),
+                json!({"at": entry.at, "demand_at": entry.demand_at}),
+            );
+        }
+        for info in m.top_gaps(None, 10, now_ms) {
+            let entry = last_map.get(&info.id);
+            let blocked = entry
+                .map(|e| {
+                    cooldown_blocks(
+                        e,
+                        info.effective_demand,
+                        cfg.mind.scout.cooldown_days,
+                        now_secs,
+                    )
+                })
+                .unwrap_or(false);
+            next_gaps.push(json!({
+                "id": info.id,
+                "title": info.title,
+                "key": info.key,
+                "effective_demand": info.effective_demand,
+                "eligible": !blocked,
+                "cooldown": blocked,
+                "last_scouted_at": entry.map(|e| e.at.clone()),
+            }));
+        }
+    }
+    let exhausted_recent: Vec<String> = runs
+        .iter()
+        .flat_map(|r| r.sources_exhausted.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let route =
+        crate::orchestrator::preview_route(&paths.root, Some("scout"), &["worker", "director"])
+            .ok()
+            .map(|r| {
+                json!({
+                    "label": r.label,
+                    "provider": r.provider,
+                    "model": r.model,
+                    "local": r.local,
+                    "role": r.role,
+                })
+            })
+            .unwrap_or(Value::Null);
+    let token_present = crate::credentials::env_or_stored("GITHUB_TOKEN")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    json!({
+        "enabled": cfg.mind.scout.enabled,
+        "model_route": route,
+        "sources": {
+            "enabled": cfg.mind.scout.sources,
+            "github_token_present": token_present,
+            "searxng_configured": !cfg.mind.scout.searxng_url.trim().is_empty(),
+            "exhausted_recent": exhausted_recent,
+        },
+        "cooldowns": cooldowns,
+        "next_gaps": next_gaps,
+        "runs": runs,
+    })
+}
+
+/// Text to print for `uh scout schedule --print` (never installs anything).
+pub fn schedule_text(exe: &std::path::Path, hour: u32, log: &std::path::Path) -> String {
+    if cfg!(target_os = "macos") {
+        let label = "com.aigigsme.ultimate-harness.scout";
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>scout</string>
+    <string>--json</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>{hour}</integer>
+    <key>Minute</key><integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>
+# Install (copy/paste; this command never installs anything):
+#   mkdir -p ~/Library/LaunchAgents
+#   pbpaste > ~/Library/LaunchAgents/{label}.plist   # after copying the plist above
+#   launchctl load ~/Library/LaunchAgents/{label}.plist
+"#,
+            exe = exe.display(),
+            log = log.display()
+        );
+        plist
+    } else {
+        let line = format!(
+            "0 {hour} * * * \"{}\" scout --json >> \"{}\" 2>&1",
+            exe.display(),
+            log.display()
+        );
+        format!(
+            "{line}\n# Install (copy/paste; this command never installs anything):\n#   (crontab -l 2>/dev/null; echo '{line}') | crontab -\n"
+        )
+    }
 }
 
 #[cfg(test)]

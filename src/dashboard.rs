@@ -23,11 +23,26 @@ use crate::memory;
 use crate::mind;
 use crate::plays;
 use crate::provider::{self, TargetRequest, UserSelection};
+use crate::scout;
 use crate::tasks;
 use crate::tools;
 use crate::ui;
 use crate::update;
 use crate::util::{sha256_hex, unix_millis, write_atomic};
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ScoutDryState {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    report: Option<Value>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    finished_at: Option<String>,
+}
 
 struct Ctx {
     paths: HarnessPaths,
@@ -35,6 +50,7 @@ struct Ctx {
     exe: PathBuf,
     control: Arc<Mutex<crate::orchestrator::ControlState>>,
     map_cache: Arc<Mutex<Option<(String, crate::mindmap::MindMap)>>>,
+    scout: Arc<Mutex<ScoutDryState>>,
 }
 
 fn env_get(key: &str) -> Option<String> {
@@ -1320,6 +1336,72 @@ fn api(
                 Err(e) => json_err(format!("mind: {e}")),
             }
         }
+        ("GET", "/api/mind/candidates") => {
+            let limit = query
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 200);
+            let eligible = query
+                .get("eligible")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            let gap = query.get("gap").map(|s| s.as_str());
+            match mind::Mind::load_at(&crate::util::harness_home().join("mind")) {
+                Ok(m) => {
+                    let rows = scout::candidate_rows(&m, eligible, gap, limit);
+                    json_ok(json!({"ok": true, "candidates": rows, "count": rows.len()}))
+                }
+                Err(e) => json_err(format!("mind: {e}")),
+            }
+        }
+        ("GET", "/api/scout/status") => {
+            let st = ctx.scout.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            json_ok(json!({
+                "ok": true,
+                "status": if st.status.is_empty() { "idle".to_string() } else { st.status },
+                "report": st.report,
+                "error": st.error,
+                "started_at": st.started_at,
+                "finished_at": st.finished_at,
+            }))
+        }
+        ("POST", "/api/scout/dry-run") => {
+            let mut st = ctx.scout.lock().unwrap_or_else(|e| e.into_inner());
+            if st.status == "running" {
+                return json_ok(json!({"ok": true, "status": "running"}));
+            }
+            st.status = "running".to_string();
+            st.report = None;
+            st.error = None;
+            st.started_at = Some(crate::util::utc_now_iso());
+            st.finished_at = None;
+            drop(st);
+            let state_arc = Arc::clone(&ctx.scout);
+            let root = ctx.paths.root.clone();
+            std::thread::spawn(move || {
+                let opts = scout::ScoutOptions {
+                    dry_run: true,
+                    ..scout::ScoutOptions::for_workspace(root)
+                };
+                let result = scout::run(opts);
+                let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+                st.finished_at = Some(crate::util::utc_now_iso());
+                match result {
+                    Ok(report) => {
+                        st.status = "done".to_string();
+                        st.report = serde_json::to_value(&report).ok();
+                        st.error = None;
+                    }
+                    Err(e) => {
+                        st.status = "error".to_string();
+                        st.report = None;
+                        st.error = Some(e);
+                    }
+                }
+            });
+            json_ok(json!({"ok": true, "status": "running"}))
+        }
         ("GET", "/api/memory") => json_ok(json!({"facts": memory::load_facts(&ctx.paths)})),
         ("POST", "/api/memory") => memory_action(ctx, &parsed),
         ("GET", "/api/tasks") => json_ok(
@@ -1569,6 +1651,10 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
         exe,
         control: Arc::new(Mutex::new(crate::orchestrator::load_state())),
         map_cache: Arc::new(Mutex::new(None)),
+        scout: Arc::new(Mutex::new(ScoutDryState {
+            status: "idle".to_string(),
+            ..Default::default()
+        })),
     });
     let active_conns = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
@@ -1777,7 +1863,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="sp"></div><div class="card"><h3>Raw capabilities</h3><button class="btn" onclick="loadCaps()">Refresh</button><pre id="capsJson"></pre></div></section>
 <section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpList"></div><p class="muted" id="mcpNote"></p></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
 <section id="campaigns"><h2>Campaigns / Task Board</h2><div class="card"><div class="row"><button class="btn" onclick="loadTasks()">Refresh</button><span class="muted">Merge gate requires done task + clean parent outside .harness; conflicts abort and keep parent intact.</span></div><div class="sp"></div><table><thead><tr><th>id</th><th>status</th><th>title</th><th>role</th><th>worktree / note</th><th>actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
-<section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div><div class="sp"></div><div class="card"><h3>Mind (read-only)</h3><div id="mindStats" class="muted">Loading…</div><div class="sp"></div><table><thead><tr><th>gap</th><th>key</th><th>demand</th><th>occurrences</th><th>project</th></tr></thead><tbody id="mindGapRows"></tbody></table></div></section>
+<section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div><div class="sp"></div><div class="card"><h3>Mind (read-only)</h3><div id="mindStats" class="muted">Loading…</div><div class="sp"></div><table><thead><tr><th>gap</th><th>key</th><th>demand</th><th>occurrences</th><th>project</th></tr></thead><tbody id="mindGapRows"></tbody></table><div class="sp"></div><div class="row"><button class="btn" onclick="runScoutDryRun()">Run scout (dry run)</button><span id="scoutRunStatus" class="muted">Scout idle</span></div><div class="sp"></div><table><thead><tr><th>name</th><th>license</th><th>eligible</th><th>relevance</th><th>linked gap</th><th>source</th></tr></thead><tbody id="mindCandidateRows"></tbody></table></div></section>
 <section id="diag"><h2>Diagnostics — Eval, update, raw overview</h2><div class="cards"><div class="card"><h3>Offline eval (uh eval core, 11 scenarios)</h3><div class="row"><button class="btn pri" onclick="runEval()">Run eval</button><button class="btn" onclick="loadEval()">Load saved</button></div><pre id="evalOut"></pre></div><div class="card"><h3>Update check</h3><div class="row"><button class="btn" onclick="checkUpdate()">Check GitHub release</button></div><pre id="updOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Overview JSON</h3><pre id="rawOverview"></pre></div></section>
 </div></main><div id="toast"></div>
 <script>
@@ -1922,7 +2008,10 @@ async function toggleHook(i,enabled){try{await api('/api/hooks/toggle',{method:'
 async function loadTasks(){try{const t=await api('/api/tasks');el('taskRows').innerHTML=(t.tasks||[]).slice().reverse().map(x=>`<tr><td>${esc(x.id)}</td><td><span class="badge">${esc(x.status)}</span></td><td>${esc(x.title)}</td><td>${esc(x.role)}</td><td>${esc(x.worktree)}<br><span class="muted">${esc(x.note)}</span></td><td><div class="row">${x.status==='done'?'<button class="btn pri" onclick="taskAction(\'merge\',\''+esc(x.id)+'\')">merge</button>':''}<button class="btn" onclick="taskAction(\'set\',\''+esc(x.id)+'\',\'blocked\')">block</button></div></td></tr>`).join('')||'<tr><td colspan="6" class="muted">No tasks yet. Use `uh campaign` or `delegate`.</td></tr>'}catch(e){toast('Tasks: '+e.message)}}
 async function taskAction(action,id,status){try{await api('/api/tasks',{method:'POST',body:{action,id,status}});toast(action+' '+id);loadTasks();loadOverview()}catch(e){toast(e.message)}}
 async function loadMemory(){try{const m=await api('/api/memory');el('factRows').innerHTML=(m.facts||[]).map(f=>`<tr><td>${esc(f.id)}</td><td>${esc(f.text)}</td><td>${esc((f.tags||[]).join(', '))}</td><td><button class="btn" onclick="forgetFact('${esc(f.id)}')">forget</button></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No facts yet.</td></tr>';const s=await api('/api/skills');el('skillList').innerHTML=s.skills.map(x=>`<div class="kv"><span><b>${esc(x.name)}</b> <span class="muted">[${esc(x.source)}]</span></span><span class="muted">${esc(x.description)}</span></div>`).join('')}catch(e){toast('Memory: '+e.message)}loadMind()}
-async function loadMind(){try{const s=await api('/api/mind/stats');const g=await api('/api/mind/gaps?limit=10');const gaps=(g.gaps||[]);el('mindStats').textContent=`${s.nodes} node(s) · ${s.edges} edge(s) · ${(s.by_kind&&s.by_kind.gap)||0} gap(s) · enabled=${s.enabled} · inject=${s.inject} · gap_capture=${s.gap_capture} · last sync=${s.last_capability_sync||'(never)'}`;el('mindGapRows').innerHTML=gaps.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.key||'-')}</td><td>${Number(x.demand||0).toFixed(2)} (eff ${Number(x.effective_demand||0).toFixed(2)})</td><td>${x.occurrences}</td><td>${esc(x.project||'(none)')}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No gaps recorded for this workspace.</td></tr>'}catch(e){el('mindStats').textContent='Mind unavailable: '+e.message;el('mindGapRows').innerHTML=''}}
+async function loadMind(){try{const s=await api('/api/mind/stats');const g=await api('/api/mind/gaps?limit=10');const gaps=(g.gaps||[]);const c=await api('/api/mind/candidates?limit=20');const cs=(c.candidates||[]);el('mindStats').textContent=`${s.nodes} node(s) · ${s.edges} edge(s) · ${(s.by_kind&&s.by_kind.gap)||0} gap(s) · enabled=${s.enabled} · inject=${s.inject} · gap_capture=${s.gap_capture} · last sync=${s.last_capability_sync||'(never)'}`;el('mindGapRows').innerHTML=gaps.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.key||'-')}</td><td>${Number(x.demand||0).toFixed(2)} (eff ${Number(x.effective_demand||0).toFixed(2)})</td><td>${x.occurrences}</td><td>${esc(x.project||'(none)')}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No gaps recorded for this workspace.</td></tr>';el('mindCandidateRows').innerHTML=cs.map(x=>{const m=x.meta||{};const lic=m.license_verified?'✓':'✗';const elig=m.build_eligible?'yes':'no';const rel=Number(x.relevance||0).toFixed(2);const gl=(x.linked_gaps||[]).map(g=>g.title).join(', ')||'-';const url=x.url||'';return `<tr><td>${esc(x.title||'')}</td><td>${lic}</td><td>${elig}</td><td>${rel}</td><td>${esc(gl)}</td><td><a href="${escAttr(url)}" target="_blank" rel="noopener">${esc(m.source||url)}</a></td></tr>`}).join('')||'<tr><td colspan="6" class="muted">No candidates yet.</td></tr>'}catch(e){el('mindStats').textContent='Mind unavailable: '+e.message;el('mindGapRows').innerHTML='';el('mindCandidateRows').innerHTML=''}}
+let scoutPoll=null;
+async function runScoutDryRun(){try{el('scoutRunStatus').textContent='starting dry run…';const r=await api('/api/scout/dry-run',{method:'POST',body:{}});toast('Scout dry run '+(r.status||'started'));if(scoutPoll)clearInterval(scoutPoll);scoutPoll=setInterval(pollScout,1000);await pollScout()}catch(e){el('scoutRunStatus').textContent='Scout failed: '+e.message;toast(e.message)}}
+async function pollScout(){try{const s=await api('/api/scout/status');const st=s.status||'idle';if(st==='running'){el('scoutRunStatus').textContent='Scout dry run running…';return}if(scoutPoll){clearInterval(scoutPoll);scoutPoll=null}if(st==='done'){const r=s.report||{};el('scoutRunStatus').textContent=`Done (dry run): +${r.candidates_added||0} candidates, ${r.sheets_written||0} sheets, ${r.build_eligible||0} eligible${r.budget_ended?' · budget='+r.budget_ended:''}`;toast('Scout dry run done');loadMind()}else if(st==='error'){el('scoutRunStatus').textContent='Scout failed: '+(s.error||'unknown')}else{el('scoutRunStatus').textContent='Scout idle'}}catch(e){if(scoutPoll){clearInterval(scoutPoll);scoutPoll=null}el('scoutRunStatus').textContent='Scout status unavailable'}}
 async function memAction(action){try{const body={action};if(action==='add'){body.text=el('memText').value;body.tags=el('memTags').value.split(',').map(s=>s.trim()).filter(Boolean)}await api('/api/memory',{method:'POST',body});toast('Memory '+action+' ok');if(action==='add'){el('memText').value='';el('memTags').value=''}loadMemory();loadOverview()}catch(e){toast(e.message)}}
 async function forgetFact(id){try{await api('/api/memory',{method:'POST',body:{action:'forget',id}});toast('Forgot '+id);loadMemory();loadOverview()}catch(e){toast(e.message)}}
 async function gcRun(){try{const r=await api('/api/memory',{method:'POST',body:{action:'gc',days:Number(el('gcDays').value),dry_run:el('gcDry').value==='true'}});el('gcOut').textContent=JSON.stringify(r,null,2);toast('gc done');loadOverview()}catch(e){toast(e.message)}}
