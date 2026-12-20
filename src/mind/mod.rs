@@ -976,18 +976,22 @@ pub fn untrusted_inline(s: &str, max: usize) -> String {
         .filter(|c| !c.is_control() || c.is_whitespace())
         .collect();
     let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
-    let limited = if collapsed.chars().count() > max {
-        if max == 0 {
-            String::new()
-        } else {
-            let mut out: String = collapsed.chars().take(max - 1).collect();
-            out.push('…');
-            out
-        }
-    } else {
-        collapsed
-    };
-    limited.replace('"', "\\\"")
+    let escaped = collapsed.replace('"', "\\\"");
+    if escaped.chars().count() <= max {
+        return escaped;
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let budget = max - 1;
+    let chars: Vec<char> = escaped.chars().collect();
+    let mut out: String = chars[..budget.min(chars.len())].iter().collect();
+    // Never leave a dangling escape backslash before the ellipsis.
+    while out.ends_with('\\') {
+        out.pop();
+    }
+    out.push('…');
+    out
 }
 
 fn cap_single_line(s: &str, max: usize) -> String {

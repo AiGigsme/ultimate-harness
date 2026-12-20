@@ -182,7 +182,12 @@ pub fn extract_json_object(text: &str) -> Result<&str, String> {
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Ok(&rest[start.unwrap()..=i]);
+                    let candidate = &rest[start.unwrap()..=i];
+                    match serde_json::from_str::<serde_json::Value>(candidate) {
+                        Ok(v) if v.is_object() => return Ok(candidate),
+                        Ok(_) => return Err("reply JSON value is not an object".into()),
+                        Err(e) => return Err(format!("reply JSON object is invalid: {e}")),
+                    }
                 }
             }
             _ => {}
