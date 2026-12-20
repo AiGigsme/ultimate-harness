@@ -20,6 +20,7 @@ use crate::util::{
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+pub mod attract;
 pub mod pull;
 
 /// Mind event name constants. Values used in v0.13 are marked; the rest are
@@ -36,6 +37,7 @@ pub mod events {
     pub const EDGE_PROPOSED: &str = "edge_proposed";
     pub const PULL_SCORED: &str = "pull_scored";
     pub const PROMOTION_PROPOSED: &str = "promotion_proposed";
+    pub const ATTRACT_RUN: &str = "attract_run";
     pub const PROBATION_STARTED: &str = "probation_started";
     pub const ADOPTED: &str = "adopted";
     pub const RETIRED: &str = "retired";

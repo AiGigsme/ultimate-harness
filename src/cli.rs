@@ -163,6 +163,8 @@ MEMORY & SKILLS
   scout status [--json]           Recent scout runs, eligible gaps/cooldowns, source health
   scout schedule --print [--hour H]
                                   Print (never install) a launchd plist / crontab line for daily scout
+  attract [--dry-run] [--json] [--workspace PATH]
+                                  Recompute Mind pull, propose/decay edges, promote Proposed Candidates
   mind candidates [--eligible] [--gap ID] [--limit N] [--json]
                                   List researched Candidates sorted by relevance then stars
   tasks [list|show|add|set|merge] Durable campaign board + worktree merge gate
@@ -2140,7 +2142,7 @@ fn cmd_completions(args: &[String]) -> i32 {
         );
         return if p.flag("--help") { 0 } else { 2 };
     }
-    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
+    let subs = "init launch run understand build test verify play providers model models keys secrets auth hierarchy eval memory remember recall gap mind scout attract skill hooks trust profile mcp status doctor update trace gc restore tasks learn campaign capabilities dashboard completions help version";
     match p.positionals[0].as_str() {
         "bash" => println!(
             "_uh_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subs}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _uh_completions uh"
@@ -3371,6 +3373,94 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
             ui::err(&format!("unknown mind subcommand `{other}`"));
             eprintln!("Run `uh mind --help` for subcommands.");
             2
+        }
+    }
+}
+
+fn cmd_attract(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--dry-run", ""), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh attract [--dry-run] [--json] [--workspace PATH]\n\nRun the Attractor pass: decay stale Proposed/Candidate edges, propose Candidate->Gap Addresses and Gap/Gap, Candidate/Candidate SimilarTo edges, recompute pull for Active/Proposed Candidates, promote eligible Active Candidates with pull >= threshold to Proposed, and demote Proposed Candidates below threshold*demote_ratio. Live runs require mind.attractor.enabled=true; --dry-run computes and reports without writing."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let mut opts = crate::mind::attract::AttractOptions::for_workspace(&root, p.flag("--dry-run"));
+    opts.now_ms = Some(crate::util::effective_now_ms());
+    match crate::mind::attract::run_pass(opts) {
+        Ok(report) => {
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::header(&format!(
+                    "Attractor {} {}",
+                    report.run_id,
+                    if report.dry_run {
+                        "(dry run — no mind writes)"
+                    } else {
+                        ""
+                    }
+                ));
+                ui::key_value(
+                    "edges proposed",
+                    &format!(
+                        "{} (addresses {}, similar gap {}, similar candidate {}; lexical {}, model {})",
+                        report.edges_proposed,
+                        report.proposed_addresses,
+                        report.proposed_similar_gap,
+                        report.proposed_similar_candidate,
+                        report.proposed_lexical,
+                        report.proposed_model
+                    ),
+                );
+                ui::key_value("edges decayed", &report.edges_decayed.to_string());
+                ui::key_value("model calls used", &report.model_calls_used.to_string());
+                ui::key_value("candidates scored", &report.candidates_scored.to_string());
+                ui::key_value("newly proposed", &report.newly_proposed.to_string());
+                ui::key_value("demoted", &report.demoted.to_string());
+                for t in &report.top_pull {
+                    println!(
+                        "    - {} [{}] pull {:.2} (demand {:.2}, novelty {:.2}, overlap {:.2}, risk {:.2}){}",
+                        t.name,
+                        if t.eligible { "eligible" } else { "ineligible" },
+                        t.pull,
+                        t.demand,
+                        t.novelty,
+                        t.overlap,
+                        t.risk,
+                        if t.reasons.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", t.reasons.join("; "))
+                        }
+                    );
+                }
+            }
+            0
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
         }
     }
 }
@@ -6683,6 +6773,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "gap" => cmd_gap(rest),
         "mind" => cmd_mind(rest),
         "scout" => cmd_scout(rest),
+        "attract" => cmd_attract(rest),
         "remember" => {
             let mut a = vec!["add".to_string()];
             a.extend_from_slice(rest);

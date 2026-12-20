@@ -13,6 +13,18 @@ pub fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Debug-build-only test clock override (`HARNESS_TEST_NOW_MS`); release
+/// builds always use the real system clock.
+pub fn effective_now_ms() -> u128 {
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("HARNESS_TEST_NOW_MS") {
+        if let Ok(ms) = v.trim().parse::<u128>() {
+            return ms;
+        }
+    }
+    unix_millis()
+}
+
 pub fn unix_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

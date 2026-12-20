@@ -1441,6 +1441,17 @@ pub fn run(opts: ScoutOptions) -> Result<ScoutReport, String> {
     runner.report.fallback_mode = runner.fallback_mode;
     runner.report.fetches_used = runner.net.request_times().len();
     runner.report.model_calls_used = runner.model_calls;
+    if !opts.dry_run && cfg.mind.attractor.enabled {
+        let mut aopts = crate::mind::attract::AttractOptions::for_workspace(&root, false);
+        aopts.now_ms = Some(crate::util::effective_now_ms());
+        if let Err(e) = crate::mind::attract::run_pass(aopts) {
+            runner.log(json!({
+                "type": "scout_skip",
+                "reason": "attractor_error",
+                "error": truncate_chars(&e, 300),
+            }));
+        }
+    }
     let summary_value = serde_json::to_value(&runner.report).unwrap_or_else(|_| json!({}));
     runner.log(json!({
         "type": mind::events::SCOUT_RUN,
