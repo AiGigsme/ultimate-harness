@@ -296,6 +296,17 @@ fn trace_events(env: &TestEnv) -> Value {
     trace["events"].clone()
 }
 
+fn native_sandbox_usable() -> bool {
+    if std::env::var("HARNESS_TEST_FORCE_NO_SANDBOX")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        return false;
+    }
+    harness::sandbox::backend_available(harness::sandbox::SandboxMode::Auto)
+}
+
 fn find_event(events: &Value, kind: &str) -> Option<Value> {
     events
         .as_array()?
@@ -1443,7 +1454,9 @@ fn sandbox_enforces_workspace_and_network_and_doctor_reports_it() {
     let env = TestEnv::new();
     env.rust_fixture();
     env.run(&["init", "--quiet"]);
-    let mode = if cfg!(target_os = "macos") && backend_available(SandboxMode::SandboxExec) {
+    let mode = if !native_sandbox_usable() {
+        None
+    } else if cfg!(target_os = "macos") && backend_available(SandboxMode::SandboxExec) {
         Some("sandbox-exec")
     } else if backend_available(SandboxMode::Bwrap) {
         Some("bwrap")
@@ -2038,6 +2051,10 @@ fn p4_developer_profile_one_boundary_and_trusted_build_network() {
     let env = TestEnv::new();
     env.rust_fixture();
     env.run(&["init", "--quiet"]);
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"sandbox":{"mode":"none"}}"#,
+    );
     let out = env.run(&["status", "--json"]);
     let st: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(st["profile"], "locked");
@@ -2138,10 +2155,7 @@ fn p4_developer_profile_one_boundary_and_trusted_build_network() {
 
     // Trusted build/test/lint may use network by default (dependency fetch);
     // locked builds stay network-denied under an available native sandbox.
-    use harness::sandbox::{SandboxMode, backend_available};
-    let native = (cfg!(target_os = "macos") && backend_available(SandboxMode::SandboxExec))
-        || backend_available(SandboxMode::Bwrap);
-    if native {
+    if native_sandbox_usable() {
         let env2 = TestEnv::new(); // Makefile-only project
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2173,6 +2187,10 @@ fn p4_developer_profile_one_boundary_and_trusted_build_network() {
             stderr(&out)
         );
         assert!(stdout(&out).contains("build: PASS"));
+    } else {
+        println!(
+            "note: skipping p4 trusted-build-network sandbox assertions: no usable native sandbox backend"
+        );
     }
 }
 
@@ -2181,6 +2199,10 @@ fn p5_mcp_client_and_automatic_learning() {
     let env = TestEnv::new();
     env.rust_fixture();
     env.run(&["init", "--quiet"]);
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"sandbox":{"mode":"none"}}"#,
+    );
     env.write(
         ".harness/fake_mcp.py",
         r#"import sys, json
@@ -2314,6 +2336,10 @@ fn p6_concurrent_campaign_and_capabilities_inventory() {
     let env = TestEnv::new();
     env.rust_fixture();
     env.run(&["init", "--quiet"]);
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"sandbox":{"mode":"none"}}"#,
+    );
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .arg("-C")
@@ -2513,6 +2539,10 @@ fn p7_dashboard_control_room_api_and_ui() {
     let env = TestEnv::new();
     env.rust_fixture();
     env.run(&["init", "--quiet"]);
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"sandbox":{"mode":"none"}}"#,
+    );
     // A secret env var must never appear in overview or API payloads.
     let mut child = env
         .cmd(&["dashboard", "--port", "0"])
@@ -2890,6 +2920,10 @@ fn p8_child_commands_and_mcp_do_not_inherit_provider_keys() {
     let env = TestEnv::new();
     env.rust_fixture();
     env.run(&["init", "--quiet"]);
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"sandbox":{"mode":"none"}}"#,
+    );
     let (base, rx) = scripted_server(vec![
         tool_call(
             "c1",
@@ -3274,7 +3308,8 @@ fn p10_model_hierarchy_director_and_worker() {
         "hierarchy": {
             "director": {"provider": "custom", "model": "director-model", "base_url": director_base},
             "worker": {"provider": "custom", "model": "worker-model", "base_url": worker_base}
-        }
+        },
+        "sandbox": {"mode": "none"}
     });
     env.write(
         ".harness/config.json",
@@ -3552,43 +3587,49 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
     assert_eq!(ov["director"]["model"], "planner-model");
     assert_eq!(ov["worker"]["model"], "builder-model");
 
-    // Sandbox view + presets.
-    let (status, body) = http_request(port, "GET", "/api/sandbox", Some(token), None);
-    assert_eq!(status, 200, "{body}");
-    let sb: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(sb["profile"], "developer");
-    assert!(!sb["backend_status"].as_str().unwrap().is_empty());
-    let (status, body) = http_request(
-        port,
-        "POST",
-        "/api/sandbox/preset",
-        Some(token),
-        Some(&serde_json::json!({"mode":"safe"})),
-    );
-    assert_eq!(status, 200, "{body}");
-    let safe: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(safe["view"]["profile"], "plan");
-    assert_eq!(safe["view"]["config"]["sandbox"]["network"], false);
-    assert_eq!(safe["view"]["config"]["sandbox"]["build_network"], false);
-    let (status, body) = http_request(
-        port,
-        "POST",
-        "/api/sandbox/preset",
-        Some(token),
-        Some(&serde_json::json!({"mode":"real"})),
-    );
-    assert_eq!(status, 200, "{body}");
-    let real: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(real["view"]["profile"], "developer");
-    assert_eq!(real["view"]["config"]["sandbox"]["build_network"], true);
-    let (status, _) = http_request(
-        port,
-        "POST",
-        "/api/sandbox/preset",
-        Some(token),
-        Some(&serde_json::json!({"mode":"nope"})),
-    );
-    assert_eq!(status, 400);
+    if native_sandbox_usable() {
+        // Sandbox view + presets.
+        let (status, body) = http_request(port, "GET", "/api/sandbox", Some(token), None);
+        assert_eq!(status, 200, "{body}");
+        let sb: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sb["profile"], "developer");
+        assert!(!sb["backend_status"].as_str().unwrap().is_empty());
+        let (status, body) = http_request(
+            port,
+            "POST",
+            "/api/sandbox/preset",
+            Some(token),
+            Some(&serde_json::json!({"mode":"safe"})),
+        );
+        assert_eq!(status, 200, "{body}");
+        let safe: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(safe["view"]["profile"], "plan");
+        assert_eq!(safe["view"]["config"]["sandbox"]["network"], false);
+        assert_eq!(safe["view"]["config"]["sandbox"]["build_network"], false);
+        let (status, body) = http_request(
+            port,
+            "POST",
+            "/api/sandbox/preset",
+            Some(token),
+            Some(&serde_json::json!({"mode":"real"})),
+        );
+        assert_eq!(status, 200, "{body}");
+        let real: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(real["view"]["profile"], "developer");
+        assert_eq!(real["view"]["config"]["sandbox"]["build_network"], true);
+        let (status, _) = http_request(
+            port,
+            "POST",
+            "/api/sandbox/preset",
+            Some(token),
+            Some(&serde_json::json!({"mode":"nope"})),
+        );
+        assert_eq!(status, 400);
+    } else {
+        println!(
+            "note: skipping p12 sandbox view/preset assertions: no usable native sandbox backend"
+        );
+    }
 
     // Orchestrator chat + plan via the director route.
     let (status, body) = http_request(
@@ -3637,7 +3678,7 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
         "POST",
         "/api/constructor/start",
         Some(token),
-        Some(&serde_json::json!({"path": dest.to_string_lossy()})),
+        Some(&serde_json::json!({"path": dest.to_string_lossy(), "sandbox": "none"})),
     );
     assert_eq!(status, 200, "{body}");
     let started: Value = serde_json::from_str(&body).unwrap();
@@ -3847,7 +3888,7 @@ fn p13_manager_verification_gate_retries_failing_tests() {
         "POST",
         "/api/constructor/start",
         Some(token),
-        Some(&serde_json::json!({"path": dest.to_string_lossy()})),
+        Some(&serde_json::json!({"path": dest.to_string_lossy(), "sandbox": "none"})),
     );
     assert_eq!(status, 200, "{body}");
     // Consume the two Manager direction requests (attempt 1 then retry after test failure).
@@ -4440,4 +4481,244 @@ fn untrusted_mind_config_is_ignored_and_capabilities_completions_expose_mind() {
     assert_eq!(trusted_status["mind"]["inject"], false);
     assert_eq!(trusted_status["mind"]["gap_capture"], false);
     assert_eq!(trusted_status["mind"]["inject_max_chars"], 500);
+}
+#[test]
+fn unsandboxed_auto_guard_end_to_end() {
+    use std::io::{BufRead, BufReader};
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let force = [("HARNESS_TEST_FORCE_NO_SANDBOX", "1")];
+
+    // Developer profile sees its auto approval downgraded to ask when auto
+    // resolves to none (no sandbox backend).
+    let out = env.run_env(&["status", "--json"], &force);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["profile"], "developer");
+    assert_eq!(st["approval_mode"], "ask");
+    assert_eq!(st["auto_edits"], false);
+    assert_eq!(st["auto_edits_reason"], "no sandbox");
+    let out = env.run_env(&["profile", "--json"], &force);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let prof: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(prof["effective_approval"], "ask");
+    assert_eq!(prof["auto_edits"], false);
+
+    let (base, _rx) = scripted_server(vec![final_msg("guarded session ok")]);
+    let out = env.run_env(
+        &["launch", "hello"],
+        &[
+            ("HARNESS_BASE_URL", &base),
+            ("HARNESS_MODEL", "eval-model"),
+            ("HARNESS_TEST_FORCE_NO_SANDBOX", "1"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "guarded launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("guarded session ok"), "{text}");
+    assert!(
+        text.contains("approval=ask"),
+        "session banner should show ask: {text}"
+    );
+    assert!(
+        format!("{}{}", stdout(&out), stderr(&out)).contains("downgraded to ask"),
+        "guard warning missing: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    // --sandbox none explicitly opts out and keeps developer auto edits.
+    let (base, _rx) = scripted_server(vec![
+        tool_call(
+            "w1",
+            "write_file",
+            r#"{"path":"explicit-none.txt","content":"written\n"}"#,
+        ),
+        final_msg("explicit none wrote"),
+    ]);
+    let out = env.run_env(
+        &["launch", "write file", "--sandbox", "none", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", &base),
+            ("HARNESS_MODEL", "eval-model"),
+            ("HARNESS_TEST_FORCE_NO_SANDBOX", "1"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "--sandbox none launch failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("explicit-none.txt")).unwrap(),
+        "written\n"
+    );
+
+    // Git repo for campaign tests.
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(&env.root)
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+
+    // Campaign refuses to start unattended workers when auto resolves to none.
+    let out = env.run_env(&["campaign", "guarded task", "--yes", "--json"], &force);
+    assert!(
+        !out.status.success(),
+        "campaign must fail closed without a sandbox: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("refusing to start unattended workers"),
+        "{}",
+        stderr(&out)
+    );
+
+    // --sandbox none explicitly allows the campaign to proceed.
+    let (camp_base, _camp_rx) = scripted_server(vec![final_msg("campaign child done")]);
+    let out = env.run_env(
+        &[
+            "campaign",
+            "explicit none task",
+            "--sandbox",
+            "none",
+            "--yes",
+            "--json",
+        ],
+        &[
+            ("HARNESS_BASE_URL", &camp_base),
+            ("HARNESS_MODEL", "eval-model"),
+            ("HARNESS_TEST_FORCE_NO_SANDBOX", "1"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "--sandbox none campaign failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let camp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(camp["tasks"].as_array().unwrap().len(), 1);
+
+    // Constructor start API: guard on auto->none, explicit none proceeds.
+    let plan = serde_json::json!({
+        "id": "plan-guard",
+        "project_name": "guard-demo",
+        "goal": "guard test",
+        "summary": "tiny plan",
+        "stack": ["python"],
+        "targets": [],
+        "tasks": [{"id": "t1", "title": "Make file", "description": "Create x.txt", "status": "pending", "note": "", "campaign_task_id": ""}],
+        "model": "planner-model",
+        "created_at": "2026-12-19T00:00:00Z"
+    });
+    let state = serde_json::json!({
+        "selected": [],
+        "goal": "",
+        "conversation": [],
+        "plan": plan,
+        "constructor": null,
+        "updated_at": ""
+    });
+    fs::create_dir_all(&env.home).unwrap();
+    fs::write(
+        env.home.join("orchestrator.json"),
+        serde_json::to_string(&state).unwrap(),
+    )
+    .unwrap();
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": "http://127.0.0.1:1/v1"},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": "http://127.0.0.1:1/v1"}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let mut child = env
+        .cmd(&["dashboard", "--port", "0"])
+        .env("HARNESS_TEST_FORCE_NO_SANDBOX", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Dashboard: ") {
+            url = rest.to_string();
+            break;
+        }
+    }
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "no dashboard url: {url}"
+    );
+    let (host_port, token) = url
+        .trim_start_matches("http://")
+        .split_once("/?token=")
+        .unwrap();
+    let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
+    let guarded_dest = env.root.join("guarded-dest");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(token),
+        Some(&serde_json::json!({"path": guarded_dest.to_string_lossy()})),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("refusing to start unattended workers"),
+        "constructor guard message missing: {body}"
+    );
+    assert!(
+        !guarded_dest.exists(),
+        "guarded constructor must not create destination"
+    );
+
+    let explicit_dest = env.root.join("explicit-dest");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(token),
+        Some(&serde_json::json!({"path": explicit_dest.to_string_lossy(), "sandbox": "none"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let started: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(started["job"]["status"], "running");
+    let _ = child.kill();
+    let _ = child.wait();
 }

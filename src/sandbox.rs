@@ -131,7 +131,9 @@ impl ResolvedSandbox {
         let network = network_override.unwrap_or(policy.network);
         let backend = match mode {
             SandboxMode::Auto => {
-                if backend_available(SandboxMode::SandboxExec) {
+                if test_force_no_sandbox() {
+                    SandboxMode::None
+                } else if backend_available(SandboxMode::SandboxExec) {
                     SandboxMode::SandboxExec
                 } else if backend_available(SandboxMode::Bwrap) {
                     SandboxMode::Bwrap
@@ -351,6 +353,21 @@ pub fn sandbox_exec_profile(root: &Path, writable: &[PathBuf], network: bool) ->
     }
     profile.push_str(")\n");
     profile
+}
+
+/// Test-only hook: force `auto` resolution to `none`. Only exists in debug
+/// builds so release binaries never honor the environment variable.
+#[cfg(debug_assertions)]
+fn test_force_no_sandbox() -> bool {
+    std::env::var("HARNESS_TEST_FORCE_NO_SANDBOX")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+#[cfg(not(debug_assertions))]
+fn test_force_no_sandbox() -> bool {
+    false
 }
 
 /// Check whether a backend is installed and usable with a short probe.

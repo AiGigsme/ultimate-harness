@@ -25,7 +25,7 @@ use crate::exec;
 use crate::http;
 use crate::init;
 use crate::provider::{self, ApiKind, TargetRequest, provider_for};
-use crate::sandbox::ResolvedSandbox;
+use crate::sandbox::{ResolvedSandbox, SandboxMode};
 use crate::tasks;
 use crate::util::{harness_home, slugify, truncate_chars, unix_millis, utc_now_iso, write_atomic};
 
@@ -745,7 +745,7 @@ enum VerifyOutcome {
     Failed { cmd: String, detail: String },
 }
 
-fn verify_worktree(wt: &Path) -> VerifyOutcome {
+fn verify_worktree(wt: &Path, sandbox_mode: Option<SandboxMode>) -> VerifyOutcome {
     let info = match detect::scan_project(wt) {
         Ok(i) => i,
         Err(_) => return VerifyOutcome::Skipped,
@@ -758,7 +758,7 @@ fn verify_worktree(wt: &Path) -> VerifyOutcome {
         return VerifyOutcome::Skipped;
     };
     let policy = Config::default().sandbox;
-    let sandbox = ResolvedSandbox::resolve(&policy, None, None, wt)
+    let sandbox = ResolvedSandbox::resolve(&policy, sandbox_mode, None, wt)
         .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
     let out = exec::run_shell_sandboxed(
         wt,
@@ -787,6 +787,7 @@ fn run_constructor_job(
     plan: Plan,
     route: Route,
     director: Option<Route>,
+    sandbox_mode: Option<SandboxMode>,
 ) {
     let total = plan.tasks.len();
     log_job(
@@ -885,7 +886,7 @@ fn run_constructor_job(
                 base_url: Some(route.info.base_url.clone()),
                 max_steps: 10,
                 concurrency: 1,
-                sandbox_mode: None,
+                sandbox_mode,
                 sandbox_network: None,
             };
             let outcome = campaign::run_campaign(&dest, &cfg, &[brief], &opts);
@@ -945,7 +946,7 @@ fn run_constructor_job(
                             }
                         } else {
                             let wt_path = PathBuf::from(&ct.worktree);
-                            match verify_worktree(&wt_path) {
+                            match verify_worktree(&wt_path, sandbox_mode) {
                                 VerifyOutcome::Failed { cmd, detail } => {
                                     verify_failed += 1;
                                     log_job(
@@ -1172,6 +1173,7 @@ pub fn start_constructor(
     root: &Path,
     state: Arc<Mutex<ControlState>>,
     destination: &str,
+    sandbox_mode: Option<SandboxMode>,
 ) -> Result<ConstructorJob, String> {
     let plan = {
         let st = state
@@ -1187,11 +1189,12 @@ pub fn start_constructor(
         }
         plan
     };
+    let default_sandbox = Config::default().sandbox;
+    let requested_sandbox = sandbox_mode.unwrap_or(default_sandbox.mode);
+    let resolved_sandbox = ResolvedSandbox::resolve(&default_sandbox, sandbox_mode, None, root)?;
+    crate::tools::unattended_unsandboxed_error(requested_sandbox, resolved_sandbox.backend)?;
     let route = resolve_route(root, Some("worker"), &["director"])?;
     let director = resolve_route(root, Some("director"), &[]).ok();
-    let default_sandbox = Config::default().sandbox;
-    let resolved_sandbox = ResolvedSandbox::resolve(&default_sandbox, None, None, root)?;
-    crate::tools::unattended_unsandboxed_error(default_sandbox.mode, resolved_sandbox.backend)?;
     let dest = expand_destination(destination)?;
     if dest.exists() {
         let non_empty = fs::read_dir(&dest)
@@ -1281,6 +1284,6 @@ pub fn start_constructor(
     let state2 = Arc::clone(&state);
     let dest2 = dest.clone();
     let plan2 = plan.clone();
-    thread::spawn(move || run_constructor_job(state2, dest2, plan2, route, director));
+    thread::spawn(move || run_constructor_job(state2, dest2, plan2, route, director, sandbox_mode));
     Ok(job)
 }

@@ -1093,10 +1093,38 @@ fn api(
             let Some(path) = path else {
                 return json_err("no plan yet — design a plan in the Orchestrator panel first");
             };
+            let sandbox_mode = match parsed.get("sandbox") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => match crate::sandbox::SandboxMode::parse(s) {
+                    Ok(m) => Some(m),
+                    Err(e) => return json_err(e),
+                },
+                Some(Value::Object(obj)) => {
+                    match obj
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        None => None,
+                        Some(s) => match crate::sandbox::SandboxMode::parse(s) {
+                            Ok(m) => Some(m),
+                            Err(e) => return json_err(e),
+                        },
+                    }
+                }
+                Some(_) => {
+                    return json_err(
+                        "sandbox must be a mode string (auto|none|sandbox-exec|bwrap|docker)",
+                    );
+                }
+            };
             match crate::orchestrator::start_constructor(
                 &ctx.paths.root,
                 Arc::clone(&ctx.control),
                 &path,
+                sandbox_mode,
             ) {
                 Ok(job) => {
                     let state = ctx
@@ -1705,7 +1733,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
  <div class="card"><h3>Build model</h3><div id="constructRoute" class="muted">Loading…</div><p class="muted" id="constructDestNote"></p></div>
 </div><div class="sp"></div>
 <div class="card"><h3>Destination &amp; execution</h3>
- <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
+ <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><select id="constructSandbox" title="Constructor sandbox mode"><option value="">sandbox: auto</option><option value="none">sandbox: none</option><option value="sandbox-exec">sandbox-exec</option><option value="bwrap">bwrap</option><option value="docker">docker</option></select><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
  <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes <b>and passes the detected test command</b> (in the sandboxed worktree), retries no-change/failed/test-failing tasks with manager feedback, and merges verified work before moving on. Conflicts or failed verification after retry keep their worktree for review.</p>
  <div id="constructStatus" class="muted"></div><div class="sp"></div><div id="constructTasks"></div><div class="sp"></div><pre id="constructLog" style="max-height:260px">No job yet.</pre>
 </div>
@@ -1997,8 +2025,10 @@ async function resetOrchestrator(){
 function resetConstructPath(){if(orchData&&orchData.suggested_destination)el('constructPath').value=orchData.suggested_destination;else el('constructPath').value='';}
 async function startConstructor(){
   const path=el('constructPath').value.trim();
+  const sandbox=el('constructSandbox')?el('constructSandbox').value:'';
+  const body={path};if(sandbox)body.sandbox=sandbox;
   const btn=el('constructStartBtn');if(btn)btn.disabled=true;el('constructStatus').textContent='Creating project and starting workers…';
-  try{const r=await api('/api/constructor/start',{method:'POST',body:{path}});toast('Constructor started: '+r.job.project_dir);await loadOrchestrator()}
+  try{const r=await api('/api/constructor/start',{method:'POST',body});toast('Constructor started: '+r.job.project_dir);await loadOrchestrator()}
   catch(e){toast('Constructor failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}
 }
 // ---------------- PC Mind Map canvas ----------------
