@@ -254,6 +254,16 @@ pub enum EdgeStatus {
     Decayed,
 }
 
+impl EdgeStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            EdgeStatus::Confirmed => "confirmed",
+            EdgeStatus::Candidate => "candidate",
+            EdgeStatus::Decayed => "decayed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Edge {
     #[serde(default)]

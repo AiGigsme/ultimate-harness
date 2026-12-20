@@ -2802,6 +2802,55 @@ fn cmd_gap(args: &[String]) -> i32 {
     }
 }
 
+fn build_promotion_goal(
+    cand: &mind::Node,
+    gaps: &[mind::Node],
+    sheet_what: &str,
+    sheet_fit: &str,
+    integration: &str,
+) -> String {
+    let cap =
+        |s: &str, n: usize| -> String { mind::neutralize_for_prompt(&truncate_chars(s.trim(), n)) };
+    let name = cap(&cand.title, 120);
+    let url = cap(cand.url.as_deref().unwrap_or("(no url)"), 300);
+    let spdx = cap(cand.license.as_deref().unwrap_or("unknown"), 80);
+    let what = if sheet_what.trim().is_empty() {
+        "(no sheet)".to_string()
+    } else {
+        cap(sheet_what, 300)
+    };
+    let fit = if sheet_fit.trim().is_empty() {
+        "(no sheet)".to_string()
+    } else {
+        cap(sheet_fit, 400)
+    };
+    let integ = if integration.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        cap(integration, 80)
+    };
+    let mut goal = String::new();
+    goal.push_str(
+        "Build a small, self-contained integration that lets Ultimate Harness meet these needs:\n",
+    );
+    if gaps.is_empty() {
+        goal.push_str("- (no addressed gaps recorded)\n");
+    } else {
+        for g in gaps.iter().take(5) {
+            goal.push_str(&format!(
+                "- {}: {}\n",
+                cap(&g.title, 200),
+                cap(&g.body, 200)
+            ));
+        }
+    }
+    goal.push_str(&format!(
+        "Proposed solution: {} ({}), license {} (verified from its LICENSE file).\nWhat it is: {}\nHow it fits: {}\nIntegration type: {}\nConstraints (non-negotiable):\n- Use the solution through its published package/registry release, declared in the manifest; do not copy its source files into this project.\n- Keep its license notice: add THIRD_PARTY_NOTICES.md naming the package, version, license and URL.\n- The first task must create a runnable test command. Every listed need must have at least one test that demonstrates it.\n- Produce either an MCP server UH can launch over stdio, or a CLI the harness can call; document the exact launch command in README.md.\n- No network access at runtime unless a need above requires it; say so in README.md if it does.\n",
+        name, url, spdx, what, fit, integ
+    ));
+    goal
+}
+
 fn cmd_mind(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -2811,6 +2860,7 @@ fn cmd_mind(args: &[String]) -> i32 {
             ("--read-only", ""),
             ("--all", ""),
             ("--eligible", ""),
+            ("--force", ""),
         ],
         &[
             ("--workspace", "-C"),
@@ -2818,6 +2868,7 @@ fn cmd_mind(args: &[String]) -> i32 {
             ("--kind", ""),
             ("--confidence", ""),
             ("--gap", ""),
+            ("--dest", ""),
         ],
     ) {
         Ok(p) => p,
@@ -2828,10 +2879,10 @@ fn cmd_mind(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh mind [stats|list|show|query|gaps|candidates|link|archive|sync|compact] [options]\n\n\
+            "USAGE: uh mind [stats|list|show|query|gaps|candidates|proposals|confirm|reject|promote|link|archive|sync|compact] [options]\n\n\
 Inspect and manage the persistent user-level Mind graph (~/.ultimate-harness/mind, HARNESS_HOME overrides). Reads are always allowed; --read-only denies mutations (link/archive/sync/compact).\n\n\
-SUBCOMMANDS:\n  stats                         Graph counts, top gaps, skipped lines, last capability sync\n  list [--kind K] [--limit N] [--all]\n                                List nodes (archived hidden unless --all)\n  show <id|key>                 Show one node and its edges/neighbors\n  query <terms...> [--kind K] [--limit N]\n                                Lexical search over Mind nodes\n  gaps [--limit N] [--all]      Top gaps by decayed effective demand for this project (or all)\n  candidates [--eligible] [--gap ID] [--limit N]\n                                List Candidate nodes sorted by relevance-to-gap then stars\n  link <from> <to> <kind> [--confidence F]\n                                Add an edge (belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)\n  archive <id|key>              Archive a node (hidden from search/injection)\n  sync                          Sync built-in/custom/MCP tools and skills into Mind capabilities\n  compact                       Rewrite op logs to snapshots without losing state\n\n\
-OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidence F, --all, --eligible, --gap ID"
+SUBCOMMANDS:\n  stats                         Graph counts, top gaps, skipped lines, last capability sync\n  list [--kind K] [--limit N] [--all]\n                                List nodes (archived hidden unless --all)\n  show <id|key>                 Show one node and its edges/neighbors\n  query <terms...> [--kind K] [--limit N]\n                                Lexical search over Mind nodes\n  gaps [--limit N] [--all]      Top gaps by decayed effective demand for this project (or all)\n  candidates [--eligible] [--gap ID] [--limit N]\n                                List Candidate nodes sorted by relevance-to-gap then stars\n  proposals [--kind K]\n                                List Candidate-status edges (highest score first)\n  confirm <edge-id>             Confirm a proposed edge (User/Confirmed)\n  reject <edge-id>              Reject a proposed edge (Decayed, meta.rejected=true)\n  promote <candidate-id> [--dest PATH] [--force]\n                                Turn Proposed Candidate into stored Constructor plan (does not start Construction)\n  link <from> <to> <kind> [--confidence F]\n                                Add an edge (belongs_to, addresses, similar_to, requires, used_in, failed_in, supersedes)\n  archive <id|key>              Archive a node (hidden from search/injection)\n  sync                          Sync built-in/custom/MCP tools and skills into Mind capabilities\n  compact                       Rewrite op logs to snapshots without losing state\n\n\
+OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidence F, --all, --eligible, --gap ID, --dest PATH, --force"
         );
         return 0;
     }
@@ -3205,6 +3256,336 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                     ui::err(&format!("mind: {e}"));
                     return 1;
                 }
+            }
+            0
+        }
+        "proposals" => {
+            let kind = match p.value("--kind") {
+                Some(raw) => match mind::EdgeKind::parse(raw) {
+                    Some(k) => Some(k),
+                    None => {
+                        ui::err(&format!("unknown edge kind `{raw}`"));
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            match mind::Mind::load_at(&dir) {
+                Ok(m) => {
+                    let mut edges: Vec<&mind::Edge> = m
+                        .all_edges()
+                        .into_iter()
+                        .filter(|e| e.status == mind::EdgeStatus::Candidate)
+                        .filter(|e| kind.map(|k| e.kind == k).unwrap_or(true))
+                        .collect();
+                    edges.sort_by(|a, b| {
+                        let sa = a.meta.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let sb = b.meta.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        sb.partial_cmp(&sa)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.last_reinforced.cmp(&a.last_reinforced))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"proposals": edges, "count": edges.len()})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if edges.is_empty() {
+                        println!("{}", ui::dim("No proposed edges."));
+                    } else {
+                        for e in edges {
+                            println!(
+                                "- {} {} -> [{}] {} (conf {:.2}{})",
+                                e.id,
+                                m.get(&e.from)
+                                    .map(|n| n.title.clone())
+                                    .unwrap_or_else(|| e.from.clone()),
+                                e.kind.label(),
+                                m.get(&e.to)
+                                    .map(|n| n.title.clone())
+                                    .unwrap_or_else(|| e.to.clone()),
+                                e.confidence,
+                                e.meta
+                                    .get("basis")
+                                    .and_then(|v| v.as_str())
+                                    .map(|b| format!(", {b}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    1
+                }
+            }
+        }
+        "confirm" | "reject" => {
+            if read_only {
+                return deny_ro(&format!("mind {sub}"));
+            }
+            let Some(edge_id) = rest.first() else {
+                ui::err(&format!("usage: uh mind {sub} <edge-id>"));
+                return 2;
+            };
+            let confirm = sub == "confirm";
+            match mind::with_mind_lock(&dir, |m| {
+                let mut edge = m
+                    .all_edges()
+                    .into_iter()
+                    .find(|e| e.id == *edge_id)
+                    .cloned()
+                    .ok_or_else(|| format!("edge not found: {edge_id}"))?;
+                if confirm {
+                    edge.origin = mind::EdgeOrigin::User;
+                    edge.status = mind::EdgeStatus::Confirmed;
+                } else {
+                    edge.status = mind::EdgeStatus::Decayed;
+                    edge.meta.insert("rejected".into(), json!(true));
+                }
+                edge.last_reinforced = crate::util::utc_now_iso();
+                let saved = m.upsert_edge(edge)?;
+                Ok(saved)
+            }) {
+                Ok(saved) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({"ok": true, "edge": saved}))
+                                .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!(
+                            "Edge {} {} ({})",
+                            saved.id,
+                            if confirm { "confirmed" } else { "rejected" },
+                            saved.status.label()
+                        ));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "promote" => {
+            if read_only {
+                return deny_ro("mind promote");
+            }
+            let Some(target) = rest.first() else {
+                ui::err("usage: uh mind promote <candidate-id> [--dest PATH] [--force] [--json]");
+                return 2;
+            };
+            let force = p.flag("--force");
+            let m = match mind::Mind::load_at(&dir) {
+                Ok(m) => m,
+                Err(e) => {
+                    ui::err(&format!("mind: {e}"));
+                    return 1;
+                }
+            };
+            let cand = match resolve_mind_node(&m, target) {
+                Ok(n) if n.kind == mind::NodeKind::Candidate => n,
+                Ok(n) => {
+                    ui::err(&format!(
+                        "node {} is not a Candidate ({})",
+                        n.id,
+                        n.kind.label()
+                    ));
+                    return 1;
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    return 1;
+                }
+            };
+            let build_eligible =
+                cand.meta.get("build_eligible").and_then(|v| v.as_bool()) == Some(true);
+            let archived = cand.meta.get("archived").and_then(|v| v.as_bool()) == Some(true);
+            if !build_eligible || archived {
+                ui::err(&format!(
+                    "candidate {} is not eligible for promotion ({}); refusing",
+                    cand.id,
+                    if archived {
+                        "archived"
+                    } else {
+                        "build_eligible is false"
+                    }
+                ));
+                return 1;
+            }
+            let allowed = cand.status == mind::NodeStatus::Proposed
+                || (force && cand.status == mind::NodeStatus::Active);
+            if !allowed {
+                ui::err(&format!(
+                    "candidate {} is {}; promote requires Proposed (or --force for an eligible Active candidate)",
+                    cand.id,
+                    cand.status.label()
+                ));
+                return 1;
+            }
+            let paths_cfg = HarnessPaths::new(&root);
+            let trusted = config::is_trusted(&paths_cfg.root);
+            let (cfg, _) = paths_cfg.load_config().effective_for_trust(trusted);
+            let now_ms = crate::util::effective_now_ms();
+            let cfg_att = &cfg.mind.attractor;
+            let mut addressed: Vec<(f64, mind::Node)> = Vec::new();
+            for e in m.all_edges() {
+                if e.kind != mind::EdgeKind::Addresses
+                    || e.status == mind::EdgeStatus::Decayed
+                    || e.from != cand.id
+                {
+                    continue;
+                }
+                if let Some(g) = m.get(&e.to) {
+                    if g.kind == mind::NodeKind::Gap && g.status != mind::NodeStatus::Archived {
+                        let eff = mind::effective_demand(g, now_ms, cfg_att.half_life_days)
+                            * e.confidence.clamp(0.0, 1.0);
+                        addressed.push((eff, g.clone()));
+                    }
+                }
+            }
+            addressed.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.title.cmp(&b.1.title))
+            });
+            addressed.dedup_by(|a, b| a.1.id == b.1.id);
+            addressed.truncate(5);
+            let gap_ids: Vec<String> = addressed.iter().map(|(_, g)| g.id.clone()).collect();
+            let sheet = m.all_nodes().into_iter().find(|n| {
+                n.kind == mind::NodeKind::Sheet
+                    && m.all_edges().iter().any(|e| {
+                        e.kind == mind::EdgeKind::BelongsTo
+                            && ((e.from == n.id && e.to == cand.id)
+                                || (e.to == n.id && e.from == cand.id))
+                    })
+            });
+            let section = |name: &str| -> String {
+                if let Some(s) = sheet {
+                    if let Some(pos) = s.body.find(&format!("## {name}")) {
+                        let rest = &s.body[pos + name.len() + 3..];
+                        return rest
+                            .trim_start_matches('\n')
+                            .split("\n## ")
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                    }
+                }
+                String::new()
+            };
+            let integration = section("Integration");
+            let integration = if integration.is_empty() {
+                cand.meta
+                    .get("integration")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string()
+            } else {
+                integration
+            };
+            let goal = build_promotion_goal(
+                &cand,
+                &addressed.iter().map(|(_, g)| g.clone()).collect::<Vec<_>>(),
+                &section("What"),
+                &section("Fit"),
+                &integration,
+            );
+            let (mut plan, _route) = match crate::orchestrator::generate_plan(&root, &[], &goal) {
+                Ok(v) => v,
+                Err(e) => {
+                    ui::err(&format!("promote plan generation failed: {e}"));
+                    return 1;
+                }
+            };
+            let pull = mind::pull::score_pull(&m, &cand.id, cfg_att, now_ms)
+                .map(|b| b.total)
+                .unwrap_or(cand.pull);
+            let created_at = crate::util::utc_now_iso();
+            plan.origin = Some(crate::orchestrator::PlanOrigin {
+                candidate_id: cand.id.clone(),
+                gap_ids: gap_ids.clone(),
+                pull,
+                created_at: created_at.clone(),
+            });
+            plan.require_tests = Some(true);
+            plan.sources = Vec::new();
+            let dest = match p.value("--dest") {
+                Some(raw) => match crate::orchestrator::expand_destination(raw) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        ui::err(&e);
+                        return 1;
+                    }
+                },
+                None => {
+                    let slug = slugify(&cand.title);
+                    let slug = if slug.is_empty() {
+                        cand.id.clone()
+                    } else {
+                        slug
+                    };
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                    std::path::PathBuf::from(format!(
+                        "{}/uh-constructs/tool-{slug}",
+                        home.trim_end_matches('/')
+                    ))
+                }
+            };
+            let dest_s = dest.to_string_lossy().to_string();
+            let mut state = crate::orchestrator::load_state();
+            state.plan = Some(plan.clone());
+            state.goal = goal.clone();
+            state.conversation.clear();
+            crate::orchestrator::persist_locked(&state);
+            let promo =
+                json!({"plan_id": plan.id, "dest": dest_s, "at": created_at, "status": "planned"});
+            if let Err(e) = mind::with_mind_lock(&dir, |m| {
+                if let Some(mut node) = m.get(&cand.id).cloned() {
+                    node.meta.insert("promotion".into(), promo.clone());
+                    m.upsert_node(node)?;
+                }
+                Ok(())
+            }) {
+                ui::err(&format!("promote: {e}"));
+                return 1;
+            }
+            let run_id = format!("promote-{}", unix_millis());
+            let _ = crate::memory::log_session_start(&paths_cfg, &run_id, "promote", false);
+            let _ = crate::memory::log_event(
+                &paths_cfg,
+                &run_id,
+                json!({"type": "promotion_planned", "candidate_id": cand.id, "plan_id": plan.id, "dest": dest_s, "pull": pull, "gap_ids": gap_ids}),
+            );
+            crate::memory::log_session_end(&paths_cfg, &run_id, "planned");
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "candidate_id": cand.id,
+                        "plan": plan,
+                        "dest": dest_s,
+                        "promotion": promo,
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                ui::ok(&format!(
+                    "Promoted {} -> plan {} ({} task(s)); stored as current Orchestrator plan. Construction not started.",
+                    cand.title,
+                    plan.id,
+                    plan.tasks.len()
+                ));
             }
             0
         }

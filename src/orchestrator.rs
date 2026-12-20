@@ -54,6 +54,15 @@ pub struct PlanTask {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PlanOrigin {
+    pub candidate_id: String,
+    #[serde(default)]
+    pub gap_ids: Vec<String>,
+    pub pull: f64,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Plan {
     pub id: String,
     pub project_name: String,
@@ -71,6 +80,12 @@ pub struct Plan {
     pub model: String,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PlanOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_tests: Option<bool>,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -595,6 +610,9 @@ pub fn generate_plan(
         tasks: tasks_out,
         model: route.info.label.clone(),
         created_at: utc_now_iso(),
+        origin: None,
+        require_tests: None,
+        sources: Vec::new(),
     };
     Ok((plan, route.info))
 }
@@ -1756,6 +1774,45 @@ fn run_constructor_job(
             dest.display()
         ),
     );
+    if let Some(origin) = &plan.origin {
+        let promo_status = if failed == 0
+            && empty == 0
+            && verify_failed == 0
+            && merged_unverified == 0
+            && total > 0
+            && verified >= total
+        {
+            "built"
+        } else if merged > 0 || verified > 0 || merged_unverified > 0 {
+            "partial"
+        } else {
+            "failed"
+        };
+        let job_id = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.constructor
+                .as_ref()
+                .map(|j| j.id.clone())
+                .unwrap_or_default()
+        };
+        let mind_dir = harness_home().join("mind");
+        let _ = crate::mind::with_mind_lock(&mind_dir, |m| {
+            if let Some(mut node) = m.get(&origin.candidate_id).cloned() {
+                let mut pm = node
+                    .meta
+                    .get("promotion")
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                pm.insert("status".into(), serde_json::json!(promo_status));
+                pm.insert("job_id".into(), serde_json::json!(job_id));
+                pm.insert("updated_at".into(), serde_json::json!(utc_now_iso()));
+                node.meta
+                    .insert("promotion".into(), serde_json::Value::Object(pm));
+                m.upsert_node(node)?;
+            }
+            Ok(())
+        });
+    }
     if let Ok(mut st) = state.lock() {
         if let Some(job) = st.constructor.as_mut() {
             job.status = status.to_string();
@@ -1821,9 +1878,12 @@ pub fn start_constructor_with_options(
     let (base_cfg, _) = HarnessPaths::new(root)
         .load_config()
         .effective_for_trust(trusted);
-    let require_tests = opts
-        .require_tests
-        .unwrap_or(base_cfg.constructor.require_tests);
+    let require_tests = if plan.origin.is_some() {
+        true
+    } else {
+        opts.require_tests
+            .unwrap_or(base_cfg.constructor.require_tests)
+    };
     let worker_max_steps = opts
         .worker_max_steps
         .unwrap_or(base_cfg.constructor.worker_max_steps)
