@@ -115,6 +115,7 @@ pub fn run_campaign(
     let next = AtomicUsize::new(0);
     let board_lock = Mutex::new(());
     let results: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+    let campaign_max_steps = opts.max_steps.clamp(1, 100);
     let base_opts = AgentOptions {
         model: if role_known { None } else { opts.model.clone() },
         provider: if role_known {
@@ -129,7 +130,7 @@ pub fn run_campaign(
             opts.base_url.clone()
         },
         api_key: None,
-        max_steps: Some(opts.max_steps.clamp(1, 32)),
+        max_steps: Some(campaign_max_steps),
         approval: crate::tools::ApprovalMode::Auto,
         yes: false,
         session_id: None,
@@ -180,9 +181,11 @@ pub fn run_campaign(
                         changed.join(", ")
                     };
                     let summary = format!(
-                        "Completed in {wt_s} (committed: {}). Steps: {} · tools: {} · tokens: {} · files: {} · Child session: {child_sid}. Summary: {}",
+                        "Completed in {wt_s} (committed: {}). Steps: {}/{}{} · tools: {} · tokens: {} · files: {} · Child session: {child_sid}. Summary: {}",
                         if committed { "yes" } else { "no changes" },
                         send_out.steps,
+                        campaign_max_steps,
+                        if send_out.budget_exhausted { " budget_exhausted" } else { "" },
                         send_out.tool_calls,
                         send_out.total_tokens,
                         files,

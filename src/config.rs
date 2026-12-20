@@ -261,12 +261,15 @@ pub struct ConstructorConfig {
     /// Require a detected test command before merging: task 1 may set up the
     /// project unverified, then the job stops needs_tests before task 2.
     pub require_tests: bool,
+    /// Worker step budget per Constructor task (clamped 5..=100).
+    pub worker_max_steps: usize,
 }
 
 impl Default for ConstructorConfig {
     fn default() -> Self {
         Self {
             require_tests: true,
+            worker_max_steps: 30,
         }
     }
 }
@@ -408,6 +411,7 @@ impl Config {
         self.mind.scout.timeout_secs = self.mind.scout.timeout_secs.clamp(1, 300);
         self.mind.scout.min_delay_ms = self.mind.scout.min_delay_ms.min(60_000);
         self.mind.scout.max_tokens = self.mind.scout.max_tokens.clamp(512, 16_384);
+        self.constructor.worker_max_steps = self.constructor.worker_max_steps.clamp(5, 100);
         self
     }
 
@@ -880,6 +884,8 @@ mod mind_config_tests {
         assert!(!m.scout.enabled);
         assert!((m.scout.explore_ratio - 0.2).abs() < 1e-9);
         assert_eq!(m.scout.max_tokens, 4096);
+        assert!(ConstructorConfig::default().require_tests);
+        assert_eq!(ConstructorConfig::default().worker_max_steps, 30);
         assert_eq!(
             m.scout.license_allow,
             vec![
@@ -961,6 +967,24 @@ mod mind_config_tests {
         }
         .normalized();
         assert_eq!(tokens_hi.mind.scout.max_tokens, 16_384);
+        let low_steps = Config {
+            constructor: ConstructorConfig {
+                worker_max_steps: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(low_steps.constructor.worker_max_steps, 5);
+        let high_steps = Config {
+            constructor: ConstructorConfig {
+                worker_max_steps: 999,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(high_steps.constructor.worker_max_steps, 100);
     }
 
     #[test]

@@ -108,6 +108,8 @@ pub struct ConstructorJob {
     #[serde(default)]
     pub require_tests: bool,
     #[serde(default)]
+    pub worker_max_steps: usize,
+    #[serde(default)]
     pub note: String,
 }
 
@@ -116,6 +118,7 @@ pub struct ConstructorJob {
 pub struct ConstructorStartOptions {
     pub sandbox_mode: Option<SandboxMode>,
     pub require_tests: Option<bool>,
+    pub worker_max_steps: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -460,6 +463,8 @@ struct RawTask {
     title: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    max_steps: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -549,7 +554,7 @@ pub fn generate_plan(
             status: "pending".to_string(),
             note: String::new(),
             campaign_task_id: String::new(),
-            max_steps: None,
+            max_steps: t.max_steps.map(|n| n.clamp(5, 100)),
         });
     }
     if tasks_out.is_empty() {
@@ -800,6 +805,7 @@ fn verify_worktree(wt: &Path, sandbox_mode: Option<SandboxMode>) -> VerifyOutcom
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_constructor_job(
     state: Arc<Mutex<ControlState>>,
     dest: PathBuf,
@@ -808,12 +814,13 @@ fn run_constructor_job(
     director: Option<Route>,
     sandbox_mode: Option<SandboxMode>,
     require_tests: bool,
+    worker_max_steps: usize,
 ) {
     let total = plan.tasks.len();
     log_job(
         &state,
         format!(
-            "Manager starting {total} task(s) sequentially with worker {} (director: {}) in {}",
+            "Manager starting {total} task(s) sequentially with worker {} (director: {}) in {} (worker_max_steps={worker_max_steps})",
             route.info.label,
             director
                 .as_ref()
@@ -854,6 +861,21 @@ fn run_constructor_job(
             }
             return;
         }
+        let effective_steps = task.max_steps.unwrap_or(worker_max_steps).clamp(5, 100);
+        log_job(
+            &state,
+            format!(
+                "Task {}/{} `{}` worker_max_steps={effective_steps}{}",
+                i + 1,
+                total,
+                task.title,
+                if task.max_steps.is_some() {
+                    " (plan task override)"
+                } else {
+                    ""
+                }
+            ),
+        );
         set_constructor_progress(&state, i + 1, total, &task.title);
         set_plan_task(&state, i, "running", "", "");
         let mut final_status = "failed".to_string();
@@ -925,7 +947,7 @@ fn run_constructor_job(
                 provider: Some(route.info.provider.clone()),
                 role: None,
                 base_url: Some(route.info.base_url.clone()),
-                max_steps: 10,
+                max_steps: effective_steps,
                 concurrency: 1,
                 sandbox_mode,
                 sandbox_network: None,
@@ -966,9 +988,23 @@ fn run_constructor_job(
                             if !ct.branch.is_empty() {
                                 let _ = tasks::git(&dest, &["branch", "-D", &ct.branch]);
                             }
-                            let feedback = format!(
-                                "Attempt {attempts} made NO committed file changes. Do not only describe or plan; use write_file/edit_file to create the files now."
-                            );
+                            let budget_exhausted = ct.result.contains("budget_exhausted");
+                            let steps_used = ct
+                                .result
+                                .split("Steps: ")
+                                .nth(1)
+                                .and_then(|rest| rest.split('/').next())
+                                .and_then(|n| n.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let feedback = if budget_exhausted {
+                                format!(
+                                    "Attempt {attempts} made NO committed file changes (Steps: {steps_used}/{effective_steps}). You ran out of steps before committing. Commit working partial progress early."
+                                )
+                            } else {
+                                format!(
+                                    "Attempt {attempts} made NO committed file changes. Do not only describe or plan; use write_file/edit_file to create the files now."
+                                )
+                            };
                             log_job(
                                 &state,
                                 format!(
@@ -980,7 +1016,8 @@ fn run_constructor_job(
                             if attempts >= max_attempts {
                                 final_status = "no_changes".to_string();
                                 final_note = format!(
-                                    "worker produced no committed file changes after {attempts} attempt(s) — needs follow-up. {}",
+                                    "worker produced no committed file changes after {attempts} attempt(s) — needs follow-up. Steps: {steps_used}/{effective_steps}{}. {}",
+                                    if budget_exhausted { " (exhausted)" } else { "" },
                                     summary
                                 );
                                 empty += 1;
@@ -1300,6 +1337,10 @@ pub fn start_constructor_with_options(
     let require_tests = opts
         .require_tests
         .unwrap_or(base_cfg.constructor.require_tests);
+    let worker_max_steps = opts
+        .worker_max_steps
+        .unwrap_or(base_cfg.constructor.worker_max_steps)
+        .clamp(5, 100);
     let route = resolve_route(root, Some("worker"), &["director"])?;
     let director = resolve_route(root, Some("director"), &[]).ok();
     let dest = expand_destination(destination)?;
@@ -1376,6 +1417,7 @@ pub fn start_constructor_with_options(
         verify_failed: 0,
         merged_unverified: 0,
         require_tests,
+        worker_max_steps,
         note: String::new(),
     };
     {
@@ -1403,6 +1445,7 @@ pub fn start_constructor_with_options(
             director,
             sandbox_mode,
             require_tests,
+            worker_max_steps,
         )
     });
     Ok(job)

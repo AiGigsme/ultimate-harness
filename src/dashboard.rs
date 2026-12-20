@@ -1146,9 +1146,22 @@ fn api(
                 },
                 Some(_) => return json_err("require_tests must be a boolean"),
             };
+            let worker_max_steps = match parsed.get("worker_max_steps") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(v) => Some(v as usize),
+                    None => return json_err("worker_max_steps must be an integer 5..=100"),
+                },
+                Some(Value::String(s)) => match s.trim().parse::<usize>() {
+                    Ok(v) => Some(v),
+                    Err(_) => return json_err("worker_max_steps must be an integer 5..=100"),
+                },
+                Some(_) => return json_err("worker_max_steps must be an integer 5..=100"),
+            };
             let opts = crate::orchestrator::ConstructorStartOptions {
                 sandbox_mode,
                 require_tests,
+                worker_max_steps,
             };
             match crate::orchestrator::start_constructor_with_options(
                 &ctx.paths.root,
@@ -1834,7 +1847,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 </div><div class="sp"></div>
 <div class="card"><h3>Destination &amp; execution</h3>
  <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><select id="constructSandbox" title="Constructor sandbox mode"><option value="">sandbox: auto</option><option value="none">sandbox: none</option><option value="sandbox-exec">sandbox-exec</option><option value="bwrap">bwrap</option><option value="docker">docker</option></select><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
- <div class="sp"></div><label class="switchrow"><input type="checkbox" id="constructRequireTests" checked> Require tests before merging (task 1 may set up the project unverified; uncheck to merge unverified)</label>
+ <div class="sp"></div><div class="row"><label class="switchrow" style="margin:0"><input type="checkbox" id="constructRequireTests" checked> Require tests before merging (task 1 may set up the project unverified; uncheck to merge unverified)</label><label class="muted">worker max steps <input id="constructWorkerMaxSteps" type="number" min="5" max="100" value="30" style="width:70px"></label></div>
  <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes <b>and passes the detected test command</b> (in the sandboxed worktree), retries no-change/failed/test-failing tasks with manager feedback, and merges verified work before moving on. With Require tests on, task 1 may merge unverified to set up the project, then task 2 requires a real test command or the job stops <code>needs_tests</code>. Conflicts or failed verification after retry keep their worktree for review.</p>
  <div id="constructStatus" class="muted"></div><div class="sp"></div><div id="constructTasks"></div><div class="sp"></div><pre id="constructLog" style="max-height:260px">No job yet.</pre>
 </div>
@@ -2093,7 +2106,7 @@ function renderOrchState(d){
   const status=el('constructStatus'),log=el('constructLog'),btn=el('constructStartBtn');
   if(status){
     if(!job){status.innerHTML=st.plan?'<span class="muted">Ready to start.</span>':'<span class="muted">No constructor job yet.</span>'}
-    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'||job.status==='needs_tests'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}require_tests ${job.require_tests?'on':'off'} · merged ${job.merged||0} · unverified ${job.merged_unverified||0} · verified ${job.verified||0} · test-fail ${job.verify_failed||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>${job.note?' · '+esc(job.note):''}`}
+    else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'||job.status==='needs_tests'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}require_tests ${job.require_tests?'on':'off'} · worker_max_steps ${job.worker_max_steps||30} · merged ${job.merged||0} · unverified ${job.merged_unverified||0} · verified ${job.verified||0} · test-fail ${job.verify_failed||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>${job.note?' · '+esc(job.note):''}`}
   }
   if(log&&job)log.textContent=(job.log||[]).join('\n')||'(no log yet)';
   if(btn)btn.disabled=!st.plan||(job&&job.status==='running');
@@ -2131,7 +2144,8 @@ async function startConstructor(){
   const path=el('constructPath').value.trim();
   const sandbox=el('constructSandbox')?el('constructSandbox').value:'';
   const req=el('constructRequireTests');
-  const body={path};if(sandbox)body.sandbox=sandbox;if(req)body.require_tests=req.checked;
+  const ws=el('constructWorkerMaxSteps');
+  const body={path};if(sandbox)body.sandbox=sandbox;if(req)body.require_tests=req.checked;if(ws&&ws.value)body.worker_max_steps=Number(ws.value);
   const btn=el('constructStartBtn');if(btn)btn.disabled=true;el('constructStatus').textContent='Creating project and starting workers…';
   try{const r=await api('/api/constructor/start',{method:'POST',body});toast('Constructor started: '+r.job.project_dir);await loadOrchestrator()}
   catch(e){toast('Constructor failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}

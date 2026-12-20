@@ -5820,3 +5820,108 @@ fn c1_require_tests_false_merges_all_tasks_labeled_merged_unverified() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn c2_worker_max_steps_override_exhaustion_feedback_and_visibility() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let plan_json = serde_json::json!({
+        "project_name": "steps-demo",
+        "summary": "One task with a 5-step plan override.",
+        "stack": ["python"],
+        "tasks": [{
+            "title": "Create file",
+            "description": "Create steps.txt",
+            "max_steps": 5
+        }]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create steps.txt."}"#),
+        final_msg(r#"{"instruction":"Try again and commit early."}"#),
+    ]);
+    let mut builder_responses = Vec::new();
+    for i in 0..5 {
+        builder_responses.push(tool_call(
+            &format!("ex{i}"),
+            "read_file",
+            r#"{"path":"missing.txt"}"#,
+        ));
+    }
+    builder_responses.push(final_msg("ran out of steps without committing"));
+    builder_responses.push(tool_call(
+        "commit1",
+        "write_file",
+        r#"{"path":"steps.txt","content":"ok\n"}"#,
+    ));
+    builder_responses.push(final_msg("steps.txt written"));
+    let (builder_base, _builder_rx) = scripted_server(builder_responses);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build steps.txt with a tight budget"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("steps-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({
+            "path": dest.to_string_lossy(),
+            "sandbox": "none",
+            "require_tests": false,
+            "worker_max_steps": 7
+        })),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let retry_mgr = planner_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(
+        retry_mgr.contains(
+            "You ran out of steps before committing. Commit working partial progress early."
+        ),
+        "retry manager feedback should mention step exhaustion: {retry_mgr}"
+    );
+    let final_state = wait_constructor_done(port, &token);
+    let job = &final_state["state"]["constructor"];
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["worker_max_steps"], 7);
+    assert_eq!(job["merged_unverified"], 1);
+    let log_text = job["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        log_text.contains("worker_max_steps=5 (plan task override)"),
+        "per-task override should be visible in job log: {log_text}"
+    );
+    assert!(
+        log_text.contains("Steps: 5/5"),
+        "exhaustion should be visible as Steps: 5/5: {log_text}"
+    );
+    assert_eq!(fs::read_to_string(dest.join("steps.txt")).unwrap(), "ok\n");
+    let _ = child.kill();
+    let _ = child.wait();
+}

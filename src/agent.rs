@@ -503,7 +503,7 @@ impl AgentSession {
             .max_steps
             .or(role_max_steps)
             .unwrap_or(config.max_steps)
-            .clamp(1, 64);
+            .clamp(1, 100);
         let env_timeout = std::env::var("HARNESS_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok());
