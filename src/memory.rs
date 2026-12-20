@@ -494,7 +494,9 @@ pub fn log_session_end(paths: &HarnessPaths, session_id: &str, reason: &str) {
     );
     // v0.17 life-5: incrementally refresh adopted tool evidence on session end.
     if session_id != "adopted" {
-        crate::adopted::evidence::refresh_all_at(&crate::util::harness_home(), &paths.root);
+        let home = crate::util::harness_home();
+        crate::adopted::evidence::refresh_all_at(&home, &paths.root);
+        crate::adopted::auto_apply_all_at(&home, &paths.root, crate::util::effective_now_ms());
     }
 }
 

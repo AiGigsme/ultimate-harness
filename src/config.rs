@@ -238,6 +238,31 @@ impl Default for PromotionConfig {
     }
 }
 
+/// Lifecycle decision thresholds (v0.17); trust-gated.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LifecycleConfig {
+    pub probation_sessions: u32,
+    pub min_calls: u32,
+    pub adopt_success: f64,
+    pub retire_success: f64,
+    pub max_days: u32,
+    pub max_recurrences: u32,
+}
+
+impl Default for LifecycleConfig {
+    fn default() -> Self {
+        Self {
+            probation_sessions: 10,
+            min_calls: 5,
+            adopt_success: 0.8,
+            retire_success: 0.5,
+            max_days: 30,
+            max_recurrences: 1,
+        }
+    }
+}
+
 /// Adopted tool configuration (v0.17); trust-gated.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
@@ -377,6 +402,9 @@ pub struct Config {
     /// Adopted tool settings (v0.17); trust-gated.
     #[serde(default)]
     pub adopted: AdoptedConfig,
+    /// Lifecycle decision thresholds (v0.17); trust-gated.
+    #[serde(default)]
+    pub lifecycle: LifecycleConfig,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -413,6 +441,7 @@ impl Default for Config {
             constructor: ConstructorConfig::default(),
             bench: BenchConfig::default(),
             adopted: AdoptedConfig::default(),
+            lifecycle: LifecycleConfig::default(),
         }
     }
 }
@@ -487,6 +516,18 @@ impl Config {
         self.adopted.disabled.retain(|s| !s.trim().is_empty());
         self.adopted.disabled.sort();
         self.adopted.disabled.dedup();
+        self.lifecycle.probation_sessions = self.lifecycle.probation_sessions.clamp(1, 1000);
+        self.lifecycle.min_calls = self.lifecycle.min_calls.clamp(1, 100_000);
+        if !self.lifecycle.adopt_success.is_finite() {
+            self.lifecycle.adopt_success = 0.8;
+        }
+        if !self.lifecycle.retire_success.is_finite() {
+            self.lifecycle.retire_success = 0.5;
+        }
+        self.lifecycle.adopt_success = self.lifecycle.adopt_success.clamp(0.0, 1.0);
+        self.lifecycle.retire_success = self.lifecycle.retire_success.clamp(0.0, 1.0);
+        self.lifecycle.max_days = self.lifecycle.max_days.clamp(1, 3650);
+        self.lifecycle.max_recurrences = self.lifecycle.max_recurrences.min(100_000);
         self
     }
 
@@ -590,6 +631,13 @@ impl Config {
                     .to_string(),
             );
         }
+        let lifecycle_default = LifecycleConfig::default();
+        if cfg.lifecycle != lifecycle_default {
+            warnings.push(
+                "Ignoring untrusted project lifecycle config; using default lifecycle thresholds."
+                    .to_string(),
+            );
+        }
         let defaults = Config::default();
         cfg.provider.clear();
         cfg.model.clear();
@@ -611,6 +659,7 @@ impl Config {
         cfg.constructor = constructor_default;
         cfg.bench = bench_default;
         cfg.adopted = adopted_default;
+        cfg.lifecycle = lifecycle_default;
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),
             "auto" | "yes" | "allow" | "yolo"

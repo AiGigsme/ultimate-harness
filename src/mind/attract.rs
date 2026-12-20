@@ -299,6 +299,15 @@ fn route_available(root: &Path) -> bool {
     crate::scout::think::route_for_scout(root).is_ok()
 }
 
+fn gap_satisfied_for_others(m: &Mind, gap: &super::Node) -> bool {
+    if let Some(sid) = gap.meta.get("satisfied_by").and_then(|v| v.as_str()) {
+        if let Some(n) = m.get(sid) {
+            return matches!(n.status, NodeStatus::Probation | NodeStatus::Adopted);
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn propose_edges(
     m: &mut Mind,
@@ -317,13 +326,20 @@ fn propose_edges(
     let candidates: Vec<super::Node> = m
         .all_nodes()
         .into_iter()
-        .filter(|n| n.kind == NodeKind::Candidate && n.status != NodeStatus::Archived)
+        .filter(|n| {
+            n.kind == NodeKind::Candidate
+                && matches!(n.status, NodeStatus::Active | NodeStatus::Proposed)
+        })
         .cloned()
         .collect();
     let gaps: Vec<super::Node> = m
         .all_nodes()
         .into_iter()
-        .filter(|n| n.kind == NodeKind::Gap && n.status != NodeStatus::Archived)
+        .filter(|n| {
+            n.kind == NodeKind::Gap
+                && n.status != NodeStatus::Archived
+                && !gap_satisfied_for_others(m, n)
+        })
         .cloned()
         .collect();
     // a. Candidate -> Gap Addresses

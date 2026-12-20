@@ -667,6 +667,563 @@ pub fn cli_start(args: &[String]) -> i32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Adopt,
+    Retire,
+    Extend,
+    Wait,
+}
+
+impl Decision {
+    pub fn label(self) -> &'static str {
+        match self {
+            Decision::Adopt => "adopt",
+            Decision::Retire => "retire",
+            Decision::Extend => "extend",
+            Decision::Wait => "wait",
+        }
+    }
+}
+
+/// Pure lifecycle decision function (v0.17 life-6). Rules are evaluated in
+/// the documented order: safety retires first, then adopt, then extend, then
+/// retire on an expired extension window, otherwise wait.
+pub fn decide(
+    e: &evidence::Evidence,
+    cfg: &crate::config::LifecycleConfig,
+    extended: bool,
+    now_ms: u128,
+    started_ms: u128,
+) -> (Decision, Vec<String>) {
+    let days = now_ms.saturating_sub(started_ms) as f64 / 86_400_000.0;
+    let min_calls = cfg.min_calls as u64;
+    // 1. Retire (safe direction).
+    let mut retire_reasons: Vec<String> = Vec::new();
+    if e.bench_failed_streak >= 2 {
+        retire_reasons.push("latest probation bench failed twice in a row".to_string());
+    }
+    if e.calls >= min_calls && e.success_rate() < cfg.retire_success {
+        retire_reasons.push(format!(
+            "success rate {:.2} below retire threshold {:.2} with {} calls",
+            e.success_rate(),
+            cfg.retire_success,
+            e.calls
+        ));
+    }
+    if days >= cfg.max_days as f64 && e.calls == 0 {
+        retire_reasons.push(format!(
+            "unused for {:.1} days (max {})",
+            days, cfg.max_days
+        ));
+    }
+    if e.adopted_tamper {
+        retire_reasons.push("adopted_tamper occurred".to_string());
+    }
+    if !retire_reasons.is_empty() {
+        return (Decision::Retire, retire_reasons);
+    }
+    // 2. Adopt.
+    let enough_use = e.sessions_called >= cfg.probation_sessions as u64
+        || (e.calls >= min_calls.saturating_mul(2));
+    let success_ok = e.calls > 0 && e.success_rate() >= cfg.adopt_success;
+    let recurrences_ok = e.recurrences <= cfg.max_recurrences as u64;
+    let bench_ok = e.last_bench.passed && !e.last_bench.run_id.is_empty();
+    if enough_use && success_ok && recurrences_ok && bench_ok {
+        return (
+            Decision::Adopt,
+            vec![
+                format!(
+                    "sessions_called={} (need {}) or calls={} (need {})",
+                    e.sessions_called,
+                    cfg.probation_sessions,
+                    e.calls,
+                    min_calls.saturating_mul(2)
+                ),
+                format!(
+                    "success rate {:.2} >= {:.2}",
+                    e.success_rate(),
+                    cfg.adopt_success
+                ),
+                format!("recurrences {} <= {}", e.recurrences, cfg.max_recurrences),
+                format!("latest probation bench passed ({})", e.last_bench.run_id),
+            ],
+        );
+    }
+    // 3/4. Window checks.
+    let window_over = e.sessions_available >= (cfg.probation_sessions as u64).saturating_mul(2)
+        || days >= cfg.max_days as f64;
+    if window_over && !extended {
+        return (
+            Decision::Extend,
+            vec![format!(
+                "probation window over (sessions_available={}, days={:.1}); extending once",
+                e.sessions_available, days
+            )],
+        );
+    }
+    if window_over && extended {
+        return (
+            Decision::Retire,
+            vec![format!(
+                "probation window over after extension (sessions_available={}, days={:.1})",
+                e.sessions_available, days
+            )],
+        );
+    }
+    (
+        Decision::Wait,
+        vec![format!(
+            "waiting: calls={} ok={} sessions_called={} sessions_available={} recurrences={} bench_passed={}",
+            e.calls,
+            e.ok,
+            e.sessions_called,
+            e.sessions_available,
+            e.recurrences,
+            e.last_bench.passed
+        )],
+    )
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionReport {
+    pub ok: bool,
+    pub slug: String,
+    pub status: String,
+    pub decision: Decision,
+    pub reasons: Vec<String>,
+    pub applied: bool,
+    pub needs_click: bool,
+    #[serde(default)]
+    pub evidence: evidence::Evidence,
+}
+
+fn iso_from_ms(ms: u128) -> String {
+    crate::util::iso_from_secs((ms / 1000) as u64)
+}
+
+fn entry_started_ms(entry: &RegistryEntry) -> u128 {
+    crate::mind::parse_iso_secs(&entry.started_at).unwrap_or(0) as u128 * 1000
+}
+
+fn load_lifecycle_cfg(home: &Path, workspace: &Path) -> crate::config::Config {
+    let paths = HarnessPaths::new(workspace);
+    let trusted = crate::config::is_trusted_at(home, &paths.root);
+    paths.load_config().effective_for_trust(trusted).0
+}
+
+/// Preview decision from the stored evidence summary; never writes.
+pub fn preview_decision_at(
+    home: &Path,
+    workspace_root: &Path,
+    slug: &str,
+    now_ms: u128,
+) -> Result<DecisionReport, String> {
+    let entries = load_registry_at(home)?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
+    let cfg = load_lifecycle_cfg(home, workspace_root);
+    let entry = if entry.evidence.is_none() {
+        let _ = evidence::collect_evidence_at(home, workspace_root, slug)?;
+        load_registry_at(home)?
+            .into_iter()
+            .find(|e| e.slug == slug)
+            .unwrap_or(entry)
+    } else {
+        entry
+    };
+    let ev = entry.evidence.clone().unwrap_or_default();
+    let (decision, reasons) = decide(
+        &ev,
+        &cfg.lifecycle,
+        entry.extended,
+        now_ms,
+        entry_started_ms(&entry),
+    );
+    Ok(DecisionReport {
+        ok: true,
+        slug: entry.slug.clone(),
+        status: entry.status.clone(),
+        decision,
+        reasons,
+        applied: false,
+        needs_click: decision == Decision::Adopt,
+        evidence: ev,
+    })
+}
+
+/// Explicit user click: adopt a probation tool now.
+pub fn adopt_at(
+    home: &Path,
+    workspace_root: &Path,
+    slug: &str,
+    now_ms: u128,
+) -> Result<DecisionReport, String> {
+    let entries = load_registry_at(home)?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
+    if entry.status == "retired" {
+        return Err(format!(
+            "adopted tool `{slug}` is retired and cannot be adopted"
+        ));
+    }
+    let reason = "user approved adopt".to_string();
+    apply_adopt_at(home, workspace_root, slug, &reason, now_ms)?;
+    let ev = entry.evidence.clone().unwrap_or_default();
+    let reasons = vec![reason];
+    Ok(DecisionReport {
+        ok: true,
+        slug: slug.to_string(),
+        status: "adopted".to_string(),
+        decision: Decision::Adopt,
+        reasons,
+        applied: true,
+        needs_click: false,
+        evidence: ev,
+    })
+}
+
+pub fn apply_adopt_at(
+    home: &Path,
+    workspace_root: &Path,
+    slug: &str,
+    reason: &str,
+    now_ms: u128,
+) -> Result<(), String> {
+    let now = iso_from_ms(now_ms);
+    let entry = load_registry_at(home)?
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
+    if entry.status == "retired" {
+        return Err(format!("adopted tool `{slug}` is retired"));
+    }
+    if entry.status != "adopted" {
+        with_registry_lock(home, |reg| {
+            if let Some(e) = reg.iter_mut().find(|e| e.slug == slug) {
+                e.status = "adopted".to_string();
+                e.decided_at = now.clone();
+                e.decision_reason = reason.to_string();
+            }
+            Ok(())
+        })?;
+    }
+    let paths = HarnessPaths::new(workspace_root);
+    let mind_dir = home.join("mind");
+    crate::mind::with_mind_lock(&mind_dir, |m| {
+        use crate::mind::{
+            Edge, EdgeKind, EdgeOrigin, EdgeStatus, Node, NodeKind, NodeStatus, Origin, Source,
+        };
+        if let Some(mut cand) = m.get(&entry.candidate_id).cloned() {
+            cand.status = NodeStatus::Adopted;
+            m.upsert_node(cand)?;
+        }
+        let mut gap_ids = entry.gap_ids.clone();
+        for e in m.all_edges() {
+            if e.kind == EdgeKind::Addresses
+                && e.from == entry.candidate_id
+                && e.status != EdgeStatus::Decayed
+            {
+                if let Some(g) = m.get(&e.to) {
+                    if g.kind == NodeKind::Gap && !gap_ids.contains(&g.id) {
+                        gap_ids.push(g.id.clone());
+                    }
+                }
+            }
+        }
+        let cap_id = format!("cap:adopted:{}", entry.slug);
+        let mut cap_node = Node {
+            id: cap_id.clone(),
+            kind: NodeKind::Capability,
+            key: Some(cap_id.clone()),
+            title: format!("adopted_{}", entry.slug),
+            body: entry.manifest.description.clone(),
+            tags: vec!["adopted".to_string()],
+            source: Source {
+                origin: Origin::Sync,
+                reference: None,
+            },
+            status: NodeStatus::Active,
+            demand: 0.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: now.clone(),
+            updated: now.clone(),
+            last_reinforced: now.clone(),
+            meta: serde_json::Map::new(),
+        };
+        cap_node
+            .meta
+            .insert("slug".to_string(), serde_json::json!(entry.slug));
+        cap_node
+            .meta
+            .insert("supersedes".to_string(), serde_json::json!(gap_ids));
+        m.upsert_node(cap_node)?;
+        for gid in &gap_ids {
+            if let Some(mut g) = m.get(gid).cloned() {
+                g.status = NodeStatus::Archived;
+                g.meta.insert(
+                    "resolved_by".to_string(),
+                    serde_json::json!(entry.candidate_id),
+                );
+                g.updated = now.clone();
+                m.upsert_node(g)?;
+            }
+            let mut sup = Edge {
+                id: String::new(),
+                from: cap_id.clone(),
+                to: gid.clone(),
+                kind: EdgeKind::Supersedes,
+                confidence: 1.0,
+                origin: EdgeOrigin::Observed,
+                status: EdgeStatus::Confirmed,
+                created: now.clone(),
+                last_reinforced: now.clone(),
+                meta: serde_json::Map::new(),
+            };
+            sup.id = String::new();
+            m.upsert_edge(sup)?;
+        }
+        Ok(())
+    })?;
+    log_adopted_event(
+        &paths,
+        serde_json::json!({
+            "type": "ADOPTED",
+            "slug": slug,
+            "candidate_id": entry.candidate_id,
+            "reason": reason,
+            "capability_id": format!("cap:adopted:{}", slug),
+            "at": now,
+        }),
+    );
+    Ok(())
+}
+
+pub fn apply_retire_at(
+    home: &Path,
+    workspace_root: &Path,
+    slug: &str,
+    reason: &str,
+    now_ms: u128,
+) -> Result<(), String> {
+    let now = iso_from_ms(now_ms);
+    let entry = load_registry_at(home)?
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
+    if entry.status == "retired" {
+        return Err(format!("adopted tool `{slug}` is already retired"));
+    }
+    let paths = HarnessPaths::new(workspace_root);
+    // Move snapshot to adopted/_retired/<slug>-<ts>/ (kept for purge/doctor).
+    let mut moved_to = entry.install_dir.clone();
+    let old_dir = PathBuf::from(&entry.install_dir);
+    if old_dir.is_dir() {
+        let retired_root = adopted_dir_at(home).join("_retired");
+        private_dir(&retired_root)?;
+        let ts: String = now.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let mut target = retired_root.join(format!("{}-{}", slug, ts));
+        let mut n = 1;
+        while target.exists() {
+            target = retired_root.join(format!("{}-{}-{}", slug, ts, n));
+            n += 1;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&retired_root, fs::Permissions::from_mode(0o700));
+        }
+        fs::rename(&old_dir, &target)
+            .map_err(|e| format!("move retired snapshot {}: {e}", old_dir.display()))?;
+        moved_to = target.to_string_lossy().to_string();
+    }
+    with_registry_lock(home, |reg| {
+        if let Some(e) = reg.iter_mut().find(|e| e.slug == slug) {
+            e.status = "retired".to_string();
+            e.decided_at = now.clone();
+            e.decision_reason = reason.to_string();
+            e.install_dir = moved_to.clone();
+        }
+        Ok(())
+    })?;
+    let mut display_name = entry.manifest.name.clone();
+    let mind_dir = home.join("mind");
+    crate::mind::with_mind_lock(&mind_dir, |m| {
+        use crate::mind::NodeStatus;
+        if let Some(mut cand) = m.get(&entry.candidate_id).cloned() {
+            if !cand.title.trim().is_empty() {
+                display_name = cand.title.clone();
+            }
+            cand.status = NodeStatus::Retired;
+            cand.meta.insert(
+                "retired".to_string(),
+                serde_json::json!({"at": now, "reason": reason}),
+            );
+            m.upsert_node(cand)?;
+        }
+        let mut gap_ids = entry.gap_ids.clone();
+        for e in m.all_edges() {
+            if e.kind == crate::mind::EdgeKind::Addresses
+                && e.from == entry.candidate_id
+                && !gap_ids.contains(&e.to)
+            {
+                gap_ids.push(e.to.clone());
+            }
+        }
+        for gid in &gap_ids {
+            if let Some(mut g) = m.get(gid).cloned() {
+                g.meta.remove("satisfied_by");
+                g.demand += 1.0;
+                g.occurrences = g.occurrences.saturating_add(1);
+                g.body = format!("previous solution {} was retired: {}", display_name, reason);
+                g.updated = now.clone();
+                g.last_reinforced = now.clone();
+                m.upsert_node(g)?;
+            }
+        }
+        Ok(())
+    })?;
+    log_adopted_event(
+        &paths,
+        serde_json::json!({
+            "type": "RETIRED",
+            "slug": slug,
+            "candidate_id": entry.candidate_id,
+            "reason": reason,
+            "at": now,
+            "moved_to": moved_to,
+        }),
+    );
+    Ok(())
+}
+
+pub fn apply_extend_at(
+    home: &Path,
+    workspace_root: &Path,
+    slug: &str,
+    now_ms: u128,
+) -> Result<(), String> {
+    let now = iso_from_ms(now_ms);
+    let entry = load_registry_at(home)?
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
+    with_registry_lock(home, |reg| {
+        if let Some(e) = reg.iter_mut().find(|e| e.slug == slug) {
+            e.extended = true;
+            e.started_at = now.clone();
+        }
+        Ok(())
+    })?;
+    let mind_dir = home.join("mind");
+    crate::mind::with_mind_lock(&mind_dir, |m| {
+        if let Some(mut cand) = m.get(&entry.candidate_id).cloned() {
+            let mut pm = cand
+                .meta
+                .get("probation")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            pm.insert("extended".to_string(), serde_json::json!(true));
+            pm.insert("started_at".to_string(), serde_json::json!(now));
+            cand.meta
+                .insert("probation".to_string(), serde_json::Value::Object(pm));
+            m.upsert_node(cand)?;
+        }
+        Ok(())
+    })?;
+    log_adopted_event(
+        &HarnessPaths::new(workspace_root),
+        serde_json::json!({"type": "PROBATION_EXTENDED", "slug": slug, "at": now}),
+    );
+    Ok(())
+}
+
+/// Collect evidence, run the pure decision, and apply automatic branches:
+/// Retire and Extend always auto-apply; Adopt requires a user click unless
+/// promotion.auto_promote is true and the manifest needs no network.
+pub fn evaluate_at(
+    home: &Path,
+    workspace_root: &Path,
+    slug: &str,
+    now_ms: u128,
+) -> Result<DecisionReport, String> {
+    let ev = evidence::collect_evidence_at(home, workspace_root, slug)?;
+    let entries = load_registry_at(home)?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .ok_or_else(|| format!("adopted tool not found: {slug}"))?;
+    let cfg = load_lifecycle_cfg(home, workspace_root);
+    let (decision, reasons) = decide(
+        &ev,
+        &cfg.lifecycle,
+        entry.extended,
+        now_ms,
+        entry_started_ms(&entry),
+    );
+    let mut applied = false;
+    let mut needs_click = false;
+    match decision {
+        Decision::Retire => {
+            let reason = reasons.join("; ");
+            apply_retire_at(home, workspace_root, slug, &reason, now_ms)?;
+            applied = true;
+        }
+        Decision::Extend => {
+            apply_extend_at(home, workspace_root, slug, now_ms)?;
+            applied = true;
+        }
+        Decision::Adopt => {
+            let auto = cfg.mind.promotion.auto_promote && !entry.manifest.needs.network;
+            if auto {
+                let reason = format!("auto_promote: {}", reasons.join("; "));
+                apply_adopt_at(home, workspace_root, slug, &reason, now_ms)?;
+                applied = true;
+            } else {
+                needs_click = true;
+            }
+        }
+        Decision::Wait => {}
+    }
+    let status = load_registry_at(home)?
+        .into_iter()
+        .find(|e| e.slug == slug)
+        .map(|e| e.status)
+        .unwrap_or_else(|| entry.status.clone());
+    Ok(DecisionReport {
+        ok: true,
+        slug: slug.to_string(),
+        status,
+        decision,
+        reasons,
+        applied,
+        needs_click,
+        evidence: ev,
+    })
+}
+
+/// Apply automatic decisions for all active entries in a workspace.
+pub fn auto_apply_all_at(home: &Path, workspace_root: &Path, now_ms: u128) {
+    let Ok(entries) = load_registry_at(home) else {
+        return;
+    };
+    for e in entries
+        .into_iter()
+        .filter(|e| matches!(e.status.as_str(), "probation" | "adopted"))
+    {
+        let _ = evaluate_at(home, workspace_root, &e.slug, now_ms);
+    }
+}
+
 pub fn cli_dispatch(args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()) {
         Some("check-manifest") => cli_check_manifest(&args[1..]),
@@ -2410,5 +2967,515 @@ for line in sys.stdin:
         // Network manifest needs separate approval naming the tool.
         let err = start_probation_at(&home, &ws, "c_net", &base).unwrap_err();
         assert!(err.contains("network") && err.contains("pdf-text"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+    use crate::config::LifecycleConfig;
+
+    #[allow(clippy::too_many_arguments)]
+    fn ev(
+        calls: u64,
+        ok: u64,
+        sessions_called: u64,
+        sessions_available: u64,
+        recurrences: u64,
+        bench_passed: bool,
+        streak: u64,
+        tamper: bool,
+    ) -> evidence::Evidence {
+        evidence::Evidence {
+            calls,
+            ok,
+            errors: calls.saturating_sub(ok),
+            denied: 0,
+            sessions_available,
+            sessions_called,
+            recurrences,
+            last_bench: evidence::LastBench {
+                run_id: if bench_passed || streak > 0 {
+                    "r".into()
+                } else {
+                    String::new()
+                },
+                passed: bench_passed,
+                at: String::new(),
+            },
+            bench_failed_streak: streak,
+            adopted_tamper: tamper,
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn decision_table_covers_every_rule_and_boundary() {
+        use Decision::*;
+        let c = LifecycleConfig::default();
+        let day = 86_400_000u128;
+        let cases: Vec<(evidence::Evidence, bool, u128, Decision, &str)> = vec![
+            (
+                ev(10, 10, 10, 10, 0, true, 0, true),
+                false,
+                day,
+                Retire,
+                "tamper",
+            ),
+            (
+                ev(10, 10, 10, 10, 0, false, 2, false),
+                false,
+                day,
+                Retire,
+                "bench double-fail",
+            ),
+            (
+                ev(5, 2, 1, 10, 0, false, 0, false),
+                false,
+                day,
+                Retire,
+                "low success at min_calls",
+            ),
+            (
+                ev(4, 0, 1, 10, 0, false, 0, false),
+                false,
+                day,
+                Wait,
+                "below min_calls not retired",
+            ),
+            (
+                ev(0, 0, 0, 0, 0, false, 0, false),
+                false,
+                30 * day,
+                Retire,
+                "unused 30d",
+            ),
+            (
+                ev(0, 0, 0, 0, 0, false, 0, false),
+                false,
+                29 * day,
+                Wait,
+                "unused 29d",
+            ),
+            (
+                ev(10, 8, 10, 10, 0, true, 0, false),
+                false,
+                day,
+                Adopt,
+                "sessions+success boundary",
+            ),
+            (
+                ev(10, 8, 1, 1, 0, true, 0, false),
+                false,
+                day,
+                Adopt,
+                "calls 2x min boundary",
+            ),
+            (
+                ev(9, 9, 9, 9, 0, true, 0, false),
+                false,
+                day,
+                Wait,
+                "just below adopt use",
+            ),
+            (
+                ev(10, 7, 10, 10, 0, true, 0, false),
+                false,
+                day,
+                Wait,
+                "success below adopt",
+            ),
+            (
+                ev(10, 9, 10, 10, 2, true, 0, false),
+                false,
+                day,
+                Wait,
+                "recurrences above max",
+            ),
+            (
+                ev(10, 9, 10, 10, 1, true, 0, false),
+                false,
+                day,
+                Adopt,
+                "recurrence at max",
+            ),
+            (
+                ev(10, 9, 10, 10, 0, false, 1, false),
+                false,
+                day,
+                Wait,
+                "bench failed once no adopt",
+            ),
+            (
+                ev(10, 9, 10, 10, 0, false, 0, false),
+                false,
+                day,
+                Wait,
+                "no bench run no adopt",
+            ),
+            (
+                ev(10, 9, 10, 50, 0, false, 0, false),
+                false,
+                day,
+                Extend,
+                "window over sessions",
+            ),
+            (
+                ev(10, 9, 10, 19, 0, false, 0, false),
+                false,
+                29 * day,
+                Wait,
+                "window not over",
+            ),
+            (
+                ev(1, 1, 1, 1, 0, false, 0, false),
+                false,
+                30 * day,
+                Extend,
+                "window over days",
+            ),
+            (
+                ev(10, 9, 10, 20, 0, false, 0, false),
+                true,
+                day,
+                Retire,
+                "expired after extend sessions",
+            ),
+            (
+                ev(1, 1, 1, 1, 0, false, 0, false),
+                true,
+                30 * day,
+                Retire,
+                "expired after extend days",
+            ),
+            (
+                ev(1, 1, 1, 1, 0, false, 0, false),
+                true,
+                day,
+                Wait,
+                "extended still waiting",
+            ),
+            (
+                ev(10, 10, 10, 10, 0, true, 0, false),
+                false,
+                0,
+                Adopt,
+                "zero days adopt",
+            ),
+            (
+                ev(5, 2, 1, 10, 0, false, 0, false),
+                false,
+                day,
+                Retire,
+                "retire threshold .4",
+            ),
+            (
+                ev(5, 3, 1, 10, 0, false, 0, false),
+                false,
+                day,
+                Wait,
+                "success .6 not retire",
+            ),
+        ];
+        for (i, (e, ext, now, expected, why)) in cases.into_iter().enumerate() {
+            let (got, reasons) = decide(&e, &c, ext, now, 0);
+            assert_eq!(got, expected, "case {i} {why}: {reasons:?}");
+            assert!(!reasons.is_empty(), "case {i} {why} reasons");
+        }
+        let mut cfg = LifecycleConfig {
+            min_calls: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&ev(3, 1, 1, 1, 0, false, 0, false), &cfg, false, day, 0).0,
+            Retire
+        );
+        cfg.adopt_success = 0.5;
+        assert_eq!(
+            decide(&ev(6, 3, 1, 1, 0, true, 0, false), &cfg, false, day, 0).0,
+            Adopt
+        );
+        cfg.max_recurrences = 0;
+        assert_eq!(
+            decide(&ev(6, 6, 1, 1, 1, true, 0, false), &cfg, false, day, 0).0,
+            Wait
+        );
+    }
+
+    fn mk_entry(home: &Path, slug: &str, network: bool) -> RegistryEntry {
+        let manifest = ToolManifest {
+            manifest_version: 1,
+            name: slug.into(),
+            kind: "mcp_stdio".into(),
+            command: "python3".into(),
+            args: vec![],
+            needs: ManifestNeeds { network },
+            test_command: "true".into(),
+            description: format!("{slug} fixture"),
+        };
+        let install = home.join("adopted").join(slug).join("deadbeef1234");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join("server.py"), "print('ok')\n").unwrap();
+        let e = RegistryEntry {
+            slug: slug.into(),
+            candidate_id: format!("n_{slug}"),
+            gap_ids: vec![format!("g_{slug}")],
+            status: "probation".into(),
+            tree_sha: "sha".into(),
+            install_dir: install.to_string_lossy().to_string(),
+            manifest,
+            network_approved: network,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            decided_at: String::new(),
+            decision_reason: String::new(),
+            extended: false,
+            evidence: None,
+        };
+        with_registry_lock(home, |reg| {
+            reg.retain(|x| x.slug != slug);
+            reg.push(e.clone());
+            Ok(())
+        })
+        .unwrap();
+        e
+    }
+
+    fn mk_mind(home: &Path, ws: &Path, slug: &str, satisfied: bool) {
+        use crate::mind::{
+            Edge, EdgeKind, EdgeOrigin, EdgeStatus, Mind, Node, NodeKind, NodeStatus, Origin,
+            Source,
+        };
+        let now = crate::util::utc_now_iso();
+        let mk = |id: &str, kind: NodeKind, key: &str, status: NodeStatus| Node {
+            id: id.into(),
+            kind,
+            key: Some(key.into()),
+            title: if id.starts_with("n_") && kind == NodeKind::Candidate {
+                "Solution Title".into()
+            } else {
+                id.into()
+            },
+            body: String::new(),
+            tags: vec![],
+            source: Source {
+                origin: Origin::Sync,
+                reference: None,
+            },
+            status,
+            demand: if kind == NodeKind::Gap { 4.0 } else { 0.0 },
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: now.clone(),
+            updated: now.clone(),
+            last_reinforced: now.clone(),
+            meta: serde_json::Map::new(),
+        };
+        crate::mind::with_mind_lock(&home.join("mind"), |m| {
+            m.upsert_node(mk(
+                &format!("n_{slug}"),
+                NodeKind::Candidate,
+                &format!("cand:{slug}"),
+                NodeStatus::Probation,
+            ))?;
+            let mut gap = mk(
+                &format!("g_{slug}"),
+                NodeKind::Gap,
+                &format!("gap:{slug}"),
+                NodeStatus::Active,
+            );
+            if satisfied {
+                gap.meta.insert(
+                    "satisfied_by".into(),
+                    serde_json::json!(format!("n_{slug}")),
+                );
+            }
+            m.upsert_node(gap)?;
+            let mut e = Edge {
+                id: String::new(),
+                from: format!("n_{slug}"),
+                to: format!("g_{slug}"),
+                kind: EdgeKind::Addresses,
+                confidence: 0.8,
+                origin: EdgeOrigin::Observed,
+                status: EdgeStatus::Confirmed,
+                created: String::new(),
+                last_reinforced: String::new(),
+                meta: Default::default(),
+            };
+            let _ = &mut e.id;
+            m.upsert_edge(e)?;
+            Ok(())
+        })
+        .unwrap();
+        let _ = (ws, Mind::load_at(&home.join("mind")));
+    }
+
+    fn seed_call(ws: &Path, sid: &str, slug: &str) {
+        let dir = ws.join(".harness/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let tool = format!("adopted_{slug}_echo");
+        let text = [
+            serde_json::json!({"type":"session_start","ts":"2026-01-02T00:00:00Z"}),
+            crate::adopted::evidence::adopted_call_event(&tool, "ok"),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(dir.join(format!("{sid}.jsonl")), text + "\n").unwrap();
+    }
+
+    fn seed_bench(home: &Path, slug: &str, id: &str, passed: bool, at: &str) {
+        let run = crate::bench::run::BenchRun {
+            id: id.into(),
+            pack_id: format!("probation-weekly-{slug}"),
+            pack_title: "weekly".into(),
+            source: "uh".into(),
+            status: if passed {
+                "passed".into()
+            } else {
+                "failed".into()
+            },
+            started_at: at.into(),
+            finished_at: Some(at.into()),
+            duration_ms: 10,
+            sandbox_backend: "none".into(),
+            sandbox_requested: "none".into(),
+            uh_version: crate::VERSION.into(),
+            os: "test".into(),
+            items: vec![],
+            approvals: Default::default(),
+            error: None,
+        };
+        let dir = crate::bench::run::run_dir_at(home, id).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        crate::bench::run::write_run(&dir, &run).unwrap();
+    }
+
+    #[test]
+    fn adopt_waits_click_auto_promote_retire_effects_and_extend_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(ws.join(".harness")).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        fs::write(
+            home.join("trust.json"),
+            serde_json::json!({"trusted":[ws_canon],"profiles":{}}).to_string(),
+        )
+        .unwrap();
+        let write_cfg = |auto_promote: bool| {
+            fs::write(
+                ws.join(".harness/config.json"),
+                serde_json::json!({
+                    "version":1,
+                    "sandbox":{"mode":"none"},
+                    "lifecycle":{"probation_sessions":1,"min_calls":1,"adopt_success":0.5,"retire_success":0.5,"max_days":30,"max_recurrences":1},
+                    "mind":{"promotion":{"auto_promote":auto_promote}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let now = crate::mind::parse_iso_secs("2026-01-03T00:00:00Z").unwrap() as u128 * 1000;
+        // Adopt waits for click.
+        write_cfg(false);
+        mk_entry(&home, "pdf-text", false);
+        mk_mind(&home, &ws, "pdf-text", true);
+        seed_call(&ws, "s-adopt", "pdf-text");
+        seed_bench(&home, "pdf-text", "r-adopt", true, "2026-01-02T00:00:00Z");
+        let rep = evaluate_at(&home, &ws, "pdf-text", now).unwrap();
+        assert_eq!(rep.decision, Decision::Adopt, "{rep:?}");
+        assert!(!rep.applied && rep.needs_click, "{rep:?}");
+        assert_eq!(rep.status, "probation");
+        let rep = adopt_at(&home, &ws, "pdf-text", now).unwrap();
+        assert!(rep.applied && rep.status == "adopted");
+        let m = crate::mind::Mind::load_at(&home.join("mind")).unwrap();
+        let cap = m
+            .find_by_key(crate::mind::NodeKind::Capability, "cap:adopted:pdf-text")
+            .unwrap();
+        assert_eq!(cap.source.origin, crate::mind::Origin::Sync);
+        assert!(m.all_edges().into_iter().any(|e| e.from == cap.id
+            && e.to == "g_pdf-text"
+            && e.kind == crate::mind::EdgeKind::Supersedes));
+        let gap = m.get("g_pdf-text").unwrap();
+        assert_eq!(gap.status, crate::mind::NodeStatus::Archived);
+        assert_eq!(gap.meta["resolved_by"], "n_pdf-text");
+        let log = fs::read_to_string(ws.join(".harness/sessions/adopted.jsonl")).unwrap();
+        assert!(log.contains("ADOPTED"), "{log}");
+        // auto_promote with no network auto-adopts.
+        write_cfg(true);
+        mk_entry(&home, "auto-tool", false);
+        mk_mind(&home, &ws, "auto-tool", false);
+        seed_call(&ws, "s-auto", "auto-tool");
+        seed_bench(&home, "auto-tool", "r-auto", true, "2026-01-02T00:00:00Z");
+        let rep = evaluate_at(&home, &ws, "auto-tool", now).unwrap();
+        assert_eq!(rep.decision, Decision::Adopt);
+        assert!(
+            rep.applied && !rep.needs_click && rep.status == "adopted",
+            "{rep:?}"
+        );
+        // auto_promote with network still waits for click.
+        mk_entry(&home, "net-tool", true);
+        mk_mind(&home, &ws, "net-tool", false);
+        seed_call(&ws, "s-net", "net-tool");
+        seed_bench(&home, "net-tool", "r-net", true, "2026-01-02T00:00:00Z");
+        let rep = evaluate_at(&home, &ws, "net-tool", now).unwrap();
+        assert_eq!(rep.decision, Decision::Adopt);
+        assert!(!rep.applied && rep.needs_click, "{rep:?}");
+        // Auto-retire on bench double-fail; snapshot moved; gap demand restored+bumped.
+        write_cfg(false);
+        let bad = mk_entry(&home, "bad-tool", false);
+        mk_mind(&home, &ws, "bad-tool", true);
+        seed_bench(&home, "bad-tool", "r-bad1", false, "2026-01-02T00:00:00Z");
+        seed_bench(&home, "bad-tool", "r-bad2", false, "2026-01-02T01:00:00Z");
+        let rep = evaluate_at(&home, &ws, "bad-tool", now).unwrap();
+        assert_eq!(rep.decision, Decision::Retire, "{rep:?}");
+        assert!(rep.applied && rep.status == "retired", "{rep:?}");
+        let entries = load_registry_at(&home).unwrap();
+        let bad_e = entries.iter().find(|e| e.slug == "bad-tool").unwrap();
+        assert_eq!(bad_e.status, "retired");
+        assert!(bad_e.install_dir.contains("_retired") && bad_e.install_dir.contains("bad-tool"));
+        assert!(!Path::new(&bad.install_dir).exists());
+        let m = crate::mind::Mind::load_at(&home.join("mind")).unwrap();
+        let cand = m.get("n_bad-tool").unwrap();
+        assert_eq!(cand.status, crate::mind::NodeStatus::Retired);
+        assert!(cand.meta["retired"]["reason"].as_str().is_some());
+        let gap = m.get("g_bad-tool").unwrap();
+        assert!(!gap.meta.contains_key("satisfied_by"));
+        assert_eq!(gap.demand, 5.0, "4.0 restored + 1.0 bump");
+        assert!(
+            gap.body
+                .contains("previous solution Solution Title was retired"),
+            "{}",
+            gap.body
+        );
+        // Extend once only, then retire on the expired extended window.
+        let ext = mk_entry(&home, "ext-tool", false);
+        mk_mind(&home, &ws, "ext-tool", false);
+        seed_call(&ws, "s-ext", "ext-tool");
+        let later = crate::mind::parse_iso_secs("2026-02-15T00:00:00Z").unwrap() as u128 * 1000;
+        let rep = evaluate_at(&home, &ws, "ext-tool", later).unwrap();
+        assert_eq!(rep.decision, Decision::Extend, "{rep:?}");
+        assert!(rep.applied && rep.status == "probation", "{rep:?}");
+        let reg = load_registry_at(&home).unwrap();
+        let ext_e = reg.iter().find(|e| e.slug == "ext-tool").unwrap();
+        assert!(ext_e.extended);
+        assert_ne!(ext_e.started_at, "2026-01-01T00:00:00Z");
+        let _ = ext;
+        with_registry_lock(&home, |reg| {
+            if let Some(e) = reg.iter_mut().find(|e| e.slug == "ext-tool") {
+                e.started_at = "2026-01-01T00:00:00Z".into();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let rep = evaluate_at(&home, &ws, "ext-tool", later).unwrap();
+        assert_eq!(rep.decision, Decision::Retire, "{rep:?}");
+        assert!(rep.applied && rep.status == "retired", "{rep:?}");
     }
 }
