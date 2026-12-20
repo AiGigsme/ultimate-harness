@@ -234,11 +234,14 @@ pub struct HierarchyConfig {
     pub director: RoleConfig,
     #[serde(default)]
     pub worker: RoleConfig,
+    /// Optional Scout route role (v0.14); defaults to worker via fallback.
+    #[serde(default)]
+    pub scout: RoleConfig,
 }
 
 impl HierarchyConfig {
     pub fn is_empty(&self) -> bool {
-        self.director.is_empty() && self.worker.is_empty()
+        self.director.is_empty() && self.worker.is_empty() && self.scout.is_empty()
     }
 }
 
@@ -341,6 +344,7 @@ impl Config {
         let hierarchy_role = match key.as_str() {
             "director" => Some(&self.hierarchy.director),
             "worker" => Some(&self.hierarchy.worker),
+            "scout" => Some(&self.hierarchy.scout),
             _ => None,
         }
         .filter(|rc| !rc.is_empty())
