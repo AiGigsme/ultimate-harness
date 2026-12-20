@@ -32,6 +32,9 @@ uh eval --suite core          # suite selection (core is the default/current sui
 | `scout-thinking-model` | Scripted thinking-model replies wrapped in a `<think>…</think>` block plus a ```` ```json ```` fence (queries, relevance, and both Sheets) are unwrapped before strict parsing and produce the same MIT/GPL Candidates, Sheets, `Addresses` edges, and `mind_query` neighbors as `scout-gap-to-candidate` |
 | `scout-injection` | An injected README and a model Sheet response with `curl … \| sh` plus an extra `"license":"MIT"` field: the extra field is rejected (`deny_unknown_fields` → `scout_parse_error`, no Sheet), the code license gate (GPL text) wins over model/declared text so the Candidate is not eligible, no injected command/sentinel runs, and `mind_query` neutralizes stored angle-bracket markup |
 | `scout-dry-run-and-network-policy` | `uh scout --dry-run` writes no mind nodes; a 302 redirect to an off-allowlist host (`localhost`) is refused and logged as `scout_skip source_error`; HTTP 429 exhausts the source after one request and is recorded in events/report `sources_exhausted` |
+| `attractor-pull-and-proposal` | Seed Gap demand 4.0; eligible MIT Candidate X with Confirmed Addresses 0.8 becomes Proposed, GPL Candidate Y is scored but never Proposed with reason `not build_eligible`, overlapping Candidate Z has lower pull, and after two half-lives X demotes back to Active |
+| `attractor-edges-propose-decay-reject` | Lexical-only (no model) proposals are capped at <=0.4 Addresses / <=0.6 SimilarTo; rejecting one and advancing past decay_days decays the ignored proposal and never re-proposes the rejected pair; a scout run observing the same Candidate/Gap pair upgrades the proposal to Observed/Confirmed |
+| `attractor-promote-handoff` | `uh mind promote` stores a Constructor plan with `origin`, `require_tests=true`, `sources=[]`, no Constructor job, a goal carrying the non-negotiable constraints and neutralized sheet text, while force-promoting non-eligible GPL Candidate Y is refused |
 
 ## JSON report schema
 
@@ -41,11 +44,11 @@ uh eval --suite core          # suite selection (core is the default/current sui
   "suite": "core",
   "generated_at": "2026-12-18T...Z",
   "ok": true,
-  "passed": 15,
+  "passed": 18,
   "failed": 0,
-  "total": 15,
-  "checks_passed": 80,
-  "checks_total": 80,
+  "total": 18,
+  "checks_passed": 90,
+  "checks_total": 90,
   "scenarios": [
     {
       "name": "read-only",
@@ -67,7 +70,7 @@ release build on macOS and Linux and asserts `ok`.
 
 ## Baseline
 
-- Local baseline (release binary built from the tagged source): **15/15 scenarios, 80/80 checks**.
+- Local baseline (release binary built from the tagged source): **18/18 scenarios, 90/90 checks**.
 - The suite runs fully offline in a few seconds on macOS and Linux.
 
 ## External benchmarks (`τ²-bench`, Terminal-Bench/Harbor)

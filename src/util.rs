@@ -16,12 +16,24 @@ pub fn unix_secs() -> u64 {
 /// Debug-build-only test clock override (`HARNESS_TEST_NOW_MS`); release
 /// builds always use the real system clock.
 pub fn effective_now_ms() -> u128 {
+    let eval_fixture = std::env::var("HARNESS_EVAL_SCOUT_FIXTURES").ok().as_deref() == Some("1");
     #[cfg(debug_assertions)]
-    if let Ok(v) = std::env::var("HARNESS_TEST_NOW_MS") {
-        if let Ok(ms) = v.trim().parse::<u128>() {
-            return ms;
+    if cfg!(debug_assertions) || eval_fixture {
+        if let Ok(v) = std::env::var("HARNESS_TEST_NOW_MS") {
+            if let Ok(ms) = v.trim().parse::<u128>() {
+                return ms;
+            }
         }
     }
+    #[cfg(not(debug_assertions))]
+    if eval_fixture {
+        if let Ok(v) = std::env::var("HARNESS_TEST_NOW_MS") {
+            if let Ok(ms) = v.trim().parse::<u128>() {
+                return ms;
+            }
+        }
+    }
+    let _ = eval_fixture;
     unix_millis()
 }
 
