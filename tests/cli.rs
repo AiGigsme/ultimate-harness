@@ -6752,3 +6752,232 @@ fn w0_promote_goal_cli_and_dashboard_byte_identical() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn bench5_dashboard_workbench_api_token_and_404s() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    env.write(
+        ".harness/config.json",
+        &serde_json::json!({"version":1,"sandbox":{"mode":"none"},"bench":{"enabled":true}})
+            .to_string(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, html) = http_request(port, "GET", "/", Some(&token), None);
+    assert_eq!(status, 200);
+    for needle in [
+        "Workbench",
+        "benchItemRows",
+        "benchRepairCards",
+        "Approve all safe",
+        "Copy report",
+        "Bench ON/OFF",
+        "benchTerminal",
+    ] {
+        assert!(html.contains(needle), "HTML missing {needle}");
+    }
+    // Token required.
+    let (status, _) = http_request(port, "GET", "/api/bench/packs", None, None);
+    assert_eq!(status, 403);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/bench/run",
+        None,
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 403);
+    // 404s on unknown ids.
+    for (method, path) in [
+        ("GET", "/api/bench/runs/bench-nope"),
+        ("GET", "/api/bench/runs/bench-nope/report"),
+        ("GET", "/api/bench/runs/bench-nope/log?item=hello"),
+        ("POST", "/api/bench/runs/bench-nope/stop"),
+        ("POST", "/api/bench/runs/bench-nope/repair/hello/approve"),
+    ] {
+        let (status, _) = http_request(
+            port,
+            method,
+            path,
+            Some(&token),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(status, 404, "{method} {path}");
+    }
+    let (status, _) = http_request(port, "DELETE", "/api/bench/packs/nope", Some(&token), None);
+    assert_eq!(status, 404);
+    // Import a pack (cwd workspace root, which is an allowed root).
+    let cwd = env.root.to_string_lossy().to_string();
+    let pack_text = serde_json::json!({
+        "bench_version": 1,
+        "id": "api-pack",
+        "title": "API happy path",
+        "source": "user",
+        "items": [
+            {"id":"hello","title":"hello","why":"demo","cwd":cwd,"command":"echo hello","expect":{"exit_code":0,"stdout_contains":["hello"]}},
+            {"id":"net","title":"net","why":"demo","cwd":cwd,"command":"curl https://example.test","expect":{"exit_code":0}}
+        ]
+    })
+    .to_string();
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/bench/import",
+        Some(&token),
+        Some(&serde_json::json!({"text": pack_text})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = http_request(port, "GET", "/api/bench/packs", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    let packs: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(packs["enabled"], true);
+    assert_eq!(packs["count"], 1);
+    assert_eq!(packs["packs"][0]["id"], "api-pack");
+    let info = &packs["packs"][0]["item_info"];
+    assert_eq!(info["hello"]["class"], "read_only");
+    assert_eq!(info["hello"]["safe"], true);
+    assert_eq!(info["net"]["class"], "network");
+    assert_eq!(info["net"]["safe"], false);
+    // Hostile import rejected (cwd "/"), unknown fields rejected.
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/bench/import",
+        Some(&token),
+        Some(
+            &serde_json::json!({"text": serde_json::json!({"bench_version":1,"id":"evil","items":[{"id":"x","title":"x","cwd":"/","command":"echo hi"}]}).to_string()}),
+        ),
+    );
+    assert_eq!(status, 400);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/bench/import",
+        Some(&token),
+        Some(
+            &serde_json::json!({"text": serde_json::json!({"bench_version":1,"id":"evil2","items":[{"id":"x","title":"x","cwd":cwd,"command":"echo hi"}],"extra":1}).to_string()}),
+        ),
+    );
+    assert_eq!(status, 400);
+    // Run: ReadOnly-only approval for Network item refuses it; hello runs.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/bench/run",
+        Some(&token),
+        Some(&serde_json::json!({
+            "pack":"api-pack",
+            "items":["hello","net"],
+            "approvals":{"hello":["read_only"],"net":["read_only"]}
+        })),
+    );
+    assert_eq!(status, 200, "{body}");
+    let started: Value = serde_json::from_str(&body).unwrap();
+    let run_id = started["run_id"].as_str().unwrap().to_string();
+    let mut finished = None;
+    for _ in 0..100 {
+        let (status, body) = http_request(
+            port,
+            "GET",
+            &format!("/api/bench/runs/{run_id}"),
+            Some(&token),
+            None,
+        );
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        if v["run"]["status"] != "running" {
+            finished = Some(v["run"].clone());
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let run = finished.expect("run finishes");
+    assert_eq!(run["items"][0]["status"], "passed", "{run}");
+    assert_eq!(run["items"][1]["status"], "refused", "{run}");
+    assert!(
+        run["items"][1]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("requires explicit approval")
+    );
+    let (status, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/bench/runs/{run_id}/log?item=hello&offset=0"),
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let log: Value = serde_json::from_str(&body).unwrap();
+    assert!(log["log"].as_str().unwrap().contains("hello"), "{log}");
+    let (status, body) = http_request(
+        port,
+        "GET",
+        &format!("/api/bench/runs/{run_id}/report"),
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let rep: Value = serde_json::from_str(&body).unwrap();
+    assert!(rep["markdown"].as_str().unwrap().contains("api-pack"));
+    let (status, _) = http_request(
+        port,
+        "POST",
+        &format!("/api/bench/runs/{run_id}/repair/hello/approve"),
+        Some(&token),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 400); // no pending repair
+    let (status, body) = http_request(port, "GET", "/api/bench/runs", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        serde_json::from_str::<Value>(&body).unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == run_id)
+    );
+    // Toggle OFF disables runs and hides state; delete pack.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/bench/toggle",
+        Some(&token),
+        Some(&serde_json::json!({"enabled":false})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/bench/run",
+        Some(&token),
+        Some(
+            &serde_json::json!({"pack":"api-pack","items":["hello"],"approvals":{"hello":["read_only"]}}),
+        ),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("disabled"));
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/bench/toggle",
+        Some(&token),
+        Some(&serde_json::json!({"enabled":true})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = http_request(
+        port,
+        "DELETE",
+        "/api/bench/packs/api-pack",
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 200);
+    let (status, body) = http_request(port, "GET", "/api/bench/packs", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["count"], 0);
+    let _ = child.kill();
+    let _ = child.wait();
+}

@@ -3,7 +3,7 @@
 //! never returned; API keys are shown only as env set/unset in provider profiles.
 
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,6 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::VERSION;
+use crate::bench::{
+    self,
+    risk::{RiskClass, effective_class},
+    run as bench_run,
+};
 use crate::config::{self, AutonomyProfile, Config, HarnessPaths};
 use crate::detect;
 use crate::eval;
@@ -28,7 +33,7 @@ use crate::tasks;
 use crate::tools;
 use crate::ui;
 use crate::update;
-use crate::util::{sha256_hex, unix_millis, write_atomic};
+use crate::util::{harness_home, sha256_hex, unix_millis, write_atomic};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ScoutDryState {
@@ -1693,6 +1698,133 @@ fn api(
                 "finished_at": st.finished_at,
             }))
         }
+        ("GET", "/api/bench/packs") => bench_packs_view(ctx),
+        ("POST", "/api/bench/import") => bench_import_action(ctx, &parsed),
+        ("POST", "/api/bench/toggle") => bench_toggle_action(ctx, &parsed),
+        ("GET", "/api/bench/runs") => {
+            let runs = bench_run::list_runs_at(&harness_home(), 20);
+            json_ok(json!({"ok": true, "runs": runs, "count": runs.len()}))
+        }
+        ("POST", "/api/bench/run") => bench_run_start(ctx, &parsed),
+        ("DELETE", p) if p.starts_with("/api/bench/packs/") => {
+            let id = p.trim_start_matches("/api/bench/packs/");
+            if id.is_empty() || id.contains('/') {
+                return (404, json!({"ok": false, "error": "pack id is required"}));
+            }
+            if !bench::valid_id(id) {
+                return json_err(format!("invalid pack id `{id}`"));
+            }
+            match bench::delete_pack_at(&harness_home(), id) {
+                Ok(true) => json_ok(json!({"ok": true, "deleted": id})),
+                Ok(false) => (
+                    404,
+                    json!({"ok": false, "error": format!("pack not found: {id}")}),
+                ),
+                Err(e) => json_err(e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/bench/runs/") && p.ends_with("/report") => {
+            let id = p
+                .trim_start_matches("/api/bench/runs/")
+                .trim_end_matches("/report")
+                .trim_end_matches('/');
+            match bench_run::load_run_at(&harness_home(), id) {
+                Ok(run) => {
+                    let md = bench_report_markdown(&run);
+                    json_ok(json!({"ok": true, "run_id": run.id, "markdown": md}))
+                }
+                Err(_) => (
+                    404,
+                    json!({"ok": false, "error": format!("run not found: {id}")}),
+                ),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/bench/runs/") && p.ends_with("/log") => {
+            let id = p
+                .trim_start_matches("/api/bench/runs/")
+                .trim_end_matches("/log")
+                .trim_end_matches('/');
+            let item_id = query.get("item").map(|s| s.as_str()).unwrap_or("");
+            if item_id.is_empty() {
+                return json_err("item query parameter is required");
+            }
+            let offset = query
+                .get("offset")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            match bench_run::load_run_at(&harness_home(), id) {
+                Ok(run) => {
+                    let Some(item) = run.items.iter().find(|i| i.id == item_id) else {
+                        return (
+                            404,
+                            json!({"ok": false, "error": format!("item not found: {item_id}")}),
+                        );
+                    };
+                    let run_dir = bench_run::run_dir_at(&harness_home(), id).unwrap_or_default();
+                    match bench_run::read_log_slice(&run_dir, item_id, offset) {
+                        Ok((log, next)) => json_ok(json!({
+                            "ok": true, "run_id": id, "item": item_id, "log": log,
+                            "offset": next, "status": item.status,
+                            "run_status": run.status,
+                        })),
+                        Err(e) => json_err(e),
+                    }
+                }
+                Err(_) => (
+                    404,
+                    json!({"ok": false, "error": format!("run not found: {id}")}),
+                ),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/bench/runs/") && p.ends_with("/stop") => {
+            let id = p
+                .trim_start_matches("/api/bench/runs/")
+                .trim_end_matches("/stop")
+                .trim_end_matches('/');
+            match bench_run::load_run_at(&harness_home(), id) {
+                Ok(run) => {
+                    if run.status == "running" {
+                        if let Ok(dir) = bench_run::run_dir_at(&harness_home(), &run.id) {
+                            let _ = fs::write(
+                                dir.join("stop"),
+                                b"stop
+",
+                            );
+                        }
+                        json_ok(json!({"ok": true, "run_id": run.id, "status": "stopping"}))
+                    } else {
+                        json_ok(json!({"ok": true, "run_id": run.id, "status": run.status}))
+                    }
+                }
+                Err(_) => (
+                    404,
+                    json!({"ok": false, "error": format!("run not found: {id}")}),
+                ),
+            }
+        }
+        ("POST", p)
+            if p.starts_with("/api/bench/runs/")
+                && p.contains("/repair/")
+                && p.ends_with("/approve") =>
+        {
+            let rest = p.trim_start_matches("/api/bench/runs/");
+            let (run_id, tail) = rest.split_once("/repair/").unwrap_or(("", ""));
+            let item_id = tail.trim_end_matches("/approve").trim_end_matches('/');
+            bench_approve_repair(ctx, run_id, item_id, &parsed)
+        }
+        ("GET", p) if p.starts_with("/api/bench/runs/") => {
+            let id = p.trim_start_matches("/api/bench/runs/");
+            if id.is_empty() || id.contains('/') {
+                return (404, json!({"ok": false, "error": "run id is required"}));
+            }
+            match bench_run::load_run_at(&harness_home(), id) {
+                Ok(run) => json_ok(json!({"ok": true, "run": run})),
+                Err(_) => (
+                    404,
+                    json!({"ok": false, "error": format!("run not found: {id}")}),
+                ),
+            }
+        }
         ("GET", "/api/memory") => json_ok(json!({"facts": memory::load_facts(&ctx.paths)})),
         ("POST", "/api/memory") => memory_action(ctx, &parsed),
         ("GET", "/api/tasks") => json_ok(
@@ -1736,6 +1868,286 @@ fn api(
             json!({"ok": false, "error": format!("unknown endpoint {method} {path}")}),
         ),
     }
+}
+
+fn bench_user_home() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn bench_roots_for(ctx: &Ctx, eff: &Config) -> bench::AllowedRoots {
+    bench::allowed_roots(
+        &ctx.paths.root,
+        &eff.bench,
+        &harness_home(),
+        bench_user_home().as_deref(),
+    )
+}
+
+fn bench_packs_view(ctx: &Ctx) -> (u16, Value) {
+    let home = harness_home();
+    let (_, trusted, profile, eff) = ctx.settings();
+    let packs = bench::list_packs_at(&home).unwrap_or_default();
+    let allowed = bench_roots_for(ctx, &eff);
+    let mut views = Vec::new();
+    for pack in &packs {
+        let mut v = serde_json::to_value(pack).unwrap_or_else(|_| json!({}));
+        let mut info = serde_json::Map::new();
+        for item in &pack.items {
+            let (class, refused) = match effective_class(&item.command, item.risk.as_deref()) {
+                Ok(c) => (
+                    Some(c.label().to_string()),
+                    bench::confine_cwd(&item.cwd, &allowed)
+                        .err()
+                        .map(|e| e.to_string()),
+                ),
+                Err(e) => (None, Some(format!("refused: {e}"))),
+            };
+            let safe = matches!(
+                RiskClass::parse(class.as_deref().unwrap_or("")),
+                Some(RiskClass::ReadOnly) | Some(RiskClass::Build)
+            );
+            info.insert(
+                item.id.clone(),
+                json!({"class": class, "safe": safe, "refused_reason": refused}),
+            );
+        }
+        v["item_info"] = Value::Object(info);
+        views.push(v);
+    }
+    let suggestions: Vec<Value> = views
+        .iter()
+        .filter(|v| v["source"] == "uh")
+        .cloned()
+        .collect();
+    let roots: Vec<String> = allowed
+        .roots
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    json_ok(json!({
+        "ok": true,
+        "enabled": eff.bench.enabled,
+        "trusted": trusted,
+        "profile": profile.label(),
+        "config": eff.bench,
+        "roots": roots,
+        "packs": views,
+        "suggestions": suggestions,
+        "count": views.len(),
+    }))
+}
+
+fn bench_import_action(ctx: &Ctx, parsed: &Value) -> (u16, Value) {
+    let (_, _, _, eff) = ctx.settings();
+    let home = harness_home();
+    let allowed = bench_roots_for(ctx, &eff);
+    let text = if let Some(p) = parsed
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = bench::expand_tilde(p, bench_user_home().as_deref());
+        match fs::read_to_string(&expanded) {
+            Ok(t) => t,
+            Err(e) => return json_err(format!("read bench pack {}: {e}", expanded.display())),
+        }
+    } else if let Some(t) = parsed
+        .get("text")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        t.to_string()
+    } else {
+        return json_err("provide `text` or `path` to import a bench pack");
+    };
+    match bench::import_pack_text_at(&home, &allowed, &text) {
+        Ok(pack) => json_ok(json!({"ok": true, "pack": pack})),
+        Err(e) => json_err(e),
+    }
+}
+
+fn bench_toggle_action(ctx: &Ctx, parsed: &Value) -> (u16, Value) {
+    let Some(enabled) = parsed.get("enabled").and_then(|v| v.as_bool()) else {
+        return json_err("enabled boolean is required");
+    };
+    let mut raw = ctx.paths.load_config();
+    raw.bench.enabled = enabled;
+    let raw_enabled = raw.bench.enabled;
+    let normalized = raw.normalized();
+    if let Err(e) = ctx.paths.save_config(&normalized) {
+        return json_err(e);
+    }
+    let (_, trusted, _, eff) = ctx.settings();
+    json_ok(
+        json!({"ok": true, "enabled": eff.bench.enabled, "raw_enabled": raw_enabled, "trusted": trusted}),
+    )
+}
+
+fn bench_run_start(ctx: &Ctx, parsed: &Value) -> (u16, Value) {
+    let home = harness_home();
+    let Some(pack_id) = parsed
+        .get("pack")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_err("pack is required");
+    };
+    let pack = match bench::load_pack_at(&home, pack_id) {
+        Ok(p) => p,
+        Err(e) => return (404, json!({"ok": false, "error": e})),
+    };
+    let mut items: Vec<String> = Vec::new();
+    if let Some(arr) = parsed.get("items").and_then(|v| v.as_array()) {
+        for v in arr {
+            let Some(id) = v.as_str() else {
+                return json_err("items entries must be strings");
+            };
+            items.push(id.to_string());
+        }
+        if items.is_empty() {
+            return json_err("items must not be empty");
+        }
+    } else if parsed.get("items").is_some() && !parsed["items"].is_null() {
+        return json_err("items must be an array of item ids");
+    }
+    let approvals: bench_run::Approvals = match parsed.get("approvals") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(v) => match serde_json::from_value::<bench_run::Approvals>(v.clone()) {
+            Ok(a) => a,
+            Err(e) => return json_err(format!("invalid approvals: {e}")),
+        },
+    };
+    let approve_repairs = match parsed.get("approve_repairs") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Array(a)) => !a.is_empty(),
+        _ => false,
+    };
+    let (_, _, _, eff) = ctx.settings();
+    if !eff.bench.enabled {
+        return json_err(
+            "bench is disabled: enable the Bench ON toggle or set bench.enabled=true in trusted workspace config",
+        );
+    }
+    let sandbox =
+        match crate::sandbox::ResolvedSandbox::resolve(&eff.sandbox, None, None, &ctx.paths.root) {
+            Ok(s) => s,
+            Err(e) => return json_err(e),
+        };
+    let mut opts =
+        bench_run::RunOptions::new(&ctx.paths.root, &eff.bench, sandbox, eff.sandbox.mode);
+    opts.repair.approve_repairs = approve_repairs;
+    match bench_run::run_items(&pack, &items, &approvals, opts) {
+        Ok(handle) => json_ok(json!({
+            "ok": true,
+            "run_id": handle.run_id,
+            "pack": pack.id,
+            "items": items,
+        })),
+        Err(e) => json_err(e),
+    }
+}
+
+fn bench_approve_repair(ctx: &Ctx, run_id: &str, item_id: &str, parsed: &Value) -> (u16, Value) {
+    let home = harness_home();
+    let mut run = match bench_run::load_run_at(&home, run_id) {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                404,
+                json!({"ok": false, "error": format!("run not found: {run_id}")}),
+            );
+        }
+    };
+    let Some(item_idx) = run.items.iter().position(|i| i.id == item_id) else {
+        return (
+            404,
+            json!({"ok": false, "error": format!("item not found: {item_id}")}),
+        );
+    };
+    let Some(repair_idx) = run.items[item_idx]
+        .repairs
+        .iter()
+        .rposition(|r| r["status"] == "pending")
+    else {
+        return json_err(format!("no pending repair for item `{item_id}`"));
+    };
+    let entry = run.items[item_idx].repairs[repair_idx].clone();
+    let proposed_command = entry["proposed_command"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if proposed_command.is_empty() {
+        return json_err("pending repair has no proposed command");
+    }
+    let proposed_cwd = entry["proposed_cwd"].as_str().map(|s| s.to_string());
+    let mut pack = match bench::load_pack_at(&home, &run.pack_id) {
+        Ok(p) => p,
+        Err(e) => return json_err(e),
+    };
+    let Some(pack_item) = pack.items.iter_mut().find(|i| i.id == item_id) else {
+        return json_err(format!("pack item `{item_id}` no longer exists"));
+    };
+    if let Some(cwd) = &proposed_cwd {
+        pack_item.cwd = cwd.clone();
+    }
+    pack_item.command = proposed_command;
+    let (_, _, _, eff) = ctx.settings();
+    if !eff.bench.enabled {
+        return json_err("bench is disabled");
+    }
+    let sandbox =
+        match crate::sandbox::ResolvedSandbox::resolve(&eff.sandbox, None, None, &ctx.paths.root) {
+            Ok(s) => s,
+            Err(e) => return json_err(e),
+        };
+    let mut opts =
+        bench_run::RunOptions::new(&ctx.paths.root, &eff.bench, sandbox, eff.sandbox.mode);
+    opts.repair.approve_repairs = parsed
+        .get("approve_repairs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let approvals = run.approvals.clone();
+    match bench_run::run_items(&pack, &[item_id.to_string()], &approvals, opts) {
+        Ok(handle) => {
+            let new_id = handle.run_id.clone();
+            run.items[item_idx].repairs[repair_idx]["status"] = json!("applied_approved");
+            run.items[item_idx].repairs[repair_idx]["applied"] = json!(true);
+            run.items[item_idx].repairs[repair_idx]["rerun_run_id"] = json!(new_id);
+            if let Ok(dir) = bench_run::run_dir_at(&home, run_id) {
+                let _ = bench_run::write_run(&dir, &run);
+            }
+            json_ok(json!({
+                "ok": true,
+                "run_id": new_id,
+                "parent_run": run_id,
+                "pack": pack.id,
+                "item": item_id,
+            }))
+        }
+        Err(e) => json_err(e),
+    }
+}
+
+fn bench_report_markdown(run: &bench_run::BenchRun) -> String {
+    // Full compact report implementation lands with bench-6; keep a valid
+    // minimal markdown summary for early API consumers.
+    format!(
+        "# Bench run `{}`\n\nPack: `{}` · UH v{} · {} · sandbox {}\n\nStatus: **{}** · {} item(s) · {:.1}s\n",
+        run.id,
+        run.pack_id,
+        run.uh_version,
+        run.os,
+        run.sandbox_backend,
+        run.status,
+        run.items.len(),
+        run.duration_ms as f64 / 1000.0
+    )
 }
 
 fn memory_action(ctx: &Ctx, parsed: &Value) -> (u16, Value) {
@@ -2128,6 +2540,24 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
  <p class="muted">Source folders must exist and are mounted read-only at <code>.harness/sources/&lt;name&gt;</code> in each task worktree; they are never committed. Paths inside the destination or harness home are rejected. Under <code>sandbox: none</code> they are symlinked only (not write-protected).</p>
 </div>
 </section>
+<section id="bench">
+<h2>Workbench <span class="muted" style="font-weight:400;font-size:12px">checks suggested, approved, run in UH's sandbox, streamed, judged by code</span></h2>
+<div class="card"><div class="row"><label class="switchrow" style="margin:0"><input type="checkbox" id="benchEnabled" onchange="toggleBench(this.checked)"> Bench ON/OFF</label><select id="benchPack" onchange="selectBenchPack()" title="bench pack"></select><button class="btn" onclick="deleteBenchPack()">Delete pack</button><button class="btn" onclick="loadBench()">Refresh</button><span id="benchStatus" class="muted"></span></div><p class="muted">A bench pack is untrusted input. Nothing runs without approval; read_only/build can be batch-approved, writes/network need a per-item click with the exact command and cwd. Allowed roots: workspace, ~/uh-constructs, bench.roots. When OFF suggestions are hidden and runs are disabled.</p></div>
+<div class="sp"></div>
+<div class="card"><h3>Checks <span id="benchPackMeta" class="muted"></span></h3>
+<div class="row"><button class="btn" onclick="benchApproveSafe()">Approve all safe</button><button class="btn pri" id="benchRunBtn" onclick="benchRunSelected()">Run</button><button class="btn" id="benchStopBtn" onclick="benchStop()" style="display:none">Stop</button><span id="benchRunStatus" class="muted"></span></div>
+<div class="sp"></div>
+<table><thead><tr><th></th><th>item</th><th>risk</th><th>cwd</th><th>command (click to expand)</th><th>result</th></tr></thead><tbody id="benchItemRows"></tbody></table>
+<div id="benchRepairCards"></div></div>
+<div class="sp"></div>
+<div class="card"><h3>Terminal <span id="benchTermMeta" class="muted"></span></h3><pre id="benchTerminal" style="background:#010409;color:#c9d1d9;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;min-height:220px;max-height:420px;overflow:auto;white-space:pre-wrap">Run a check to stream output.</pre></div>
+<div class="sp"></div>
+<div class="card"><div class="row"><button class="btn" onclick="benchCopyReport()">Copy report</button><button class="btn" onclick="loadBenchHistory()">History</button><span id="benchReportNote" class="muted"></span></div><div class="sp"></div><div id="benchHistory"></div></div>
+<div class="sp"></div>
+<div class="card"><h3>Import</h3><div class="row"><input id="benchImportPath" style="flex:1;min-width:240px" placeholder="path to pack .json or spec .md"><button class="btn" onclick="benchImport(true)">Import path</button></div><div class="sp"></div><textarea id="benchImportText" rows="6" style="width:100%" placeholder="or paste pack JSON / markdown with a ```bench block"></textarea><div class="sp"></div><button class="btn pri" onclick="benchImport(false)">Import pasted</button></div>
+<div class="sp"></div>
+<div class="card"><h3>Suggested <span class="muted">UH-generated packs · never auto-run</span></h3><div id="benchSuggestions" class="muted">No suggestions yet.</div></div>
+</section>
 <section id="mindmap">
 <h2>PC Mind Map <span id="mapOrchBadge" class="badge"><span class="dot"></span>connecting…</span> <span class="muted" id="mapSummary" style="font-weight:400;font-size:12px"></span></h2>
 <div class="mapwrap">
@@ -2180,7 +2610,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
 if(TOKEN){history.replaceState(null,'',location.pathname);}
-const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
+const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['bench','Workbench'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
 async function api(path,opt){opt=opt||{};const h=Object.assign({'X-UH-Token':TOKEN},opt.headers||{});if(opt.body&&typeof opt.body!=='string'){opt.body=JSON.stringify(opt.body);h['Content-Type']='application/json'}const r=await fetch(path,{method:opt.method||'GET',headers:h,body:opt.body});if(!r.ok){let e='HTTP '+r.status;try{const j=await r.json();e=j.error||e}catch(_){}throw new Error(e)}return r.json()}
@@ -2189,7 +2619,7 @@ function kv(k,v,cls){return `<div class="kv"><span>${k}</span><span class="${cls
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button data-tab="${id}" class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
 function openTab(id){const b=document.querySelector('#nav button[data-tab="'+id+'"]');if(b)showTab(id,b);}
-function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
+function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='bench')loadBench();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
 async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;const sbadge=el('staleBadge');if(sbadge){if(o.stale_warning){sbadge.textContent=o.stale_warning;sbadge.style.display='inline-block'}else{sbadge.style.display='none';sbadge.textContent=''}}el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
@@ -2667,6 +3097,96 @@ function ensureTracePoll(){
   if(tracePollId)return;
   tracePollId=setInterval(()=>{if(el('trace')&&el('trace').classList.contains('on'))loadLiveTrace()},1500);
 }
+
+let benchData=null,benchCurrentRun=null,benchCurrentRunId='',benchResultMap={},benchApproved={},benchChecked={},benchLogItem='',benchLogOffset=0,benchPollTimer=null,benchTermPinned=true,benchLastReport='';
+function benchPackView(){if(!benchData)return null;return (benchData.packs||[]).find(p=>p.id===el('benchPack').value)||null}
+function benchRiskBadge(cls){const map={read_only:'blue',build:'ok',writes:'warn',network:'bad'};const lab=cls||'refused';return `<span class="badge ${map[cls]||'bad'}">${esc(lab)}</span>`}
+function benchShort(s,n){s=String(s||'');return s.length>n?s.slice(0,n-1)+'…':s}
+function benchRenderItems(){
+  const p=benchPackView();const tb=el('benchItemRows');if(!tb)return;
+  if(!p){tb.innerHTML='<tr><td colspan="6" class="muted">No bench packs yet. Import a pack JSON or markdown spec below.</td></tr>';el('benchPackMeta').textContent='';el('benchRepairCards').innerHTML='';return}
+  el('benchPackMeta').textContent=`${p.id} · ${p.title||''} · source ${p.source||'user'} · ${(p.items||[]).length} item(s)`;
+  tb.innerHTML=(p.items||[]).map(it=>{
+    const info=(p.item_info||{})[it.id]||{};const cls=info.class||'';const safe=!!info.safe&&!info.refused_reason;const approved=safe?!!benchChecked[it.id]:!!benchApproved[it.id];
+    const res=(benchResultMap||{})[it.id]||'-';
+    const dis=safe?'' : (approved?'':'disabled');
+    const chk=`<input type="checkbox" ${approved?'checked':''} ${dis} onchange="benchToggleCheck('${escAttr(it.id)}',this.checked,${safe})" title="${safe?'Approve safe item':'Use Approve button first'}">`;
+    const approveBtn=safe?'':(approved?'<span class="badge ok">approved ✓</span>':`<button class="btn" onclick="benchApproveItem('${escAttr(it.id)}')">Approve</button>`);
+    const why=info.refused_reason?`<div class="muted" style="font-size:11px">${esc(info.refused_reason)}</div>`:'';
+    return `<tr><td>${chk}${approveBtn}</td><td><b>${esc(it.title)}</b><div class="muted" style="font-size:11px">${esc(it.why||'')}</div></td><td>${benchRiskBadge(cls)}${why}</td><td><code class="path" title="${escAttr(it.cwd)}">${esc(benchShort(it.cwd,34))}</code></td><td><details><summary><code class="path">${esc(benchShort(it.command,70))}</code></summary><code class="path">${esc(it.command)}</code></details></td><td><span class="badge">${esc(res)}</span></td></tr>`;
+  }).join('')||'<tr><td colspan="6" class="muted">Pack has no items.</td></tr>';
+  benchRenderRepairs();
+}
+function benchToggleCheck(id,checked,safe){if(safe){benchChecked[id]=checked}else if(benchApproved[id]){benchChecked[id]=checked}else{benchChecked[id]=false;benchRenderItems()}}
+function benchApproveSafe(){const p=benchPackView();if(!p)return;for(const it of (p.items||[])){const info=(p.item_info||{})[it.id]||{};if(info.safe&&!info.refused_reason){benchChecked[it.id]=true}}benchRenderItems();toast('Approved all read_only/build items')}
+function benchApproveItem(id){const p=benchPackView();if(!p)return;const it=(p.items||[]).find(x=>x.id===id);if(!it)return;if(!confirm('Approve this item to run in the sandbox?\n\ncwd: '+it.cwd+'\ncommand: '+it.command))return;benchApproved[id]=true;benchChecked[id]=true;benchRenderItems()}
+function benchRenderRepairs(){
+  const box=el('benchRepairCards');if(!box)return;if(!benchCurrentRun){box.innerHTML='';return}
+  const runId=benchCurrentRun.id;let html='';
+  for(const it of (benchCurrentRun.items||[])){
+    for(const r of (it.repairs||[])){
+      const st=r.status||'';const applied=!!r.applied;
+      const cls=st==='rejected'?'bad':(st==='pending'?'warn':'ok');
+      const cwdFrom=r.old_cwd||it.cwd||'';const cwdTo=(r.proposed_cwd===null||r.proposed_cwd===undefined)?cwdFrom:r.proposed_cwd;
+      const cmdFrom=r.old_command||it.command||'';const cmdTo=r.proposed_command||'';
+      const label=st==='applied_auto'?'auto-applied':(st==='applied_approved'?'approved & applied':st);
+      html+=`<div class="card" style="margin-top:10px"><h3>Repair · ${esc(it.title)} <span class="badge ${cls}">${esc(label)}</span></h3><div class="muted">${esc(r.proposed_reason||r.gate_detail||'')}</div><div class="sp"></div><pre style="margin:0">cwd: - ${esc(cwdFrom)}\n     + ${esc(cwdTo)}\ncommand: - ${esc(cmdFrom)}\n         + ${esc(cmdTo)}</pre><div class="row" style="margin-top:8px"><span class="muted">gate: ${esc(r.gate_detail||'')}</span>${st==='pending'?`<button class="btn pri" onclick="benchApproveRepair('${escAttr(runId)}','${escAttr(it.id)}')">Approve repair &amp; rerun</button>`:''}${applied?'<span class="badge ok">applied</span>':'<span class="badge warn">not applied</span>'}</div></div>`;
+    }
+  }
+  box.innerHTML=html;
+}
+function benchTermSet(text,append){const t=el('benchTerminal');if(!t)return;if(append){t.textContent+=text}else{t.textContent=text}if(benchTermPinned)t.scrollTop=t.scrollHeight}
+async function loadBench(){
+  try{
+    const d=await api('/api/bench/packs');benchData=d;
+    el('benchEnabled').checked=!!d.enabled;
+    const sel=el('benchPack');const prev=sel.value;
+    sel.innerHTML=(d.packs||[]).map(p=>`<option value="${escAttr(p.id)}">${esc(p.title||p.id)} (${esc(p.source||'user')})</option>`).join('');
+    if(prev&&(d.packs||[]).some(p=>p.id===prev))sel.value=prev;else if((d.packs||[]).length)sel.value=d.packs[0].id;
+    const sg=el('benchSuggestions');if(sg){const sug=d.suggestions||[];sg.innerHTML=sug.length?sug.map(p=>`<div class="kv"><span><b>${esc(p.title||p.id)}</b> <span class="badge">${esc(p.source)}</span> <span class="muted">${esc(p.id)}</span></span><button class="btn" onclick="benchOpenSuggestion('${escAttr(p.id)}')">Open</button></div>`).join(''):'<span class="muted">No UH-generated suggestions yet.</span>';sg.parentElement.style.display=d.enabled?'':'none'}
+    el('benchStatus').textContent=`bench ${d.enabled?'ON':'OFF'} · ${d.count||0} pack(s) · roots: ${(d.roots||[]).join(', ')||'(none)'}`;
+    if(el('benchRunBtn'))el('benchRunBtn').disabled=!d.enabled;
+    if(!benchCurrentRun){(benchChecked={});(benchApproved={});}
+    selectBenchPack();
+  }catch(e){el('benchStatus').textContent='Bench unavailable: '+e.message}
+}
+function benchOpenSuggestion(id){const sel=el('benchPack');if(sel){sel.value=id;selectBenchPack()}}
+function selectBenchPack(){benchChecked={};benchApproved={};benchResultMap={};benchRenderItems()}
+async function toggleBench(enabled){try{const r=await api('/api/bench/toggle',{method:'POST',body:{enabled:!!enabled}});toast('Bench '+(r.enabled?'ON':'OFF'));await loadBench()}catch(e){toast('Bench toggle: '+e.message);el('benchEnabled').checked=!enabled}}
+async function deleteBenchPack(){const p=benchPackView();if(!p)return;if(!confirm('Delete bench pack '+p.id+'?'))return;try{await api('/api/bench/packs/'+encodeURIComponent(p.id),{method:'DELETE'});toast('Deleted '+p.id);benchCurrentRun=null;await loadBench()}catch(e){toast('Delete failed: '+e.message)}}
+async function benchImport(usePath){const path=(el('benchImportPath').value||'').trim();const text=el('benchImportText').value||'';const body=usePath?{path}:{text};if(usePath&&!path){toast('Enter a path to import');return}if(!usePath&&!text.trim()){toast('Paste a pack JSON or markdown first');return}try{const r=await api('/api/bench/import',{method:'POST',body});toast('Imported '+(r.pack||{}).id);el('benchImportPath').value='';el('benchImportText').value='';await loadBench();if(r.pack&&r.pack.id){el('benchPack').value=r.pack.id;selectBenchPack()}}catch(e){toast('Import failed: '+e.message)}}
+async function benchRunSelected(){const p=benchPackView();if(!p)return;if(benchData&&!benchData.enabled){toast('Bench is OFF');return}const ids=Object.keys(benchChecked).filter(k=>benchChecked[k]&&(p.items||[]).some(it=>it.id===k));if(!ids.length){toast('Select at least one approved item');return}const approvals={};for(const id of ids){const info=(p.item_info||{})[id]||{};if(info.class)approvals[id]=[info.class]}try{const r=await api('/api/bench/run',{method:'POST',body:{pack:p.id,items:ids,approvals}});benchCurrentRun=null;benchResultMap={};benchLogItem='';benchLogOffset=0;benchLastReport='';benchTermSet('Starting '+r.run_id+'…',false);el('benchRunStatus').textContent='Starting…';el('benchStopBtn').style.display='inline-block';el('benchRunBtn').disabled=true;if(el('benchReportNote'))el('benchReportNote').textContent='';benchPollRun(r.run_id)}catch(e){toast('Run failed: '+e.message);el('benchRunStatus').textContent=e.message}}
+async function benchPollRun(runId){
+  if(benchPollTimer){clearTimeout(benchPollTimer);benchPollTimer=null}
+  if(benchCurrentRunId!==runId)return;
+  try{
+    const d=await api('/api/bench/runs/'+encodeURIComponent(runId));const run=d.run;benchCurrentRun=run;
+    const map={};for(const it of (run.items||[]))map[it.id]=it.status;benchResultMap=map;
+    el('benchRunStatus').textContent=`${run.id} · ${run.status} · ${(run.duration_ms/1000).toFixed(1)}s`;
+    benchRenderItems();benchRenderRepairs();
+    const running=(run.items||[]).find(i=>i.status==='running');
+    let active=running;
+    if(!active){const done=(run.items||[]).filter(i=>i.status!=='pending'&&i.status!=='skipped');active=done.length?done[done.length-1]:null}
+    if(active){
+      if(benchLogItem!==active.id){benchLogItem=active.id;benchLogOffset=0;benchTermSet('',false)}
+      const lg=await api('/api/bench/runs/'+encodeURIComponent(runId)+'/log?item='+encodeURIComponent(active.id)+'&offset='+benchLogOffset);
+      if(lg.log){benchTermSet(lg.log,true)}
+      benchLogOffset=lg.offset||benchLogOffset;
+      el('benchTermMeta').textContent=active.id+' · '+(active.status||'')+' · '+lg.offset+' bytes';
+    }
+    if(run.status==='running'){benchPollTimer=setTimeout(()=>benchPollRun(runId),500)}
+    else{
+      el('benchStopBtn').style.display='none';el('benchRunBtn').disabled=!(benchData&&benchData.enabled);
+      try{const rep=await api('/api/bench/runs/'+encodeURIComponent(runId)+'/report');if(benchCurrentRunId===runId){benchLastReport=rep.markdown||'';if(el('benchReportNote'))el('benchReportNote').textContent=benchLastReport?'Report ready ('+benchLastReport.length+' chars)':'Report empty'}}catch(_){}
+    }
+  }catch(e){el('benchRunStatus').textContent='Poll error: '+e.message;if(benchCurrentRunId===runId){benchPollTimer=setTimeout(()=>benchPollRun(runId),1000)}}
+}
+async function benchStop(){if(!benchCurrentRunId)return;try{await api('/api/bench/runs/'+encodeURIComponent(benchCurrentRunId)+'/stop',{method:'POST',body:{}});toast('Stop requested')}catch(e){toast('Stop failed: '+e.message)}}
+async function benchApproveRepair(runId,itemId){try{const r=await api('/api/bench/runs/'+encodeURIComponent(runId)+'/repair/'+encodeURIComponent(itemId)+'/approve',{method:'POST',body:{}});toast('Repair approved — rerunning '+r.run_id);benchCurrentRunId=r.run_id;benchCurrentRun=null;benchResultMap={};benchLogItem='';benchLogOffset=0;benchLastReport='';benchTermSet('Starting repair rerun '+r.run_id+'…',false);el('benchStopBtn').style.display='inline-block';el('benchRunBtn').disabled=true;benchPollRun(r.run_id)}catch(e){toast('Approve repair failed: '+e.message)}}
+async function benchCopyReport(){if(!benchCurrentRunId){toast('No run selected');return}try{if(!benchLastReport){const rep=await api('/api/bench/runs/'+encodeURIComponent(benchCurrentRunId)+'/report');benchLastReport=rep.markdown||''}if(!benchLastReport){toast('No report yet');return}if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(benchLastReport)}else{const ta=document.createElement('textarea');ta.value=benchLastReport;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove()}toast('Report copied to clipboard');if(el('benchReportNote'))el('benchReportNote').textContent='Copied report ('+benchLastReport.length+' chars)'}catch(e){toast('Copy report failed: '+e.message)}}
+async function loadBenchHistory(){try{const d=await api('/api/bench/runs');const runs=d.runs||[];el('benchHistory').innerHTML=runs.length?`<table><thead><tr><th>run</th><th>pack</th><th>status</th><th>duration</th><th>started</th><th></th></tr></thead><tbody>${runs.map(r=>`<tr><td><code class="path">${esc(r.id)}</code></td><td>${esc(r.pack_id)}</td><td><span class="badge ${r.status==='passed'?'ok':(r.status==='failed'?'bad':'warn')}">${esc(r.status)}</span></td><td>${((r.duration_ms||0)/1000).toFixed(1)}s</td><td class="muted">${esc(r.started_at||'')}</td><td><button class="btn" onclick="benchOpenRun('${escAttr(r.id)}')">Open</button></td></tr>`).join('')}</tbody></table>`:'<span class="muted">No bench runs yet.</span>'}catch(e){el('benchHistory').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}}
+async function benchOpenRun(runId){try{const d=await api('/api/bench/runs/'+encodeURIComponent(runId));benchCurrentRunId=runId;benchCurrentRun=d.run;benchResultMap={};for(const it of (d.run.items||[]))benchResultMap[it.id]=it.status;benchLogItem='';benchLogOffset=0;benchLastReport='';benchRenderItems();benchRenderRepairs();el('benchRunStatus').textContent=`${d.run.id} · ${d.run.status}`;el('benchStopBtn').style.display='none';try{const rep=await api('/api/bench/runs/'+encodeURIComponent(runId)+'/report');benchLastReport=rep.markdown||'';if(el('benchReportNote'))el('benchReportNote').textContent='Report ready ('+benchLastReport.length+' chars)'}catch(_){}}catch(e){toast('Open run failed: '+e.message)}}
+const benchTermEl=el('benchTerminal');if(benchTermEl)benchTermEl.addEventListener('scroll',()=>{benchTermPinned=(benchTermEl.scrollHeight-benchTermEl.scrollTop-benchTermEl.clientHeight)<24});
 setupNav();loadOverview();setInterval(()=>{if(el('overview').classList.contains('on'))loadOverview()},5000);
 </script></body></html>"##;
 
