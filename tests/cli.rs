@@ -5505,3 +5505,94 @@ fn scout_zero_candidates_reason_reports_parse_errors() {
     assert!(text.contains("failed to parse"), "{text}");
     assert!(text.contains("uh trace scout-"), "{text}");
 }
+
+/// Fixture server that captures every raw request (headers included) so tests
+/// can prove a host GitHub token is never forwarded to a non-GitHub override.
+fn scout_header_capture_fixture_server() -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&raw).to_string());
+            let body = r#"{"total_count":0,"items":[]}"#;
+            let out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(out.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), rx)
+}
+
+#[test]
+fn scout_github_token_present_but_never_sent_to_fixture_server() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    write_scout_config(&env, "http://127.0.0.1:1/v1", "");
+    let (fixture, requests_rx) = scout_header_capture_fixture_server();
+    let scout_envs = [
+        ("GITHUB_TOKEN", "test-token"),
+        ("HARNESS_TEST_SCOUT_GITHUB_URL", fixture.as_str()),
+        ("HARNESS_TEST_SCOUT_RAW_URL", fixture.as_str()),
+    ];
+    let out = env.run_env(
+        &["scout", "--explore-only", "--dry-run", "--json"],
+        &scout_envs,
+    );
+    assert!(
+        out.status.success(),
+        "scout dry-run failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let status = env.run_env(&["scout", "status", "--json"], &scout_envs);
+    assert!(
+        status.status.success(),
+        "scout status failed: {}{}",
+        stdout(&status),
+        stderr(&status)
+    );
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        status["sources"]["github_token_present"], true,
+        "explicit GITHUB_TOKEN must be reported present: {status}"
+    );
+    let mut requests = Vec::new();
+    while let Ok(req) = requests_rx.recv_timeout(Duration::from_millis(200)) {
+        requests.push(req);
+    }
+    assert!(
+        !requests.is_empty(),
+        "fixture server should have received at least one Scout request"
+    );
+    for req in &requests {
+        assert!(
+            !req.to_ascii_lowercase().contains("authorization:"),
+            "GitHub token must never be sent to a non-api.github.com fixture server: {req}"
+        );
+    }
+}
