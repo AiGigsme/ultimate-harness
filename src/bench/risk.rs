@@ -1,0 +1,528 @@
+//! Pure command risk classifier for the Workbench (v0.16).
+//!
+//! Code decides the effective risk class; a pack may only raise it.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskClass {
+    ReadOnly,
+    Build,
+    Writes,
+    Network,
+}
+
+impl RiskClass {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "read_only" | "readonly" => Some(RiskClass::ReadOnly),
+            "build" => Some(RiskClass::Build),
+            "writes" => Some(RiskClass::Writes),
+            "network" => Some(RiskClass::Network),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RiskClass::ReadOnly => "read_only",
+            RiskClass::Build => "build",
+            RiskClass::Writes => "writes",
+            RiskClass::Network => "network",
+        }
+    }
+}
+
+/// Check the existing tools denylist and compute the effective risk class:
+/// `max(declared, classify(command))`. A pack can only raise risk.
+pub fn effective_class(command: &str, declared: Option<&str>) -> Result<RiskClass, String> {
+    crate::tools::command_risk(command)?;
+    let classified = classify(command);
+    if let Some(raw) = declared {
+        let d = RiskClass::parse(raw).ok_or_else(|| {
+            format!("invalid declared risk `{raw}` (expected read_only, build, writes, or network)")
+        })?;
+        return Ok(classified.max(d));
+    }
+    Ok(classified)
+}
+
+/// Classify a shell command into its highest-risk segment. If any
+/// `$(...)` or backtick substitution is present, the result is at least Writes.
+pub fn classify(command: &str) -> RiskClass {
+    let has_subst = command.contains("$(") || command.contains('`');
+    let segments = split_segments(command);
+    let mut max = RiskClass::ReadOnly;
+    for seg in segments {
+        let c = classify_segment(&seg);
+        if c > max {
+            max = c;
+        }
+    }
+    if has_subst && max < RiskClass::Writes {
+        max = RiskClass::Writes;
+    }
+    max
+}
+
+/// Split on shell control operators outside single/double quotes.
+fn split_segments(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == '\\' && q == '"' && i + 1 < chars.len() {
+                i += 1;
+                cur.push(chars[i]);
+            } else if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                cur.push(c);
+                i += 1;
+            }
+            '\\' if i + 1 < chars.len() => {
+                cur.push(c);
+                i += 1;
+                cur.push(chars[i]);
+                i += 1;
+            }
+            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
+                out.push(std::mem::take(&mut cur));
+                i += 2;
+            }
+            '|' if i + 1 < chars.len() && chars[i + 1] == '|' => {
+                out.push(std::mem::take(&mut cur));
+                i += 2;
+            }
+            '|' | ';' | '\n' => {
+                out.push(std::mem::take(&mut cur));
+                i += 1;
+            }
+            _ => {
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn tokens(seg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in seg.split_whitespace() {
+        let t = raw.trim_matches('"').trim_matches('\'').to_string();
+        if !t.is_empty() {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn has_output_redirect(seg: &str) -> bool {
+    // Any > outside quotes is treated conservatively as output redirection.
+    let mut quote: Option<char> = None;
+    let mut chars = seg.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    let _ = chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '>' => return true,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
+fn prog(tok: &str) -> &str {
+    tok.rsplit('/').next().unwrap_or(tok)
+}
+
+fn classify_segment(raw: &str) -> RiskClass {
+    let seg = raw.trim();
+    if seg.is_empty() {
+        return RiskClass::ReadOnly;
+    }
+    if has_output_redirect(seg) {
+        return RiskClass::Writes;
+    }
+    let toks = tokens(seg);
+    // Skip leading VAR=value env assignments.
+    let mut idx = 0usize;
+    while idx < toks.len() {
+        let t = &toks[idx];
+        if t.contains('=')
+            && !t.starts_with('-')
+            && t.chars()
+                .take_while(|c| *c != '=')
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if idx >= toks.len() {
+        return RiskClass::ReadOnly;
+    }
+    let p = prog(&toks[idx]);
+    let args: Vec<&str> = toks[idx + 1..].iter().map(|s| s.as_str()).collect();
+    match p {
+        "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "jq" | "echo" | "pwd" | "which"
+        | "test" | "[" => RiskClass::ReadOnly,
+        "find" => {
+            if args
+                .iter()
+                .any(|a| *a == "-delete" || *a == "-exec" || *a == "-execdir" || *a == "-ok")
+            {
+                RiskClass::Writes
+            } else {
+                RiskClass::ReadOnly
+            }
+        }
+        "tee" => RiskClass::Writes,
+        "rm" | "mv" | "cp" | "mkdir" | "touch" | "chmod" | "chown" | "ln" => RiskClass::Writes,
+        // sed is not in the read-only list; `sed -i` also writes in place.
+        "sed" => RiskClass::Writes,
+        "git" => classify_git(&args),
+        "uh" => classify_uh(&args),
+        "curl" | "wget" | "ssh" | "scp" | "rsync" | "nc" | "brew" | "apt" | "gh" => {
+            RiskClass::Network
+        }
+        "docker" => match args.first().copied() {
+            Some("pull") | Some("push") | Some("run") => RiskClass::Network,
+            _ => RiskClass::Writes,
+        },
+        "npm" | "pnpm" | "yarn" => match args.first().copied() {
+            Some("install") | Some("add") | Some("ci") | Some("update") | Some("publish") => {
+                RiskClass::Network
+            }
+            Some("test") => RiskClass::Build,
+            Some("run") => match args.get(1).copied() {
+                Some("test") | Some("build") | Some("lint") => RiskClass::Build,
+                _ => RiskClass::Writes,
+            },
+            _ => RiskClass::Writes,
+        },
+        "pip" => match args.first().copied() {
+            Some("install") => RiskClass::Network,
+            _ => RiskClass::Writes,
+        },
+        "python" | "python3" => {
+            if args.len() >= 3 && args[0] == "-m" && args[1] == "pip" && args[2] == "install" {
+                RiskClass::Network
+            } else {
+                RiskClass::Writes
+            }
+        }
+        "uv" => match (args.first().copied(), args.get(1).copied()) {
+            (Some("pip"), Some("install")) | (Some("pip"), Some("sync")) | (Some("sync"), None) => {
+                RiskClass::Network
+            }
+            _ => RiskClass::Writes,
+        },
+        "cargo" => match args.first().copied() {
+            Some("install") | Some("fetch") | Some("update") | Some("publish") => {
+                RiskClass::Network
+            }
+            Some("build") | Some("test") | Some("check") | Some("clippy") | Some("doc")
+            | Some("bench") => RiskClass::Build,
+            Some("fmt") => {
+                if args.contains(&"--check") {
+                    RiskClass::Build
+                } else {
+                    RiskClass::Writes
+                }
+            }
+            _ => RiskClass::Writes,
+        },
+        "pytest" => RiskClass::Build,
+        "go" => match args.first().copied() {
+            Some("test") | Some("build") | Some("vet") => RiskClass::Build,
+            _ => RiskClass::Writes,
+        },
+        "make" => match args.first().copied() {
+            Some("test") | Some("check") | Some("build") => RiskClass::Build,
+            _ => RiskClass::Writes,
+        },
+        "tsc" => {
+            if args.iter().any(|a| *a == "--noEmit" || *a == "--noemit") {
+                RiskClass::Build
+            } else {
+                RiskClass::Writes
+            }
+        }
+        _ => RiskClass::Writes,
+    }
+}
+
+fn classify_git(args: &[&str]) -> RiskClass {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(sub) = args.get(i).copied() else {
+        return RiskClass::Writes;
+    };
+    let rest = &args[(i + 1).min(args.len())..];
+    match sub {
+        "status" | "log" | "diff" | "show" | "rev-parse" => RiskClass::ReadOnly,
+        "ls-remote" => RiskClass::Network,
+        "clone" | "fetch" | "pull" | "push" => RiskClass::Network,
+        "submodule" => {
+            if rest.first().copied() == Some("update") {
+                RiskClass::Network
+            } else {
+                RiskClass::Writes
+            }
+        }
+        "commit" | "merge" | "checkout" | "switch" | "reset" | "rebase" | "tag" | "stash" => {
+            RiskClass::Writes
+        }
+        // `git branch -D` writes; other branch forms are not read-only here.
+        "branch" => {
+            let _ = rest;
+            RiskClass::Writes
+        }
+        _ => RiskClass::Writes,
+    }
+}
+
+fn classify_uh(args: &[&str]) -> RiskClass {
+    let Some(sub) = args.first().copied() else {
+        return RiskClass::Writes;
+    };
+    match sub {
+        "version" | "status" | "doctor" | "capabilities" => RiskClass::ReadOnly,
+        "trace" => RiskClass::ReadOnly,
+        "update" => RiskClass::Network,
+        "eval" => RiskClass::Build,
+        "gap" => RiskClass::Writes,
+        "attract" => {
+            if args.contains(&"--dry-run") {
+                RiskClass::ReadOnly
+            } else {
+                RiskClass::Writes
+            }
+        }
+        "scout" => match args.get(1).copied() {
+            Some("status") => RiskClass::ReadOnly,
+            _ => RiskClass::Network, // live or --dry-run both use network + write logs
+        },
+        "bench" => match args.get(1).copied() {
+            Some("list") | Some("report") | Some("history") => RiskClass::ReadOnly,
+            _ => RiskClass::Writes,
+        },
+        "mind" => match args.get(1).copied() {
+            Some("stats") | Some("gaps") | Some("list") | Some("show") | Some("query")
+            | Some("candidates") | Some("proposals") => RiskClass::ReadOnly,
+            _ => RiskClass::Writes,
+        },
+        _ => RiskClass::Writes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_table_and_footnotes() {
+        use RiskClass::*;
+        let cases: &[(&str, RiskClass)] = &[
+            ("ls -la", ReadOnly),
+            ("cat Cargo.toml", ReadOnly),
+            ("head -n 5 f", ReadOnly),
+            ("tail -n 5 f", ReadOnly),
+            ("wc -l f", ReadOnly),
+            ("grep foo bar", ReadOnly),
+            ("rg needle src", ReadOnly),
+            ("find . -name '*.rs'", ReadOnly),
+            ("find . -delete", Writes),
+            ("find . -exec rm {} +", Writes),
+            ("git status", ReadOnly),
+            ("git log --oneline -5", ReadOnly),
+            ("git diff", ReadOnly),
+            ("git show HEAD", ReadOnly),
+            ("git rev-parse HEAD", ReadOnly),
+            ("git ls-remote origin", Network),
+            ("git clone https://x/y", Network),
+            ("git fetch origin", Network),
+            ("git pull", Network),
+            ("git push origin main", Network),
+            ("git submodule update --init", Network),
+            ("git commit -m x", Writes),
+            ("git merge x", Writes),
+            ("git checkout x", Writes),
+            ("git switch x", Writes),
+            ("git reset --hard", Writes),
+            ("git rebase main", Writes),
+            ("git tag v1", Writes),
+            ("git stash", Writes),
+            ("git branch -D x", Writes),
+            ("uh version", ReadOnly),
+            ("uh status --json", ReadOnly),
+            ("uh doctor", ReadOnly),
+            ("uh capabilities", ReadOnly),
+            ("uh mind stats", ReadOnly),
+            ("uh mind gaps --json", ReadOnly),
+            ("uh mind list", ReadOnly),
+            ("uh mind show id", ReadOnly),
+            ("uh mind query foo", ReadOnly),
+            ("uh mind candidates", ReadOnly),
+            ("uh mind proposals", ReadOnly),
+            ("uh mind link a b addresses", Writes),
+            ("uh mind confirm e1", Writes),
+            ("uh mind reject e1", Writes),
+            ("uh mind promote n1", Writes),
+            ("uh mind archive n1", Writes),
+            ("uh mind compact", Writes),
+            ("uh gap something", Writes),
+            ("uh attract --dry-run --json", ReadOnly),
+            ("uh attract --json", Writes),
+            ("uh scout status", ReadOnly),
+            ("uh scout --dry-run", Network),
+            ("uh scout --json", Network),
+            ("uh trace --json", ReadOnly),
+            ("uh update", Network),
+            ("uh bench list", ReadOnly),
+            ("uh bench report r1", ReadOnly),
+            ("uh bench run p", Writes),
+            ("juq .", Writes),
+            ("jq .ok data.json", ReadOnly),
+            ("echo hello", ReadOnly),
+            ("pwd", ReadOnly),
+            ("which cargo", ReadOnly),
+            ("test -f Cargo.toml", ReadOnly),
+            ("[ -f Cargo.toml ]", ReadOnly),
+            ("cargo fmt --check", Build),
+            ("cargo fmt", Writes),
+            ("cargo clippy --all-targets -- -D warnings", Build),
+            ("cargo build", Build),
+            ("cargo test --locked", Build),
+            ("cargo check", Build),
+            ("cargo doc", Build),
+            ("cargo bench", Build),
+            ("cargo install foo", Network),
+            ("cargo fetch", Network),
+            ("cargo update", Network),
+            ("cargo publish", Network),
+            ("cargo run -- eval", Writes),
+            ("npm test", Build),
+            ("npm run test", Build),
+            ("npm run build", Build),
+            ("npm run lint", Build),
+            ("npm install", Network),
+            ("npm ci", Network),
+            ("npm add x", Network),
+            ("npm update", Network),
+            ("npm publish", Network),
+            ("pnpm install", Network),
+            ("pnpm test", Build),
+            ("yarn ci", Network),
+            ("yarn run build", Build),
+            ("pytest -q", Build),
+            ("pip install requests", Network),
+            ("uv pip install x", Network),
+            ("uv pip sync", Network),
+            ("uv sync", Network),
+            ("go test ./...", Build),
+            ("go build", Build),
+            ("go vet ./...", Build),
+            ("make test", Build),
+            ("make check", Build),
+            ("make build", Build),
+            ("make install", Writes),
+            ("tsc --noEmit", Build),
+            ("tsc", Writes),
+            ("uh eval --json", Build),
+            ("curl https://example.com", Network),
+            ("wget x", Network),
+            ("ssh host", Network),
+            ("scp a b", Network),
+            ("rsync -a a b", Network),
+            ("nc host 80", Network),
+            ("brew install x", Network),
+            ("apt install x", Network),
+            ("docker pull img", Network),
+            ("docker push img", Network),
+            ("docker run img", Network),
+            ("docker ps", Writes),
+            ("gh pr list", Network),
+            ("rm -rf build", Writes),
+            ("mv a b", Writes),
+            ("cp a b", Writes),
+            ("mkdir x", Writes),
+            ("touch x", Writes),
+            ("chmod +x x", Writes),
+            ("chown a b", Writes),
+            ("ln -s a b", Writes),
+            ("sed -i '' s/a/b/ f", Writes),
+            ("tee out.txt", Writes),
+            ("echo hi > out.txt", Writes),
+            ("echo hi >> out.txt", Writes),
+            ("echo hi | tee out.txt", Writes),
+            ("cargo test && cargo clippy", Build),
+            ("cargo test && rm -rf target", Writes),
+            ("cargo test && curl x", Network),
+            ("ls | grep foo", ReadOnly),
+            ("ls; pwd", ReadOnly),
+            ("ls || pwd", ReadOnly),
+            ("echo $(rm -rf x)", Writes),
+            ("echo `whoami`", Writes),
+            ("cargo test $(true)", Writes),
+            ("cargo test && curl $(x)", Network),
+            ("unknown-program --flag", Writes),
+            ("FOO=1 cargo test", Build),
+            ("", ReadOnly),
+            ("true", Writes),
+        ];
+        for (cmd, expected) in cases {
+            assert_eq!(classify(cmd), *expected, "command={cmd}");
+        }
+        // effective only raises, never lowers; denied commands are refused.
+        assert_eq!(effective_class("ls", Some("network")).unwrap(), Network);
+        assert_eq!(
+            effective_class("curl x", Some("read_only")).unwrap(),
+            Network
+        );
+        assert_eq!(effective_class("rm -rf x", Some("build")).unwrap(), Writes);
+        assert!(effective_class("rm -rf /", None).is_err());
+        assert!(effective_class("sudo ls", None).is_err());
+        assert!(effective_class("ls", Some("bogus")).is_err());
+        assert_eq!(RiskClass::parse("read-only"), Some(ReadOnly));
+        assert_eq!(RiskClass::parse("READ_ONLY"), Some(ReadOnly));
+        assert!(classify("cargo test && cargo clippy") >= classify("cargo test"));
+    }
+}

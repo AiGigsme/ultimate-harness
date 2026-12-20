@@ -9,6 +9,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod risk;
+
 use crate::config::BenchConfig;
 use crate::util::{harness_home, write_atomic};
 
