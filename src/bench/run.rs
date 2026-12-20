@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use super::repair::{self, RepairHooks};
 use super::risk::{RiskClass, effective_class};
 use super::{
     AllowedRoots, BenchExpect, BenchJsonCheck, BenchPack, allowed_roots, confine_cwd, runs_dir_at,
@@ -37,6 +38,7 @@ pub struct RunOptions {
     pub sandbox: ResolvedSandbox,
     pub sandbox_requested: SandboxMode,
     pub user_home: Option<PathBuf>,
+    pub repair: RepairHooks,
 }
 
 impl RunOptions {
@@ -56,6 +58,7 @@ impl RunOptions {
                 .ok()
                 .filter(|h| !h.trim().is_empty())
                 .map(PathBuf::from),
+            repair: RepairHooks::default(),
         }
     }
 }
@@ -844,16 +847,7 @@ fn run_one_item(
     let mut out_item = cur.clone();
     out_item.started_at = Some(utc_now_iso());
     out_item.status = "running".to_string();
-    let root = match confine_cwd(&item.cwd, allowed) {
-        Ok(p) => p,
-        Err(e) => {
-            out_item.status = "refused".to_string();
-            out_item.reasons.push(e);
-            out_item.finished_at = Some(utc_now_iso());
-            return out_item;
-        }
-    };
-    let class = match effective_class(&item.command, item.risk.as_deref()) {
+    let original_class = match effective_class(&item.command, item.risk.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             out_item.status = "refused".to_string();
@@ -862,37 +856,34 @@ fn run_one_item(
             return out_item;
         }
     };
-    out_item.class = Some(class);
+    out_item.class = Some(original_class);
     let approved = approvals
         .get(&item.id)
-        .map(|v| v.iter().any(|c| *c >= class))
+        .map(|v| v.iter().any(|c| *c >= original_class))
         .unwrap_or(false);
     out_item.approved = approved;
     if !approved {
         out_item.status = "refused".to_string();
         out_item.reasons.push(format!(
             "refused: {} item requires explicit approval (approve {})",
-            class.label(),
-            class.label()
+            original_class.label(),
+            original_class.label()
         ));
         out_item.finished_at = Some(utc_now_iso());
         return out_item;
     }
     if opts.sandbox.backend == SandboxMode::None
         && opts.sandbox_requested == SandboxMode::Auto
-        && class != RiskClass::ReadOnly
+        && original_class != RiskClass::ReadOnly
     {
         out_item.status = "refused".to_string();
         out_item.reasons.push(format!(
             "refused: sandbox auto fell back to none (auto→none): only read_only items may run; pass --sandbox none to allow {}",
-            class.label()
+            original_class.label()
         ));
         out_item.finished_at = Some(utc_now_iso());
         return out_item;
     }
-    let mut sandbox = opts.sandbox.clone();
-    sandbox.network = class == RiskClass::Network;
-    sandbox.build_network = false;
     let log_path = run_dir.join(format!("{}.log", item.id));
     let file: File = match OpenOptions::new()
         .create(true)
@@ -919,51 +910,262 @@ fn run_one_item(
             s.append(stripped.as_bytes());
         }
     });
-    let exec_start = std::time::Instant::now();
-    let cmd_out = crate::exec::run_shell_sandboxed_streaming(
-        &root,
-        &item.command,
-        item.timeout_secs,
-        false,
-        None,
-        &[],
-        &sandbox,
-        Some(cb),
-        Some(Arc::clone(stop_flag)),
-    );
-    let was_stopped = control.stop_requested() || stop_flag.load(Ordering::SeqCst);
-    out_item.duration_ms = cmd_out.duration_ms.min(u64::MAX as u128) as u64;
-    if out_item.duration_ms == 0 {
-        out_item.duration_ms = exec_start.elapsed().as_millis() as u64;
+
+    let mut current_cwd_raw = item.cwd.clone();
+    let mut current_command = item.command.clone();
+    let mut current_class = original_class;
+    let mut previous_commands: Vec<String> = vec![item.command.clone()];
+    let mut repair_attempts: u32 = 0;
+    let mut total_duration_ms: u64 = 0;
+    let mut final_reasons: Vec<String> = Vec::new();
+    let mut final_status: String;
+    let mut final_expectations: Vec<ExpectationResult> = Vec::new();
+    let mut final_exit: Option<i32> = None;
+    let mut final_timed_out = false;
+    let mut last_combined: String;
+
+    loop {
+        if control.stop_requested() || stop_flag.load(Ordering::SeqCst) {
+            final_status = "stopped".to_string();
+            final_reasons = vec!["stopped by user".to_string()];
+            break;
+        }
+        let mut cwd_missing = false;
+        let mut attempt_combined = String::new();
+        match confine_cwd(&current_cwd_raw, allowed) {
+            Err(e) if e.contains("does not exist") => {
+                // Missing cwd is an environmental failure that can be repaired.
+                cwd_missing = true;
+                final_status = "failed".to_string();
+                final_reasons = vec![e];
+                final_expectations.clear();
+                final_exit = None;
+                final_timed_out = false;
+            }
+            Err(e) => {
+                final_status = "refused".to_string();
+                final_reasons = vec![e];
+                final_expectations.clear();
+                final_exit = None;
+                final_timed_out = false;
+                break;
+            }
+            Ok(root) => {
+                if repair_attempts > 0 {
+                    if let Ok(mut s) = sink.lock() {
+                        s.append(
+                            format!("\n--- repair attempt {repair_attempts} ---\n").as_bytes(),
+                        );
+                    }
+                }
+                let mut sandbox = opts.sandbox.clone();
+                sandbox.network = current_class == RiskClass::Network;
+                sandbox.build_network = false;
+                let exec_start = std::time::Instant::now();
+                let cmd_out = crate::exec::run_shell_sandboxed_streaming(
+                    &root,
+                    &current_command,
+                    item.timeout_secs,
+                    false,
+                    None,
+                    &[],
+                    &sandbox,
+                    Some(Arc::clone(&cb)),
+                    Some(Arc::clone(stop_flag)),
+                );
+                let was_stopped = control.stop_requested() || stop_flag.load(Ordering::SeqCst);
+                let dur = if cmd_out.duration_ms == 0 {
+                    exec_start.elapsed().as_millis() as u64
+                } else {
+                    cmd_out.duration_ms.min(u64::MAX as u128) as u64
+                };
+                total_duration_ms = total_duration_ms.saturating_add(dur);
+                attempt_combined = cmd_out.combined();
+                let (expectations, mut reasons) = evaluate_expectations(
+                    &item.expect,
+                    &cmd_out.stdout,
+                    cmd_out.exit_code,
+                    cmd_out.timed_out,
+                );
+                final_expectations = expectations;
+                final_exit = cmd_out.exit_code;
+                final_timed_out = cmd_out.timed_out;
+                if was_stopped {
+                    final_status = "stopped".to_string();
+                    final_reasons = vec!["stopped by user".to_string()];
+                } else if cmd_out.timed_out {
+                    final_status = "timed_out".to_string();
+                    reasons.insert(0, format!("timed out after {}s", item.timeout_secs));
+                    final_reasons = reasons;
+                } else if reasons.is_empty() {
+                    final_status = "passed".to_string();
+                    final_reasons.clear();
+                } else {
+                    final_status = "failed".to_string();
+                    final_reasons = std::mem::take(&mut reasons);
+                }
+            }
+        }
+        last_combined = attempt_combined;
+        if final_status != "failed" {
+            break;
+        }
+        if !repair::is_environmental_failure(final_exit, &last_combined, cwd_missing) {
+            break;
+        }
+        if repair_attempts >= opts.bench.max_repairs {
+            break;
+        }
+        if control.stop_requested() || stop_flag.load(Ordering::SeqCst) {
+            final_status = "stopped".to_string();
+            final_reasons = vec!["stopped by user".to_string()];
+            break;
+        }
+        repair_attempts += 1;
+        let attempt_no = repair_attempts;
+        let old_cwd = current_cwd_raw.clone();
+        let old_command = current_command.clone();
+        let ctx = repair::RepairContext {
+            workspace_root: opts.workspace_root.clone(),
+            title: item.title.clone(),
+            why: item.why.clone(),
+            cwd: old_cwd.clone(),
+            command: old_command.clone(),
+            allowed_roots: allowed.roots.clone(),
+            output_tail: last_combined.clone(),
+            original_class,
+        };
+        let proposal = match &opts.repair.proposer {
+            Some(f) => f(&ctx),
+            None => repair::propose_repair(&ctx),
+        };
+        let proposal = match proposal {
+            Ok(p) => p,
+            Err(e) => {
+                let entry = json!({
+                    "attempt": attempt_no,
+                    "at": utc_now_iso(),
+                    "status": "rejected",
+                    "applied": false,
+                    "gate_passed": false,
+                    "gate_detail": e,
+                    "old_cwd": old_cwd,
+                    "old_command": old_command,
+                    "proposed_cwd": null,
+                    "proposed_command": "",
+                    "proposed_reason": "",
+                    "proposed_class": null,
+                });
+                out_item.repairs.push(entry);
+                let _ = crate::memory::log_event(
+                    paths,
+                    run_id,
+                    json!({"type": "bench_repair", "item_id": item.id, "attempt": attempt_no, "applied": false, "status": "rejected", "detail": e}),
+                );
+                break;
+            }
+        };
+        let proposed_class = repair::proposed_class_for_display(&proposal.command);
+        match repair::gate_repair(
+            &current_cwd_raw,
+            &current_command,
+            original_class,
+            allowed,
+            &proposal,
+            &previous_commands,
+        ) {
+            Err(gate_err) => {
+                let entry = json!({
+                    "attempt": attempt_no,
+                    "at": utc_now_iso(),
+                    "status": "rejected",
+                    "applied": false,
+                    "gate_passed": false,
+                    "gate_detail": gate_err,
+                    "old_cwd": old_cwd,
+                    "old_command": old_command,
+                    "proposed_cwd": proposal.cwd,
+                    "proposed_command": proposal.command,
+                    "proposed_reason": proposal.reason,
+                    "proposed_class": proposed_class,
+                });
+                out_item.repairs.push(entry);
+                let _ = crate::memory::log_event(
+                    paths,
+                    run_id,
+                    json!({"type": "bench_repair", "item_id": item.id, "attempt": attempt_no, "applied": false, "status": "rejected", "detail": gate_err}),
+                );
+                break;
+            }
+            Ok(gated) => {
+                let auto = opts.bench.auto_repair
+                    && matches!(gated.class, RiskClass::ReadOnly | RiskClass::Build);
+                let explicit = opts.repair.approve_repairs;
+                if auto || explicit {
+                    let status = if auto {
+                        "applied_auto"
+                    } else {
+                        "applied_approved"
+                    };
+                    let entry = json!({
+                        "attempt": attempt_no,
+                        "at": utc_now_iso(),
+                        "status": status,
+                        "applied": true,
+                        "gate_passed": true,
+                        "gate_detail": "passed",
+                        "old_cwd": old_cwd,
+                        "old_command": old_command,
+                        "proposed_cwd": proposal.cwd,
+                        "proposed_command": proposal.command,
+                        "proposed_reason": proposal.reason,
+                        "proposed_class": gated.class,
+                    });
+                    out_item.repairs.push(entry);
+                    let _ = crate::memory::log_event(
+                        paths,
+                        run_id,
+                        json!({"type": "bench_repair", "item_id": item.id, "attempt": attempt_no, "applied": true, "status": status, "cwd": gated.cwd, "command": gated.command, "class": gated.class, "reason": gated.reason}),
+                    );
+                    current_cwd_raw = gated.cwd;
+                    current_command = gated.command.clone();
+                    current_class = gated.class;
+                    previous_commands.push(gated.command);
+                    continue;
+                }
+                let entry = json!({
+                    "attempt": attempt_no,
+                    "at": utc_now_iso(),
+                    "status": "pending",
+                    "applied": false,
+                    "gate_passed": true,
+                    "gate_detail": "passed (awaiting approval)",
+                    "old_cwd": old_cwd,
+                    "old_command": old_command,
+                    "proposed_cwd": proposal.cwd,
+                    "proposed_command": proposal.command,
+                    "proposed_reason": proposal.reason,
+                    "proposed_class": gated.class,
+                });
+                out_item.repairs.push(entry);
+                let _ = crate::memory::log_event(
+                    paths,
+                    run_id,
+                    json!({"type": "bench_repair", "item_id": item.id, "attempt": attempt_no, "applied": false, "status": "pending", "cwd": gated.cwd, "command": gated.command, "class": gated.class, "reason": gated.reason}),
+                );
+                break;
+            }
+        }
     }
-    out_item.exit_code = cmd_out.exit_code;
-    out_item.timed_out = cmd_out.timed_out;
-    let (expectations, mut reasons) = evaluate_expectations(
-        &item.expect,
-        &cmd_out.stdout,
-        cmd_out.exit_code,
-        cmd_out.timed_out,
-    );
-    out_item.expectations = expectations;
-    if was_stopped {
-        out_item.status = "stopped".to_string();
-        out_item.reasons = vec!["stopped by user".to_string()];
-    } else if cmd_out.timed_out {
-        out_item.status = "timed_out".to_string();
-        reasons.insert(0, format!("timed out after {}s", item.timeout_secs));
-        out_item.reasons = reasons;
-    } else if reasons.is_empty() {
-        out_item.status = "passed".to_string();
-        out_item.reasons.clear();
-    } else {
-        out_item.status = "failed".to_string();
-        out_item.reasons = std::mem::take(&mut reasons);
-    }
+    out_item.duration_ms = total_duration_ms;
+    out_item.exit_code = final_exit;
+    out_item.timed_out = final_timed_out;
+    out_item.expectations = final_expectations;
+    out_item.status = final_status;
+    out_item.reasons = final_reasons;
     out_item.finished_at = Some(utc_now_iso());
-    let _ = (paths, run_id);
     out_item
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,6 +1186,7 @@ mod tests {
                 SandboxMode::Auto
             },
             user_home: None,
+            repair: RepairHooks::default(),
         }
     }
 
@@ -1374,5 +1577,212 @@ mod tests {
         let events = crate::memory::read_session_events(&paths, &r2.id);
         assert!(events.iter().any(|e| e["type"] == "bench_run"));
         assert!(events.iter().any(|e| e["type"] == "bench_item"));
+    }
+    #[test]
+    fn repair_auto_applies_safe_cwd_fix_and_holds_risky_or_unapproved_fixes() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        let sub = root.join("sub");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root_s = root.to_string_lossy().to_string();
+        let base_cmd = |tag: &str| format!("echo \"could not find Cargo.toml {tag}\"; test 1 = 2");
+        let mk_pack = |id: &str, cwd: &str, command: &str| {
+            parse_pack_text(&json!({
+                "bench_version": 1,
+                "id": id,
+                "items": [{"id":"item","title":"fmt","why":"demo","cwd":cwd,"command":command,"expect":{"exit_code":0}}]
+            }).to_string()).unwrap()
+        };
+
+        // Auto-applied safe cwd fix when enabled.
+        let p = mk_pack("repair-auto", &sub.to_string_lossy(), &base_cmd("x0"));
+        let mut opts = test_opts(&root, &home, true);
+        opts.bench.auto_repair = true;
+        opts.bench.max_repairs = 2;
+        let root_s1 = root_s.clone();
+        opts.repair.proposer = Some(Arc::new(move |_ctx: &repair::RepairContext| {
+            Ok(repair::RepairProposal {
+                cwd: Some(root_s1.clone()),
+                command: "echo fixed".into(),
+                reason: "wrong folder".into(),
+            })
+        }));
+        let run = run_items(&p, &[], &approvals_for(&p, &[RiskClass::Network]), opts)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(run.items[0].status, "passed", "{:?}", run.items[0]);
+        assert_eq!(run.items[0].repairs.len(), 1);
+        assert_eq!(run.items[0].repairs[0]["status"], "applied_auto");
+        assert_eq!(run.items[0].repairs[0]["applied"], true);
+        assert_eq!(run.items[0].repairs[0]["proposed_cwd"], root_s);
+        let log = fs::read_to_string(run_dir_at(&home, &run.id).unwrap().join("item.log")).unwrap();
+        assert!(
+            log.contains("could not find Cargo.toml") && log.contains("fixed"),
+            "{log}"
+        );
+
+        // Auto disabled -> pending, not applied, no rerun.
+        let p2 = mk_pack("repair-pending", &sub.to_string_lossy(), &base_cmd("x0"));
+        let mut opts2 = test_opts(&root, &home, true);
+        opts2.bench.auto_repair = false;
+        let root_s2 = root_s.clone();
+        opts2.repair.proposer = Some(Arc::new(move |_ctx: &repair::RepairContext| {
+            Ok(repair::RepairProposal {
+                cwd: Some(root_s2.clone()),
+                command: "echo fixed".into(),
+                reason: "wrong folder".into(),
+            })
+        }));
+        let run2 = run_items(
+            &p2,
+            &[],
+            &approvals_for(&p2, &[RiskClass::Network]),
+            opts2.clone(),
+        )
+        .unwrap()
+        .wait()
+        .unwrap();
+        assert_eq!(run2.items[0].status, "failed");
+        assert_eq!(run2.items[0].repairs[0]["status"], "pending");
+        assert_eq!(run2.items[0].repairs[0]["applied"], false);
+        // Explicit --approve-repair applies the pending gate-passing fix.
+        let p2b = mk_pack("repair-approved", &sub.to_string_lossy(), &base_cmd("x0"));
+        let mut opts2b = opts2;
+        opts2b.repair.approve_repairs = true;
+        let run2b = run_items(
+            &p2b,
+            &[],
+            &approvals_for(&p2b, &[RiskClass::Network]),
+            opts2b,
+        )
+        .unwrap()
+        .wait()
+        .unwrap();
+        assert_eq!(run2b.items[0].status, "passed");
+        assert_eq!(run2b.items[0].repairs[0]["status"], "applied_approved");
+
+        // Riskier fix for read-only item -> rejected, not auto-applied.
+        let p3 = mk_pack("repair-risky", &sub.to_string_lossy(), &base_cmd("x0"));
+        let mut opts3 = test_opts(&root, &home, true);
+        opts3.bench.auto_repair = true;
+        opts3.repair.proposer = Some(Arc::new(|_ctx: &repair::RepairContext| {
+            Ok(repair::RepairProposal {
+                cwd: None,
+                command: "rm -rf build && echo fixed".into(),
+                reason: "cleanup".into(),
+            })
+        }));
+        let run3 = run_items(&p3, &[], &approvals_for(&p3, &[RiskClass::Network]), opts3)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(run3.items[0].status, "failed");
+        assert_eq!(run3.items[0].repairs[0]["status"], "rejected");
+        assert_eq!(run3.items[0].repairs[0]["applied"], false);
+        assert!(
+            run3.items[0].repairs[0]["gate_detail"]
+                .as_str()
+                .unwrap()
+                .contains("riskier than original")
+        );
+
+        // cwd outside allowed roots -> rejected.
+        let p4 = mk_pack("repair-outside", &sub.to_string_lossy(), &base_cmd("x0"));
+        let mut opts4 = test_opts(&root, &home, true);
+        opts4.bench.auto_repair = true;
+        let outside_s = outside.to_string_lossy().to_string();
+        opts4.repair.proposer = Some(Arc::new(move |_ctx: &repair::RepairContext| {
+            Ok(repair::RepairProposal {
+                cwd: Some(outside_s.clone()),
+                command: "echo fixed".into(),
+                reason: "escape".into(),
+            })
+        }));
+        let run4 = run_items(&p4, &[], &approvals_for(&p4, &[RiskClass::Network]), opts4)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(run4.items[0].repairs[0]["status"], "rejected");
+        assert!(
+            run4.items[0].repairs[0]["gate_detail"]
+                .as_str()
+                .unwrap()
+                .contains("refused")
+        );
+
+        // Real test failure -> no repair attempted.
+        let p5 = mk_pack("repair-real-fail", &root_s, "echo FAILED; test 1 = 2");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let mut opts5 = test_opts(&root, &home, true);
+        opts5.bench.auto_repair = true;
+        opts5.repair.proposer = Some(Arc::new(move |_ctx: &repair::RepairContext| {
+            calls_c.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(repair::RepairProposal {
+                cwd: None,
+                command: "echo fixed".into(),
+                reason: "x".into(),
+            })
+        }));
+        let run5 = run_items(&p5, &[], &approvals_for(&p5, &[RiskClass::Network]), opts5)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(run5.items[0].status, "failed");
+        assert!(run5.items[0].repairs.is_empty());
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+
+        // Max repairs respected (2 attempts, even though reruns keep failing).
+        let p6 = mk_pack("repair-max", &root_s, &base_cmd("x0"));
+        let calls6 = Arc::new(AtomicUsize::new(0));
+        let calls6_c = Arc::clone(&calls6);
+        let mut opts6 = test_opts(&root, &home, true);
+        opts6.bench.auto_repair = true;
+        opts6.bench.max_repairs = 2;
+        opts6.repair.proposer = Some(Arc::new(move |_ctx: &repair::RepairContext| {
+            let n = calls6_c.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            Ok(repair::RepairProposal {
+                cwd: None,
+                command: format!("echo \"could not find Cargo.toml x{n}\"; test 1 = 2"),
+                reason: format!("try {n}"),
+            })
+        }));
+        let run6 = run_items(&p6, &[], &approvals_for(&p6, &[RiskClass::Network]), opts6)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(run6.items[0].status, "failed");
+        assert_eq!(run6.items[0].repairs.len(), 2);
+        assert_eq!(calls6.load(AtomicOrdering::SeqCst), 2);
+
+        // Missing cwd can be repaired when enabled.
+        let missing = root.join("missing-dir");
+        let p7 = mk_pack(
+            "repair-missing-cwd",
+            &missing.to_string_lossy(),
+            &base_cmd("x0"),
+        );
+        let mut opts7 = test_opts(&root, &home, true);
+        opts7.bench.auto_repair = true;
+        let root_s7 = root_s.clone();
+        opts7.repair.proposer = Some(Arc::new(move |_ctx: &repair::RepairContext| {
+            Ok(repair::RepairProposal {
+                cwd: Some(root_s7.clone()),
+                command: "echo fixed".into(),
+                reason: "folder missing".into(),
+            })
+        }));
+        let run7 = run_items(&p7, &[], &approvals_for(&p7, &[RiskClass::Network]), opts7)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(run7.items[0].status, "passed", "{:?}", run7.items[0]);
+        assert_eq!(run7.items[0].repairs[0]["status"], "applied_auto");
     }
 }

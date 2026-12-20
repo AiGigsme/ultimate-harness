@@ -259,6 +259,18 @@ fn complete_model(
     Ok(text)
 }
 
+/// Plain no-tools completion helper shared by Workbench repair (v0.16).
+pub fn complete_plain(
+    route: &Route,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let mut think_flag_supported = true;
+    complete_model(route, system, user, max_tokens, &mut think_flag_supported)
+        .map_err(|e| e.message)
+}
+
 pub fn parse_queries_json(text: &str) -> Result<Vec<String>, ScoutCallError> {
     let json = extract_json_object(text).map_err(|e| ScoutCallError::parse(e, text))?;
     let parsed: QueriesSchema = serde_json::from_str(json)
