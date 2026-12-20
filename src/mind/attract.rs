@@ -630,8 +630,24 @@ pub fn run_pass(opts: AttractOptions) -> Result<AttractReport, String> {
         };
     let mut emitted_edges: Vec<Edge> = Vec::new();
     if opts.dry_run {
-        let mut m = Mind::load_at(&mind_dir)?;
-        apply(&mut m, &mut report, &mut emitted_edges)?;
+        // Run dry-run mutations against a detached temporary copy so nothing is
+        // written to the real mind directory.
+        let tmp = std::env::temp_dir().join(format!(
+            "uh-attract-dry-{}-{}",
+            std::process::id(),
+            unix_millis()
+        ));
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("create dry-run dir: {e}"))?;
+        for name in ["nodes.jsonl", "edges.jsonl", "counters.json", "meta.json"] {
+            let src = mind_dir.join(name);
+            if src.is_file() {
+                let _ = std::fs::copy(&src, tmp.join(name));
+            }
+        }
+        let mut m = Mind::load_at(&tmp)?;
+        let res = apply(&mut m, &mut report, &mut emitted_edges);
+        let _ = std::fs::remove_dir_all(&tmp);
+        res?;
     } else {
         crate::mind::with_mind_lock(&mind_dir, |m| {
             apply(m, &mut report, &mut emitted_edges)?;

@@ -6519,3 +6519,166 @@ fn attr4_promote_refuses_ineligible_and_active_without_force_and_stores_plan_wit
         stderr(&out)
     );
 }
+
+#[test]
+fn attr5_dashboard_attractor_api_endpoints_token_and_404s() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    seed_promote_mind(&env);
+    // Add two proposed edges for confirm/reject endpoints.
+    let mind_dir = env.home.join("mind");
+    let now = "2026-12-20T00:00:00Z";
+    let mut edges = fs::read_to_string(mind_dir.join("edges.jsonl")).unwrap();
+    edges.push_str(&format!("{}\n{}\n",
+        serde_json::json!({"op":"upsert","edge":{"id":"e_prop_a","from":"n_cand_x","to":"n_gap_pdf","kind":"addresses","confidence":0.5,"origin":"proposed","status":"candidate","created":now,"last_reinforced":now,"meta":{"proposed_by":"attractor","basis":"lexical","score":0.5}}}),
+        serde_json::json!({"op":"upsert","edge":{"id":"e_prop_b","from":"n_cand_x","to":"n_gap_pdf","kind":"similar_to","confidence":0.4,"origin":"proposed","status":"candidate","created":now,"last_reinforced":now,"meta":{"proposed_by":"attractor","basis":"lexical","score":0.4}}}),
+    ));
+    fs::write(mind_dir.join("edges.jsonl"), edges).unwrap();
+    let plan_json = serde_json::json!({
+        "project_name": "api-promote-demo",
+        "summary": "Plan from API promote",
+        "stack": ["python"],
+        "tasks": [{"title": "Test task", "description": "Create a test"}]
+    })
+    .to_string();
+    let (planner_base, _planner_rx) = scripted_server(vec![final_msg(&plan_json)]);
+    env.write(
+        ".harness/config.json",
+        &serde_json::json!({
+            "hierarchy":{"director":{"provider":"custom","model":"planner-model","base_url":planner_base}},
+            "mind":{"attractor":{"enabled":true}}
+        }).to_string(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, html) = http_request(port, "GET", "/", Some(&token), None);
+    assert_eq!(status, 200);
+    for needle in [
+        "Attractor",
+        "Run attractor (dry run)",
+        "Proposed edges",
+        "mindCandidateRows",
+        "attractorEdgeRows",
+    ] {
+        assert!(html.contains(needle), "HTML missing {needle}");
+    }
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/mind/promote",
+        None,
+        Some(&serde_json::json!({"candidate_id":"n_cand_x"})),
+    );
+    assert_eq!(status, 403);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/mind/edges/e_prop_a/confirm",
+        None,
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 403);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/attract/dry-run",
+        None,
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 403);
+    let (status, body) = http_request(port, "GET", "/api/mind/proposals", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    let props: Value = serde_json::from_str(&body).unwrap();
+    assert!(props["count"].as_u64().unwrap() >= 2, "{props}");
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/mind/edges/nope/confirm",
+        Some(&token),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 404);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/mind/edges/e_prop_a/confirm",
+        Some(&token),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let conf: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(conf["edge"]["origin"], "user");
+    assert_eq!(conf["edge"]["status"], "confirmed");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/mind/edges/e_prop_b/reject",
+        Some(&token),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let rej: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rej["edge"]["status"], "decayed");
+    assert_eq!(rej["edge"]["meta"]["rejected"], true);
+    let (status, _) = http_request(
+        port,
+        "POST",
+        "/api/mind/promote",
+        Some(&token),
+        Some(&serde_json::json!({"candidate_id":"nope"})),
+    );
+    assert_eq!(status, 404);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/mind/promote",
+        Some(&token),
+        Some(&serde_json::json!({"candidate_id":"n_cand_x"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let promoted: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(promoted["plan"]["origin"]["candidate_id"], "n_cand_x");
+    assert_eq!(promoted["plan"]["require_tests"], true);
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(env.home.join("orchestrator.json")).unwrap())
+            .unwrap();
+    assert!(
+        state
+            .get("constructor")
+            .map(|v| v.is_null())
+            .unwrap_or(true),
+        "promote must not start Construction"
+    );
+    let before: Vec<(String, Vec<u8>)> = snapshot_dir(&mind_dir);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/attract/dry-run",
+        Some(&token),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let mut done = false;
+    for _ in 0..100 {
+        let (_, b) = http_request(port, "GET", "/api/attract/status", Some(&token), None);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        if v["status"] == "done" {
+            done = true;
+            assert_eq!(v["report"]["dry_run"], true, "{v}");
+            break;
+        }
+        if v["status"] == "error" {
+            panic!("attract dry-run error: {v}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(done, "attractor dry-run should finish");
+    assert_eq!(
+        before,
+        snapshot_dir(&mind_dir),
+        "dry-run attractor must not write mind"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}

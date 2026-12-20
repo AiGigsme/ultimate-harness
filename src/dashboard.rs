@@ -57,6 +57,7 @@ struct Ctx {
     control: Arc<Mutex<crate::orchestrator::ControlState>>,
     map_cache: Arc<Mutex<Option<(String, crate::mindmap::MindMap)>>>,
     scout: Arc<Mutex<ScoutDryState>>,
+    attract: Arc<Mutex<ScoutDryState>>,
     binary_version_cache: Arc<Mutex<BinaryVersionCache>>,
 }
 
@@ -1535,6 +1536,163 @@ fn api(
             });
             json_ok(json!({"ok": true, "status": "running"}))
         }
+        ("GET", "/api/mind/proposals") => {
+            match mind::Mind::load_at(&crate::util::harness_home().join("mind")) {
+                Ok(m) => {
+                    let kind = query.get("kind").and_then(|k| mind::EdgeKind::parse(k));
+                    let mut edges: Vec<Value> = m
+                        .all_edges()
+                        .into_iter()
+                        .filter(|e| e.status == mind::EdgeStatus::Candidate)
+                        .filter(|e| kind.map(|k| e.kind == k).unwrap_or(true))
+                        .map(|e| {
+                            json!({
+                                "edge": e,
+                                "id": e.id,
+                                "from": e.from,
+                                "to": e.to,
+                                "from_title": m.get(&e.from).map(|n| n.title.clone()),
+                                "to_title": m.get(&e.to).map(|n| n.title.clone()),
+                                "kind": e.kind.label(),
+                                "confidence": e.confidence,
+                                "basis": e.meta.get("basis"),
+                                "score": e.meta.get("score"),
+                            })
+                        })
+                        .collect();
+                    edges.sort_by(|a, b| {
+                        let sa = a["score"].as_f64().unwrap_or(0.0);
+                        let sb = b["score"].as_f64().unwrap_or(0.0);
+                        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    json_ok(json!({"ok": true, "proposals": edges, "count": edges.len()}))
+                }
+                Err(e) => json_err(format!("mind: {e}")),
+            }
+        }
+        ("POST", p)
+            if p.starts_with("/api/mind/edges/")
+                && (p.ends_with("/confirm") || p.ends_with("/reject")) =>
+        {
+            let rest = p.trim_start_matches("/api/mind/edges/");
+            let (edge_id, action) = rest.rsplit_once('/').unwrap_or(("", ""));
+            let confirm = action == "confirm";
+            if edge_id.is_empty() {
+                return (404, json!({"ok": false, "error": "edge id is required"}));
+            }
+            let mind_dir = crate::util::harness_home().join("mind");
+            match mind::with_mind_lock(&mind_dir, |m| {
+                let mut edge = m
+                    .all_edges()
+                    .into_iter()
+                    .find(|e| e.id == edge_id)
+                    .cloned()
+                    .ok_or_else(|| format!("edge not found: {edge_id}"))?;
+                if confirm {
+                    edge.origin = mind::EdgeOrigin::User;
+                    edge.status = mind::EdgeStatus::Confirmed;
+                } else {
+                    edge.status = mind::EdgeStatus::Decayed;
+                    edge.meta.insert("rejected".into(), json!(true));
+                }
+                edge.last_reinforced = crate::util::utc_now_iso();
+                let saved = m.upsert_edge(edge)?;
+                Ok(saved)
+            }) {
+                Ok(saved) => json_ok(json!({"ok": true, "edge": saved})),
+                Err(e) if e.contains("not found") => (404, json!({"ok": false, "error": e})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/mind/promote") => {
+            let candidate_id = parsed
+                .get("candidate_id")
+                .or_else(|| parsed.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if candidate_id.is_empty() {
+                return json_err("candidate_id is required");
+            }
+            let force = parsed
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dest = parsed.get("dest").and_then(|v| v.as_str());
+            let mind_dir = crate::util::harness_home().join("mind");
+            let exists = mind::Mind::load_at(&mind_dir).ok().and_then(|m| {
+                m.get(candidate_id)
+                    .or_else(|| m.find_by_key(mind::NodeKind::Candidate, candidate_id))
+                    .cloned()
+            });
+            if exists.is_none() {
+                return (
+                    404,
+                    json!({"ok": false, "error": format!("candidate not found: {candidate_id}")}),
+                );
+            }
+            match crate::orchestrator::promote_candidate(
+                &ctx.paths.root,
+                candidate_id,
+                dest,
+                force,
+                crate::util::effective_now_ms(),
+            ) {
+                Ok(v) => json_ok(v),
+                Err(e) if e.contains("not found") => (404, json!({"ok": false, "error": e})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/attract/dry-run") | ("POST", "/api/attract/run") => {
+            let dry_run = path.ends_with("/dry-run");
+            let mut st = ctx.attract.lock().unwrap_or_else(|e| e.into_inner());
+            if st.status == "running" {
+                return json_ok(json!({"ok": true, "status": "running"}));
+            }
+            st.status = "running".to_string();
+            st.report = None;
+            st.error = None;
+            st.started_at = Some(crate::util::utc_now_iso());
+            st.finished_at = None;
+            drop(st);
+            let state_arc = Arc::clone(&ctx.attract);
+            let root = ctx.paths.root.clone();
+            std::thread::spawn(move || {
+                let mut opts = crate::mind::attract::AttractOptions::for_workspace(root, dry_run);
+                opts.now_ms = Some(crate::util::effective_now_ms());
+                let result = crate::mind::attract::run_pass(opts);
+                let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+                st.finished_at = Some(crate::util::utc_now_iso());
+                match result {
+                    Ok(report) => {
+                        st.status = "done".to_string();
+                        st.report = serde_json::to_value(&report).ok();
+                        st.error = None;
+                    }
+                    Err(e) => {
+                        st.status = "error".to_string();
+                        st.report = None;
+                        st.error = Some(e);
+                    }
+                }
+            });
+            json_ok(json!({"ok": true, "status": "running"}))
+        }
+        ("GET", "/api/attract/status") => {
+            let st = ctx
+                .attract
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            json_ok(json!({
+                "ok": true,
+                "status": if st.status.is_empty() { "idle".to_string() } else { st.status },
+                "report": st.report,
+                "error": st.error,
+                "started_at": st.started_at,
+                "finished_at": st.finished_at,
+            }))
+        }
         ("GET", "/api/memory") => json_ok(json!({"facts": memory::load_facts(&ctx.paths)})),
         ("POST", "/api/memory") => memory_action(ctx, &parsed),
         ("GET", "/api/tasks") => json_ok(
@@ -1788,6 +1946,10 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
             status: "idle".to_string(),
             ..Default::default()
         })),
+        attract: Arc::new(Mutex::new(ScoutDryState {
+            status: "idle".to_string(),
+            ..Default::default()
+        })),
         binary_version_cache: Arc::new(Mutex::new(BinaryVersionCache::default())),
     });
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -1948,6 +2110,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 </section>
 <section id="constructor">
 <h2>Constructor <span class="muted" style="font-weight:400;font-size:12px">complete the designed plan with the connected models</span></h2>
+<div id="constructPromoteBanner" class="badge ok" style="display:none;margin:8px 0"></div>
 <div class="cards">
  <div class="card"><h3>Plan</h3><div id="constructPlanMeta" class="muted">No plan yet — design one in Orchestrator.</div></div>
  <div class="card"><h3>Build model</h3><div id="constructRoute" class="muted">Loading…</div><p class="muted" id="constructDestNote"></p></div>
@@ -2004,7 +2167,14 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="sp"></div><div class="card"><h3>Raw capabilities</h3><button class="btn" onclick="loadCaps()">Refresh</button><pre id="capsJson"></pre></div></section>
 <section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpList"></div><p class="muted" id="mcpNote"></p></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
 <section id="campaigns"><h2>Campaigns / Task Board</h2><div class="card"><div class="row"><button class="btn" onclick="loadTasks()">Refresh</button><span class="muted">Merge gate requires done task + clean parent outside .harness; conflicts abort and keep parent intact.</span></div><div class="sp"></div><table><thead><tr><th>id</th><th>status</th><th>title</th><th>role</th><th>worktree / note</th><th>actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
-<section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div><div class="sp"></div><div class="card"><h3>Mind (read-only)</h3><div id="mindStats" class="muted">Loading…</div><div class="sp"></div><table><thead><tr><th>gap</th><th>key</th><th>demand</th><th>occurrences</th><th>project</th></tr></thead><tbody id="mindGapRows"></tbody></table><div class="sp"></div><div class="row"><button class="btn" onclick="runScoutDryRun()">Run scout (dry run)</button><span id="scoutRunStatus" class="muted">Scout idle</span></div><div class="sp"></div><table><thead><tr><th>name</th><th>license</th><th>eligible</th><th>relevance</th><th>linked gap</th><th>source</th></tr></thead><tbody id="mindCandidateRows"></tbody></table></div></section>
+<section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div><div class="sp"></div><div class="card"><h3>Mind (read-only)</h3><div id="mindStats" class="muted">Loading…</div><div class="sp"></div><table><thead><tr><th>gap</th><th>key</th><th>demand</th><th>occurrences</th><th>project</th></tr></thead><tbody id="mindGapRows"></tbody></table><div class="sp"></div><div class="row"><button class="btn" onclick="runScoutDryRun()">Run scout (dry run)</button><span id="scoutRunStatus" class="muted">Scout idle</span></div><div class="sp"></div>
+<h3>Attractor</h3>
+<div class="row"><button class="btn" onclick="runAttractor(true)">Run attractor (dry run)</button><button class="btn pri" onclick="runAttractor(false)">Run attractor</button><span id="attractorRunStatus" class="muted">Attractor idle</span></div>
+<div class="sp"></div>
+<table><thead><tr><th>name</th><th>status</th><th>pull (demand/novelty vs overlap/risk)</th><th>eligible</th><th>top gap</th><th>source</th><th></th></tr></thead><tbody id="mindCandidateRows"></tbody></table>
+<div class="sp"></div>
+<b>Proposed edges</b>
+<table><thead><tr><th>from</th><th>kind</th><th>to</th><th>basis</th><th>score</th><th></th></tr></thead><tbody id="attractorEdgeRows"></tbody></table></div></section>
 <section id="diag"><h2>Diagnostics — Eval, update, raw overview</h2><div class="cards"><div class="card"><h3>Offline eval (uh eval core, 11 scenarios)</h3><div class="row"><button class="btn pri" onclick="runEval()">Run eval</button><button class="btn" onclick="loadEval()">Load saved</button></div><pre id="evalOut"></pre></div><div class="card"><h3>Update check</h3><div class="row"><button class="btn" onclick="checkUpdate()">Check GitHub release</button></div><pre id="updOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Overview JSON</h3><pre id="rawOverview"></pre></div></section>
 </div></main><div id="toast"></div>
 <script>
@@ -2149,7 +2319,13 @@ async function toggleHook(i,enabled){try{await api('/api/hooks/toggle',{method:'
 async function loadTasks(){try{const t=await api('/api/tasks');el('taskRows').innerHTML=(t.tasks||[]).slice().reverse().map(x=>`<tr><td>${esc(x.id)}</td><td><span class="badge">${esc(x.status)}</span></td><td>${esc(x.title)}</td><td>${esc(x.role)}</td><td>${esc(x.worktree)}<br><span class="muted">${esc(x.note)}</span></td><td><div class="row">${x.status==='done'?'<button class="btn pri" onclick="taskAction(\'merge\',\''+esc(x.id)+'\')">merge</button>':''}<button class="btn" onclick="taskAction(\'set\',\''+esc(x.id)+'\',\'blocked\')">block</button></div></td></tr>`).join('')||'<tr><td colspan="6" class="muted">No tasks yet. Use `uh campaign` or `delegate`.</td></tr>'}catch(e){toast('Tasks: '+e.message)}}
 async function taskAction(action,id,status){try{await api('/api/tasks',{method:'POST',body:{action,id,status}});toast(action+' '+id);loadTasks();loadOverview()}catch(e){toast(e.message)}}
 async function loadMemory(){try{const m=await api('/api/memory');el('factRows').innerHTML=(m.facts||[]).map(f=>`<tr><td>${esc(f.id)}</td><td>${esc(f.text)}</td><td>${esc((f.tags||[]).join(', '))}</td><td><button class="btn" onclick="forgetFact('${esc(f.id)}')">forget</button></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No facts yet.</td></tr>';const s=await api('/api/skills');el('skillList').innerHTML=s.skills.map(x=>`<div class="kv"><span><b>${esc(x.name)}</b> <span class="muted">[${esc(x.source)}]</span></span><span class="muted">${esc(x.description)}</span></div>`).join('')}catch(e){toast('Memory: '+e.message)}loadMind()}
-async function loadMind(){try{const s=await api('/api/mind/stats');const g=await api('/api/mind/gaps?limit=10');const gaps=(g.gaps||[]);const c=await api('/api/mind/candidates?limit=20');const cs=(c.candidates||[]);el('mindStats').textContent=`${s.nodes} node(s) · ${s.edges} edge(s) · ${(s.by_kind&&s.by_kind.gap)||0} gap(s) · enabled=${s.enabled} · inject=${s.inject} · gap_capture=${s.gap_capture} · last sync=${s.last_capability_sync||'(never)'}`;el('mindGapRows').innerHTML=gaps.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.key||'-')}</td><td>${Number(x.demand||0).toFixed(2)} (eff ${Number(x.effective_demand||0).toFixed(2)})</td><td>${x.occurrences}</td><td>${esc(x.project||'(none)')}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No gaps recorded for this workspace.</td></tr>';el('mindCandidateRows').innerHTML=cs.map(x=>{const m=x.meta||{};const lic=m.license_verified?'✓':'✗';const elig=m.build_eligible?'yes':'no';const rel=Number(x.relevance||0).toFixed(2);const gl=(x.linked_gaps||[]).map(g=>g.title).join(', ')||'-';const url=x.url||'';return `<tr><td>${esc(x.title||'')}</td><td>${lic}</td><td>${elig}</td><td>${rel}</td><td>${esc(gl)}</td><td><a href="${escAttr(url)}" target="_blank" rel="noopener">${esc(m.source||url)}</a></td></tr>`}).join('')||'<tr><td colspan="6" class="muted">No candidates yet.</td></tr>'}catch(e){el('mindStats').textContent='Mind unavailable: '+e.message;el('mindGapRows').innerHTML='';el('mindCandidateRows').innerHTML=''}}
+async function loadMind(){try{const s=await api('/api/mind/stats');const g=await api('/api/mind/gaps?limit=10');const gaps=(g.gaps||[]);const c=await api('/api/mind/candidates?limit=20');const cs=(c.candidates||[]);el('mindStats').textContent=`${s.nodes} node(s) · ${s.edges} edge(s) · ${(s.by_kind&&s.by_kind.gap)||0} gap(s) · enabled=${s.enabled} · inject=${s.inject} · gap_capture=${s.gap_capture} · last sync=${s.last_capability_sync||'(never)'}`;el('mindGapRows').innerHTML=gaps.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.key||'-')}</td><td>${Number(x.demand||0).toFixed(2)} (eff ${Number(x.effective_demand||0).toFixed(2)})</td><td>${x.occurrences}</td><td>${esc(x.project||'(none)')}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No gaps recorded for this workspace.</td></tr>';el('mindCandidateRows').innerHTML=cs.map(x=>{const m=x.meta||{};const bd=m.pull_breakdown||{};const st=(x.status||'active');const pull=Number(x.pull||0);const dem=Number(bd.demand||0),nov=Number(bd.novelty||0),ov=Number(bd.overlap||0),risk=Number(bd.risk||0);const maxv=Math.max(1,dem+nov,ov+risk);const bar=`<span title="demand ${dem.toFixed(2)} novelty ${nov.toFixed(2)} overlap ${ov.toFixed(2)} risk ${risk.toFixed(2)}" style="display:inline-flex;width:100px;height:8px;border:1px solid var(--line);border-radius:3px;overflow:hidden;vertical-align:middle"><span style="background:var(--ok);width:${Math.min(100,dem/maxv*100)}%"></span><span style="background:var(--acc);width:${Math.min(100,nov/maxv*100)}%"></span><span style="background:var(--warn);width:${Math.min(100,ov/maxv*100)}%"></span><span style="background:var(--bad);width:${Math.min(100,risk/maxv*100)}%"></span></span>`;const elig=m.build_eligible?'✓':'✗';const reasons=(bd.reasons||[]).join('; ');const gl=(x.linked_gaps||[]).map(g=>g.title).join(', ')||'-';const url=x.url||'';const action=st==='proposed'?`<button class="btn pri" onclick="promoteCandidate('${escAttr(x.id)}','${escAttr(x.title||'')}',false)">Promote</button>`:(st==='active'&&m.build_eligible?`<button class="btn" onclick="if(confirm('Force promote Active eligible candidate?'))promoteCandidate('${escAttr(x.id)}','${escAttr(x.title||'')}',true)">Force promote</button>`:'');return `<tr><td>${esc(x.title||'')}</td><td><span class="badge ${st==='proposed'?'ok':''}">${esc(st)}</span></td><td>${pull.toFixed(2)} ${bar}</td><td title="${escAttr(reasons)}">${elig}${m.build_eligible?'':' ⓘ'}</td><td>${esc(gl)}</td><td><a href="${escAttr(url)}" target="_blank" rel="noopener">${esc(m.source||url)}</a></td><td>${action}</td></tr>`}).join('')||'<tr><td colspan="7" class="muted">No candidates yet.</td></tr>';await loadAttractorEdges()}catch(e){el('mindStats').textContent='Mind unavailable: '+e.message;el('mindGapRows').innerHTML='';el('mindCandidateRows').innerHTML='';el('attractorEdgeRows').innerHTML=''}}
+async function loadAttractorEdges(){try{const r=await api('/api/mind/proposals');el('attractorEdgeRows').innerHTML=(r.proposals||[]).map(p=>`<tr><td>${esc(p.from_title||p.from)}</td><td><span class="badge warn">${esc(p.kind)}</span></td><td>${esc(p.to_title||p.to)}</td><td>${esc(p.basis||'-')}</td><td>${Number(p.score||0).toFixed(2)}</td><td><div class="row"><button class="btn pri" onclick="edgeAction('${escAttr(p.id)}','confirm')">Confirm</button><button class="btn" onclick="edgeAction('${escAttr(p.id)}','reject')">Reject</button></div></td></tr>`).join('')||'<tr><td colspan="6" class="muted">No proposed edges.</td></tr>'}catch(e){el('attractorEdgeRows').innerHTML='<tr><td colspan="6" class="muted">Proposals unavailable: '+esc(e.message)+'</td></tr>'}}
+async function edgeAction(id,action){try{await api('/api/mind/edges/'+encodeURIComponent(id)+'/'+action,{method:'POST',body:{}});toast('Edge '+action+' '+id);loadMind()}catch(e){toast(e.message)}}
+async function promoteCandidate(id,name,force){try{const r=await api('/api/mind/promote',{method:'POST',body:{candidate_id:id,force:!!force}});toast('Promoted to plan '+((r.plan||{}).id||''));if(el('constructPromoteBanner')){el('constructPromoteBanner').style.display='inline-block';el('constructPromoteBanner').textContent='Plan from candidate '+(r.candidate_name||name||id)+'. Review the tasks, then Start Construction.'}await loadMind();openTab('constructor');await loadOrchestrator()}catch(e){toast('Promote failed: '+e.message)}}
+let attractorPoll=null;
+async function runAttractor(dry){try{el('attractorRunStatus').textContent=(dry?'starting dry run…':'starting attractor pass…');const r=await api(dry?'/api/attract/dry-run':'/api/attract/run',{method:'POST',body:{}});toast('Attractor '+(r.status||'started'));if(attractorPoll)clearInterval(attractorPoll);attractorPoll=setInterval(pollAttractor,1000);await pollAttractor()}catch(e){el('attractorRunStatus').textContent='Attractor failed: '+e.message;toast(e.message)}}
+async function pollAttractor(){try{const s=await api('/api/attract/status');const st=s.status||'idle';if(st==='running'){el('attractorRunStatus').textContent='Attractor running…';return}if(attractorPoll){clearInterval(attractorPoll);attractorPoll=null}if(st==='done'){const r=s.report||{};el('attractorRunStatus').textContent=`Done${r.dry_run?' (dry run)':''}: ${r.edges_proposed||0} proposed, ${r.edges_decayed||0} decayed, ${r.newly_proposed||0} proposed candidates, ${r.demoted||0} demoted`;toast('Attractor done');loadMind()}else if(st==='error'){el('attractorRunStatus').textContent='Attractor failed: '+(s.error||'unknown')}else{el('attractorRunStatus').textContent='Attractor idle'}}catch(e){if(attractorPoll){clearInterval(attractorPoll);attractorPoll=null}el('attractorRunStatus').textContent='Attractor status unavailable'}}
 let scoutPoll=null;
 async function runScoutDryRun(){try{el('scoutRunStatus').textContent='starting dry run…';const r=await api('/api/scout/dry-run',{method:'POST',body:{}});toast('Scout dry run '+(r.status||'started'));if(scoutPoll)clearInterval(scoutPoll);scoutPoll=setInterval(pollScout,1000);await pollScout()}catch(e){el('scoutRunStatus').textContent='Scout failed: '+e.message;toast(e.message)}}
 async function pollScout(){try{const s=await api('/api/scout/status');const st=s.status||'idle';if(st==='running'){el('scoutRunStatus').textContent='Scout dry run running…';return}if(scoutPoll){clearInterval(scoutPoll);scoutPoll=null}if(st==='done'){const r=s.report||{};el('scoutRunStatus').textContent=`Done (dry run): +${r.candidates_added||0} candidates, ${r.sheets_written||0} sheets, ${r.build_eligible||0} eligible${r.budget_ended?' · budget='+r.budget_ended:''}`;toast('Scout dry run done');loadMind()}else if(st==='error'){el('scoutRunStatus').textContent='Scout failed: '+(s.error||'unknown')}else{el('scoutRunStatus').textContent='Scout idle'}}catch(e){if(scoutPoll){clearInterval(scoutPoll);scoutPoll=null}el('scoutRunStatus').textContent='Scout status unavailable'}}

@@ -2009,6 +2009,199 @@ pub fn start_constructor_with_options(
     Ok(job)
 }
 
+/// Shared Promote implementation used by the Dashboard API: store a Constructor
+/// plan from a Proposed/eligible Candidate and record meta.promotion without
+/// starting Construction. Returns {ok, candidate_id, plan, dest, promotion}.
+pub fn promote_candidate(
+    root: &Path,
+    candidate_id: &str,
+    dest_arg: Option<&str>,
+    force: bool,
+    now_ms: u128,
+) -> Result<serde_json::Value, String> {
+    use crate::mind::{self, EdgeKind, EdgeStatus, NodeKind, NodeStatus};
+    let paths_cfg = HarnessPaths::new(root);
+    let trusted = crate::config::is_trusted(&paths_cfg.root);
+    let (cfg, _) = paths_cfg.load_config().effective_for_trust(trusted);
+    let mind_dir = harness_home().join("mind");
+    let m = mind::Mind::load_at(&mind_dir).map_err(|e| format!("mind: {e}"))?;
+    let cand = m
+        .get(candidate_id)
+        .or_else(|| m.find_by_key(NodeKind::Candidate, candidate_id))
+        .cloned()
+        .ok_or_else(|| format!("candidate not found: {candidate_id}"))?;
+    if cand.kind != NodeKind::Candidate {
+        return Err(format!("node {} is not a Candidate", cand.id));
+    }
+    let build_eligible = cand.meta.get("build_eligible").and_then(|v| v.as_bool()) == Some(true);
+    let archived = cand.meta.get("archived").and_then(|v| v.as_bool()) == Some(true);
+    if !build_eligible || archived {
+        return Err(format!(
+            "candidate {} is not eligible for promotion ({}); refusing",
+            cand.id,
+            if archived {
+                "archived"
+            } else {
+                "build_eligible is false"
+            }
+        ));
+    }
+    if !(cand.status == NodeStatus::Proposed || (force && cand.status == NodeStatus::Active)) {
+        return Err(format!(
+            "candidate {} is {}; promote requires Proposed (or --force for an eligible Active candidate)",
+            cand.id,
+            cand.status.label()
+        ));
+    }
+    let acfg = &cfg.mind.attractor;
+    let mut addressed: Vec<(f64, mind::Node)> = Vec::new();
+    for e in m.all_edges() {
+        if e.kind != EdgeKind::Addresses || e.status == EdgeStatus::Decayed || e.from != cand.id {
+            continue;
+        }
+        if let Some(g) = m.get(&e.to) {
+            if g.kind == NodeKind::Gap && g.status != NodeStatus::Archived {
+                let eff = mind::effective_demand(g, now_ms, acfg.half_life_days)
+                    * e.confidence.clamp(0.0, 1.0);
+                addressed.push((eff, g.clone()));
+            }
+        }
+    }
+    addressed.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.title.cmp(&b.1.title))
+    });
+    addressed.dedup_by(|a, b| a.1.id == b.1.id);
+    addressed.truncate(5);
+    let gap_ids: Vec<String> = addressed.iter().map(|(_, g)| g.id.clone()).collect();
+    let sheet = m.all_nodes().into_iter().find(|n| {
+        n.kind == NodeKind::Sheet
+            && m.all_edges().iter().any(|e| {
+                e.kind == EdgeKind::BelongsTo
+                    && ((e.from == n.id && e.to == cand.id) || (e.to == n.id && e.from == cand.id))
+            })
+    });
+    let section = |name: &str| -> String {
+        if let Some(s) = sheet {
+            if let Some(pos) = s.body.find(&format!("## {name}")) {
+                let rest = &s.body[pos + name.len() + 3..];
+                return rest
+                    .trim_start_matches('\n')
+                    .split("\n## ")
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+            }
+        }
+        String::new()
+    };
+    let integration = section("Integration");
+    let integration = if integration.is_empty() {
+        cand.meta
+            .get("integration")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string()
+    } else {
+        integration
+    };
+    let cap = |s: &str, n: usize| mind::neutralize_for_prompt(&truncate_chars(s.trim(), n));
+    let name = cap(&cand.title, 120);
+    let url = cap(cand.url.as_deref().unwrap_or("(no url)"), 300);
+    let spdx = cap(cand.license.as_deref().unwrap_or("unknown"), 80);
+    let what = if section("What").trim().is_empty() {
+        "(no sheet)".to_string()
+    } else {
+        cap(&section("What"), 300)
+    };
+    let fit = if section("Fit").trim().is_empty() {
+        "(no sheet)".to_string()
+    } else {
+        cap(&section("Fit"), 400)
+    };
+    let integ = cap(&integration, 80);
+    let mut goal = String::new();
+    goal.push_str(
+        "Build a small, self-contained integration that lets Ultimate Harness meet these needs:\n",
+    );
+    if addressed.is_empty() {
+        goal.push_str("- (no addressed gaps recorded)\n");
+    } else {
+        for (_, g) in addressed.iter().take(5) {
+            goal.push_str(&format!(
+                "- {}: {}\n",
+                cap(&g.title, 200),
+                cap(&g.body, 200)
+            ));
+        }
+    }
+    goal.push_str(&format!(
+        "Proposed solution: {} ({}), license {} (verified from its LICENSE file).\nWhat it is: {}\nHow it fits: {}\nIntegration type: {}\nConstraints (non-negotiable):\n- Use the solution through its published package/registry release, declared in the manifest; do not copy its source files into this project.\n- Keep its license notice: add THIRD_PARTY_NOTICES.md naming the package, version, license and URL.\n- The first task must create a runnable test command. Every listed need must have at least one test that demonstrates it.\n- Produce either an MCP server UH can launch over stdio, or a CLI the harness can call; document the exact launch command in README.md.\n- No network access at runtime unless a need above requires it; say so in README.md if it does.\n",
+        name, url, spdx, what, fit, integ
+    ));
+    let (mut plan, _route) = generate_plan(root, &[], &goal)?;
+    let pull = mind::pull::score_pull(&m, &cand.id, acfg, now_ms)
+        .map(|b| b.total)
+        .unwrap_or(cand.pull);
+    let created_at = utc_now_iso();
+    plan.origin = Some(PlanOrigin {
+        candidate_id: cand.id.clone(),
+        gap_ids: gap_ids.clone(),
+        pull,
+        created_at: created_at.clone(),
+    });
+    plan.require_tests = Some(true);
+    plan.sources = Vec::new();
+    let dest = match dest_arg {
+        Some(raw) if !raw.trim().is_empty() => expand_destination(raw)?,
+        _ => {
+            let slug = slugify(&cand.title);
+            let slug = if slug.is_empty() {
+                cand.id.clone()
+            } else {
+                slug
+            };
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            PathBuf::from(format!(
+                "{}/uh-constructs/tool-{slug}",
+                home.trim_end_matches('/')
+            ))
+        }
+    };
+    let dest_s = dest.to_string_lossy().to_string();
+    let mut state = load_state();
+    state.plan = Some(plan.clone());
+    state.goal = goal.clone();
+    state.conversation.clear();
+    persist_locked(&state);
+    let promo = serde_json::json!({"plan_id": plan.id, "dest": dest_s, "at": created_at, "status": "planned"});
+    mind::with_mind_lock(&mind_dir, |m| {
+        if let Some(mut node) = m.get(&cand.id).cloned() {
+            node.meta.insert("promotion".into(), promo.clone());
+            m.upsert_node(node)?;
+        }
+        Ok(())
+    })?;
+    let run_id = format!("promote-{}", unix_millis());
+    let _ = crate::memory::log_session_start(&paths_cfg, &run_id, "promote", false);
+    let _ = crate::memory::log_event(
+        &paths_cfg,
+        &run_id,
+        serde_json::json!({"type": "promotion_planned", "candidate_id": cand.id, "plan_id": plan.id, "dest": dest_s, "pull": pull, "gap_ids": gap_ids}),
+    );
+    crate::memory::log_session_end(&paths_cfg, &run_id, "planned");
+    Ok(serde_json::json!({
+        "ok": true,
+        "candidate_id": cand.id,
+        "candidate_name": cand.title,
+        "plan": plan,
+        "dest": dest_s,
+        "promotion": promo,
+    }))
+}
+
 #[cfg(test)]
 mod constructor_path_tests {
     use super::*;
