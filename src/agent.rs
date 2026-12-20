@@ -1936,6 +1936,7 @@ mod tests {
                         break;
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return String::new(),
             }
         }
@@ -1952,6 +1953,7 @@ mod tests {
             match stream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
@@ -1992,6 +1994,7 @@ mod tests {
                             }
                             thread::sleep(StdDuration::from_millis(10));
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => return,
                     }
                 }

@@ -73,6 +73,7 @@ fn read_http_request(stream: &mut TcpStream) -> String {
                     break;
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return String::new(),
         }
     }
@@ -89,6 +90,7 @@ fn read_http_request(stream: &mut TcpStream) -> String {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -132,6 +134,7 @@ impl ScriptedServer {
                             }
                             thread::sleep(Duration::from_millis(10));
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => return,
                     }
                 }
@@ -878,28 +881,32 @@ fn scenario_mind_gap_capture(binary: &Path, _ws: &Workspace) -> Vec<CheckResult>
     let _ = ws.run(&["init", "--quiet"], None, &[]);
     let mut checks = Vec::new();
 
-    // User gap recorded twice bumps demand to 2.0 and links to the project.
-    let first = ws.run(&["gap", "need a pdf reader"], None, &[]);
+    // User gap weighs +2.0: first call records 2.0, second identical call bumps to 4.0.
+    let first = ws.run(&["gap", "need a pdf reader", "--json"], None, &[]);
     let second = ws.run(&["gap", "need a pdf reader", "--json"], None, &[]);
     match (first, second) {
         (Ok(a), Ok(b)) => {
-            let parsed: serde_json::Value =
+            let first_json: serde_json::Value =
+                serde_json::from_slice(&a.stdout).unwrap_or(serde_json::Value::Null);
+            let second_json: serde_json::Value =
                 serde_json::from_slice(&b.stdout).unwrap_or(serde_json::Value::Null);
             checks.push(check(
-                "user gap records and bumps demand to 2.0",
+                "user gap records 2.0 then bumps to 4.0",
                 a.status.success()
                     && b.status.success()
-                    && parsed["demand"].as_f64() == Some(2.0)
-                    && parsed["key"].as_str() == Some("user:need-a-pdf-reader"),
+                    && first_json["demand"].as_f64() == Some(2.0)
+                    && second_json["demand"].as_f64() == Some(4.0)
+                    && second_json["occurrences"].as_u64() == Some(2)
+                    && second_json["key"].as_str() == Some("user:need-a-pdf-reader"),
                 format!(
-                    "first={:?} second={:?} json={parsed}",
+                    "first={:?} second={:?} first_json={first_json} second_json={second_json}",
                     a.status.code(),
                     b.status.code()
                 ),
             ));
         }
         (a, b) => checks.push(check(
-            "user gap records and bumps demand to 2.0",
+            "user gap records 2.0 then bumps to 4.0",
             false,
             format!("run failed: {:?} / {:?}", a.err(), b.err()),
         )),
@@ -913,7 +920,7 @@ fn scenario_mind_gap_capture(binary: &Path, _ws: &Workspace) -> Vec<CheckResult>
             let ok = out.status.success()
                 && found
                     .map(|g| {
-                        g["demand"].as_f64() == Some(2.0)
+                        g["demand"].as_f64() == Some(4.0)
                             && g["occurrences"].as_u64() == Some(2)
                             && g["project"]
                                 .as_str()
@@ -922,13 +929,13 @@ fn scenario_mind_gap_capture(binary: &Path, _ws: &Workspace) -> Vec<CheckResult>
                     })
                     .unwrap_or(false);
             checks.push(check(
-                "mind gaps JSON shows demand 2.0 with project link",
+                "mind gaps JSON shows demand 4.0 with project link",
                 ok,
                 String::from_utf8_lossy(&out.stdout).to_string(),
             ));
         }
         Err(e) => checks.push(check(
-            "mind gaps JSON shows demand 2.0 with project link",
+            "mind gaps JSON shows demand 4.0 with project link",
             false,
             e,
         )),

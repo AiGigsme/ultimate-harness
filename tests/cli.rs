@@ -157,6 +157,7 @@ fn read_http_request(stream: &mut TcpStream) -> String {
                     break;
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return String::new(),
         }
     }
@@ -173,6 +174,7 @@ fn read_http_request(stream: &mut TcpStream) -> String {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -210,6 +212,7 @@ fn scripted_server(responses: Vec<String>) -> (String, mpsc::Receiver<String>) {
                         }
                         thread::sleep(Duration::from_millis(10));
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return,
                 }
             }
@@ -276,6 +279,7 @@ fn scripted_raw_server(responses: Vec<(u16, String)>) -> (String, mpsc::Receiver
                         }
                         thread::sleep(Duration::from_millis(10));
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return,
                 }
             }
@@ -1183,7 +1187,7 @@ fn interactive_repl_handles_slash_commands_and_a_prompt() {
         .iter()
         .find(|g| g["key"] == "user:repl-gap-needs-docs")
         .expect("REPL /gap should create user gap");
-    assert_eq!(gap["demand"], 1.0);
+    assert_eq!(gap["demand"], 2.0);
     assert!(gap["project"].as_str().is_some());
     let trace = env.run(&["trace", "latest", "--json"]);
     assert!(trace.status.success());
@@ -2467,6 +2471,7 @@ fn p6_concurrent_campaign_and_capabilities_inventory() {
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return,
             }
         }
@@ -4139,14 +4144,7 @@ fn mind_notes_injected_into_system_prompt_and_logged_once() {
 #[test]
 fn mind_cli_gap_gaps_link_compact_sync_and_read_only() {
     let env = TestEnv::new();
-    // First `uh gap` records demand 1.0, second bumps the same key to 2.0.
-    let out = env.run(&["gap", "need a pdf reader"]);
-    assert!(
-        out.status.success(),
-        "gap failed: {}{}",
-        stdout(&out),
-        stderr(&out)
-    );
+    // First `uh gap` records demand 2.0 (user report weighs +2); second bumps to 4.0.
     let out = env.run(&["gap", "need a pdf reader", "--json"]);
     assert!(
         out.status.success(),
@@ -4154,8 +4152,20 @@ fn mind_cli_gap_gaps_link_compact_sync_and_read_only() {
         stdout(&out),
         stderr(&out)
     );
+    let first_gap: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(first_gap["demand"], 2.0);
+    assert_eq!(first_gap["occurrences"], 1);
+    assert_eq!(first_gap["key"], "user:need-a-pdf-reader");
+    let out = env.run(&["gap", "need a pdf reader", "--json"]);
+    assert!(
+        out.status.success(),
+        "second gap json failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
     let gap_out: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(gap_out["demand"], 2.0);
+    assert_eq!(gap_out["demand"], 4.0);
+    assert_eq!(gap_out["occurrences"], 2);
     assert_eq!(gap_out["key"], "user:need-a-pdf-reader");
 
     // gaps JSON is project-scoped and carries demand + project.
@@ -4170,13 +4180,13 @@ fn mind_cli_gap_gaps_link_compact_sync_and_read_only() {
     let gaps = gaps_json["gaps"].as_array().unwrap();
     assert_eq!(gaps.len(), 1, "expected one project gap: {gaps_json}");
     assert_eq!(gaps[0]["key"], "user:need-a-pdf-reader");
-    assert_eq!(gaps[0]["demand"], 2.0);
+    assert_eq!(gaps[0]["demand"], 4.0);
     assert_eq!(gaps[0]["occurrences"], 2);
     assert!(
         gaps[0]["project"].as_str().is_some(),
         "gap should be linked to a project: {gaps_json}"
     );
-    assert!(gaps[0]["effective_demand"].as_f64().unwrap() > 1.9);
+    assert!(gaps[0]["effective_demand"].as_f64().unwrap() > 3.9);
 
     // stats / list / show / query work and never need workspace init.
     let out = env.run(&["mind", "stats", "--json"]);
@@ -4260,7 +4270,7 @@ fn mind_cli_gap_gaps_link_compact_sync_and_read_only() {
     assert_eq!(compacted["edges"], before_edges);
     let out = env.run(&["mind", "gaps", "--json"]);
     let after_gaps: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(after_gaps["gaps"][0]["demand"], 2.0);
+    assert_eq!(after_gaps["gaps"][0]["demand"], 4.0);
     assert_eq!(after_gaps["gaps"][0]["occurrences"], 2);
 
     // sync populates capability nodes for built-in tools (including mind tools).
@@ -4316,7 +4326,7 @@ fn mind_cli_gap_gaps_link_compact_sync_and_read_only() {
     );
     let out = env.run(&["mind", "gaps", "--json"]);
     let final_gaps: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(final_gaps["gaps"][0]["demand"], 2.0);
+    assert_eq!(final_gaps["gaps"][0]["demand"], 4.0);
     assert_eq!(final_gaps["gaps"].as_array().unwrap().len(), 1);
 }
 
@@ -4433,7 +4443,7 @@ fn mind_dashboard_endpoints_and_readonly_card() {
     assert_eq!(gaps["ok"], true);
     let arr = gaps["gaps"].as_array().unwrap();
     assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["demand"], 2.0);
+    assert_eq!(arr[0]["demand"], 4.0);
     assert!(arr[0]["project"].as_str().is_some());
     let _ = child.kill();
     let _ = child.wait();

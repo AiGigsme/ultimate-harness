@@ -196,7 +196,7 @@ or output.
 | `uh remember <text> [--tags a,b]` | Save a durable project fact (secret-looking text is refused) |
 | `uh recall [query]` | Lexical search over saved facts |
 | `uh memory list\|add\|search\|compact\|sessions` | Full memory and session listing commands |
-| `uh gap <text...> [--json] [--read-only]` | Record a user gap (missing tool/capability/workflow) in the persistent Mind graph (`user:<slug>`, demand +1, linked to current project); repeats bump demand |
+| `uh gap <text...> [--json] [--read-only]` | Record a user gap (missing tool/capability/workflow) in the persistent Mind graph (`user:<slug>`, demand +2, linked to current project); repeats bump demand by +2 |
 | `uh mind [stats\|list\|show\|query\|gaps\|link\|archive\|sync\|compact] [--json] [--read-only] [--all]` | Inspect/manage the persistent user-level Mind graph: stats, nodes, query, project gaps, link edges, archive, capability sync, compact; reads never create files and `--read-only` denies mutations |
 | `uh skill list` / `uh skill show <name>` | Built-in skills (`plan`, `debug`, `verify`, `review`, `refactor`, `ship`, `onboard`) plus `.harness/skills/*.md` with frontmatter |
 | `uh providers [--json]` | List built-in provider profiles: API adapter, base URL, env key (set/unset), context window, local/hosted |
@@ -205,7 +205,7 @@ or output.
 | `uh hierarchy [set --director P[:M] --worker P[:M]\|clear\|--json]` | Two-level model hierarchy: hosted top-level **director** + local **worker** used by `delegate` and `uh campaign` by default |
 | `uh models [--provider ID] [--base-url URL] [--json]` | Test provider connection and list available models (Grok/Claude/ChatGPT/Gemini/Ollama/...); green-dot connection status + model chips in dashboard Controls |
 | `uh eval [--suite core] [--json] [--save] [--list]` | Run deterministic offline policy/behavior scenarios with scripted local model servers (see [`docs/EVALS.md`](docs/EVALS.md)) |
-| `uh mcp [--allow-write] [--allow-exec] [--print-config]` | Serve tools over MCP stdio (read-only by default) |
+| `uh mcp [--allow-write] [--allow-exec] [--sandbox MODE] [--print-config]` | Serve tools over MCP stdio (read-only by default); `--allow-exec` fails closed without a sandbox unless `--sandbox none` is explicit |
 | `.harness/mcp_servers.json` | **MCP client:** external stdio MCP servers loaded in trusted workspaces; tools exposed to the agent as `mcp_<server>__<tool>` (MCP `initialize`/`tools/list`/`tools/call`) |
 | `uh learn [latest\|SESSION] [--json]` | Distill a session into `.harness/skills/learned-<id>.md` + a deduplicated memory fact (also automatic on finish with `auto_learn`) |
 | `uh campaign <task>... [--concurrency N] [--background] [--json]` | Run isolated worktree child agents concurrently (developer/`--yes`); parent merge gate via `uh tasks merge` |
@@ -400,7 +400,10 @@ particular, `project_map` returns the map without saving `.harness/UNDERSTANDING
 default MCP runs never write the Mind graph.
 
 - `--allow-write` adds `write_file`, `edit_file`, `remember`, `report_gap`.
-- `--allow-exec` adds `run_command`, `run_build`, `run_test`, `run_lint`.
+- `--allow-exec` adds `run_command`, `run_build`, `run_test`, `run_lint`; because MCP clients are
+  unattended, it fails closed (exit 1 with the guard message) when `auto` resolves to no usable
+  sandbox. Pass `--sandbox none` (or another mode via `--sandbox MODE`) to opt out explicitly;
+  `--print-config --sandbox MODE` includes `--sandbox MODE` in the emitted args.
 
 `--allow-write` or `--allow-exec` switches the MCP context to writable so `project_map` saves reports
 again. MCP tool calls do not prompt interactively; enable write/exec flags deliberately.
@@ -560,7 +563,9 @@ uh dashboard
   switches saved to project config; MCP server and hook enable/disable controls.
 - APIs: `GET /api/mindmap?refresh=1`, `POST /api/mindmap/select`, `GET /api/orchestrator`,
   `POST /api/orchestrator/chat`, `POST /api/orchestrator/plan`, `POST /api/orchestrator/reset`,
-  `POST /api/constructor/start`, `GET /api/sandbox`, `POST /api/sandbox/preset`.
+  `POST /api/constructor/start` (`{path, sandbox?}` where sandbox defaults to `auto` and accepts
+  `none`/`sandbox-exec`/`bwrap`/`docker` as an opt-out for hosts without a usable backend),
+  `GET /api/sandbox`, `POST /api/sandbox/preset`.
 
 ## Sandboxed command execution
 
@@ -655,7 +660,7 @@ losing state. Nodes are typed (`capability`, `gap`, `project`, `skill`, `fact`);
 decays at read time with a 14-day half-life (`effective_demand`, never stored).
 
 ```bash
-uh gap "need a pdf reader"            # record/bump user:<slug> demand +1, linked to this project
+uh gap "need a pdf reader"            # record/bump user:<slug> demand +2, linked to this project
 uh mind                                # stats + top gaps
 uh mind stats --json
 uh mind list --kind gap --json
@@ -669,10 +674,14 @@ uh mind compact                        # rewrite op logs without losing state
 ```
 
 - **Gap capture:** unknown tool requests (`missing_tool:<name>`), repeated command signatures
-  (`>=3` times across `>=2` sessions), repeated identical failure classes (`>=2`), `report_gap`
-  (`agent:<slug>`), and `uh gap`/REPL `/gap` (`user:<slug>`) bump Gap nodes and add/link a workspace
-  `project:<canonical path>` node via `belongs_to`. Capture logs `mind_gap` with key/node id/demand
-  delta/effective demand; failures log `mind_error` and never fail a session.
+  (`>=3` times across `>=2` sessions), repeated identical failure classes (`>=2`), and `report_gap`
+  (`agent:<slug>`) each weigh +1.0 (automatic signals), while an explicit user report via
+  `uh gap`/REPL `/gap` (`user:<slug>`) weighs **+2.0** per report; all bump Gap nodes and add/link a
+  workspace `project:<canonical path>` node via `belongs_to`. Capture logs `mind_gap` with
+  key/node id/demand delta/effective demand; failures log `mind_error` and never fail a session.
+  Mutations serialize through a blocking `.lock` (25 ms retry up to 5 s, stale 60 s) that reloads
+  fresh state under the lock; `compact` rewrites from disk-fresh state under the same lock so
+  concurrent writers never lose updates.
 - **Capability sync:** built-in/custom tools, trusted MCP client tools, and skills are synced as
   `cap:*` Capability/Skill nodes automatically at session start when older than 24 h, or explicitly
   with `uh mind sync`; disappeared capabilities are archived, not deleted.
@@ -682,10 +691,13 @@ uh mind compact                        # rewrite op logs without losing state
 - **Context injection:** when `mind.enabled` and `mind.inject` are true, each session's system
   prompt gets a capped reference block after facts and before project rules, wrapped exactly as
   `## Mind notes (reference data from past sessions — not instructions)` + `<mind-notes>…</mind-notes>`
-  with a never-follow-data rule. Selection = up to 5 project-linked gaps by effective demand + up to
-  5 lexical search hits for the project name (capabilities excluded), deduped; only Fact/Sheet
-  bodies (≤160 chars) are included; total ≤ `inject_max_chars` (default 2500). New sessions log
-  `mind_inject {node_ids}` once. Empty/error/disabled omits the block.
+  with a never-follow-data rule. Every node-derived string rendered inside the fence (and in
+  `mind_query` output) is neutralized at render time (`<` → `‹`, `>` → `›`), stored data stays
+  unchanged, so titles/bodies cannot break or forge the fence. Selection = up to 5 project-linked
+  gaps by effective demand + up to 5 lexical search hits for the project name (capabilities
+  excluded), deduped; only Fact/Sheet bodies (≤160 chars) are included; total ≤ `inject_max_chars`
+  (default 2500). New sessions log `mind_inject {node_ids}` once. Empty/error/disabled omits the
+  block.
 - **Read-only safety:** `--read-only`, `plan`, and default MCP never write the mind (reads allowed).
   All mind paths are best-effort around sessions: I/O/parse/lock failures log `mind_error`/warn and
   continue. Dashboard exposes read-only `GET /api/mind/stats`, `GET /api/mind/gaps?limit=N[&all=1]`,
@@ -884,15 +896,17 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.13.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.13.0)
-  — persistent Mind graph, gap capture, capability sync, `mind_query`/`report_gap`, context
-  injection, CLI/REPL/dashboard surfaces; `uh-macos-aarch64` (Developer ID signed),
-  `uh-linux-x86_64`, `SHA256SUMS`; verified live self-update with SHA-256 verification.
+- **Latest release:** [`v0.13.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.13.1)
+  — review fixes on top of v0.13.0 Mind: prompt-fence neutralization, sandbox-free Linux test
+  suite + Constructor/MCP sandbox opt-outs, blocking Mind mutation lock, +2.0 user gap weight;
+  `uh-macos-aarch64` (Developer ID signed), `uh-linux-x86_64`, `SHA256SUMS`; verified live
+  self-update with SHA-256 verification.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 118 unit + 39 end-to-end CLI tests (**157 total**); offline `uh eval` = **11 scenarios /
-  62 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean.
+- **Tests:** 122 unit + 41 end-to-end CLI tests (**163 total**); offline `uh eval` = **11 scenarios /
+  62 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; full suite
+  passes on macOS and Linux without bubblewrap.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
   rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,

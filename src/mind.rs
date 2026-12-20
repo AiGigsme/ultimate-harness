@@ -2826,12 +2826,13 @@ mod concurrency_tests {
         let dir = home.path().join("mind");
         let ws = tempfile::tempdir().unwrap();
         let root = ws.path().canonicalize().unwrap();
-        let writer_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
-            let done = std::sync::Arc::clone(&writer_done);
+            let barrier = &barrier;
             let dir = &dir;
             let root = &root;
             scope.spawn(move || {
+                barrier.wait();
                 for i in 0..100 {
                     let session = format!("w{i}");
                     record_gap_at(
@@ -2848,16 +2849,19 @@ mod concurrency_tests {
                     )
                     .unwrap();
                 }
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
             });
-            while !writer_done.load(std::sync::atomic::Ordering::SeqCst) {
+            barrier.wait();
+            // Bounded compaction loop overlapping the writer; yielding avoids
+            // starving the writer while still exercising lock contention.
+            for _ in 0..50 {
                 let mut mind = Mind::load_at(dir).unwrap();
                 mind.compact().unwrap();
+                std::thread::yield_now();
             }
-            // One final compact after the writer finishes.
-            let mut mind = Mind::load_at(dir).unwrap();
-            mind.compact().unwrap();
         });
+        // One final compact after the writer finishes.
+        let mut mind = Mind::load_at(&dir).unwrap();
+        mind.compact().unwrap();
         let mind = Mind::load_at(&dir).unwrap();
         let node = mind
             .find_by_key(NodeKind::Gap, "agent:compact-race")

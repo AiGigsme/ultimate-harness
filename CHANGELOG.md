@@ -1,5 +1,67 @@
 # Changelog
 
+## v0.13.1 — 2026-12-19 (Review fixes: prompt fence, sandbox-free test suite, MCP exec guard, Mind mutation lock, user gap weight)
+
+- **R-1 — Mind notes fence neutralization (`src/mind.rs`, `src/tools.rs`):** added
+  `neutralize_for_prompt` replacing `<` → `‹` (U+2039) and `>` → `›` (U+203A) at model-facing render
+  time only; stored node data is unchanged. Applied to every node-derived string in the
+  `<mind-notes>` block (kind/status labels, title, id, body) and to `mind_query` output (query,
+  kind/status/title/id/key/body). `MIND_NOTES_RULE` no longer contains literal fence tags, so a
+  rendered block has exactly one opening `<mind-notes>` and one closing `</mind-notes>` with the
+  closing tag as the last line. Tests:
+  `mind::fence_tests::notes_block_neutralizes_fence_breakouts_and_preserves_stored_data` and
+  `tools::mind_query_fence_tests::mind_query_neutralizes_angle_brackets_in_node_text`.
+- **R-2 — test suite independent of installed sandbox backend; Constructor sandbox opt-out;
+  debug-only forced-no-sandbox hook (`src/sandbox.rs`, `src/orchestrator.rs`, `src/dashboard.rs`,
+  `tests/cli.rs`):** `ResolvedSandbox::resolve` honors `HARNESS_TEST_FORCE_NO_SANDBOX=1` to force
+  `auto → none` only under `cfg(debug_assertions)` (release builds never read it). Constructor start
+  accepts an explicit `sandbox` mode (default `auto`) on `POST /api/constructor/start` (string or
+  `{mode}`), passes it through `ResolvedSandbox::resolve` + the unattended guard before route/dest
+  work, propagates it to constructor campaign options and worktree verification, and exposes a
+  sandbox selector in the Constructor UI. Tests that exercise orchestration/MCP/campaigns/dashboard/
+  hierarchy now set trusted config `"sandbox":{"mode":"none"}` or pass `--sandbox none` / Constructor
+  `sandbox: "none"`; sandbox-specific p4 network and p12 sandbox/preset assertions skip with a
+  printed note via shared `native_sandbox_usable()` when no backend is usable. New
+  `unsandboxed_auto_guard_end_to_end` forces auto→none and asserts developer status/profile/launch
+  show `approval=ask` + downgrade warning, campaign fails with the guard message, Constructor API
+  returns 400 with the guard message without creating a destination, and `--sandbox none` lets
+  launch write, campaign start, and Constructor start proceed. The v0.12.1 guard is unchanged.
+- **R-3 — MCP `--allow-exec` fails closed without a sandbox; explicit `--sandbox` (`src/mcp.rs`,
+  `src/cli.rs`, `tests/cli.rs`):** `mcp::run_stdio` takes an optional sandbox mode override; when
+  `allow_exec` is set it applies `tools::unattended_unsandboxed_error(requested, resolved)` and
+  prints the guard error to stderr + exits 1. `--allow-write` alone remains allowed. `uh mcp` adds
+  `--sandbox MODE` (validated with `SandboxMode::parse`), passed through to resolution; `--print-config`
+  includes `["--sandbox", MODE]` when explicitly given. Test:
+  `mcp_allow_exec_guard_requires_explicit_sandbox` covers `--allow-exec` exit 1 with guard message,
+  `--allow-exec --sandbox none` starts, `--allow-write` starts, and print-config args. Existing
+  `--allow-write --allow-exec` stdio test passes `--sandbox none` so it works on Linux without bwrap.
+- **R-4 — Mind mutation lock (`src/mind.rs`, `src/cli.rs`):** `acquire_lock` now blocks for mutations
+  retrying every 25 ms up to 5 s (stale lock still clears at 60 s); added `with_mind_lock` which
+  ensures the dir, acquires `.lock`, reloads the Mind from disk under the lock, runs the mutation
+  closure, then releases. Routed `record_gap*`, `observe_command*`, `observe_failure*` (counters +
+  gap under the same lock), `sync_capabilities*`, `compact` (reloads and rewrites from disk-fresh
+  state under the lock), CLI `mind link`/`mind archive` (resolve + mutate under lock), and
+  `report_gap`/`uh gap`/REPL `/gap` through `record_gap_at`. Tests:
+  `mind::concurrency_tests::concurrent_record_gap_loses_no_updates` (8 threads × 25 calls → demand
+  200.0, occurrences 200, one project node) and
+  `mind::concurrency_tests::compact_concurrent_with_writer_loses_no_writes` (writer thread + repeating
+  compacts → demand 100.0, occurrences 100).
+- **R-5 — user-reported gap weight +2.0 (`src/cli.rs`, `src/eval.rs`, `tests/cli.rs`, docs):**
+  `uh gap` and REPL `/gap` (`Origin::User`, `user:<slug>`) now record `demand: 2.0` per report
+  (first call 2.0, second identical call 4.0); automatic/agent signals keep +1.0. Updated CLI,
+  dashboard, REPL, and eval tests; README/ARCHITECTURE trigger wording updated. Also stabilized
+  the test harness for parallel Linux runs: scripted HTTP helpers (`tests/cli.rs`, `src/agent.rs`,
+  `src/eval.rs`) retry `EINTR` on accept/read instead of dropping the listener, and the concurrent
+  compact test uses a bounded yielding loop instead of an unbounded spin (R-4 coverage unchanged).
+- **Reserved scaffold unchanged:** no functions/stubs/TODO bodies/CLI commands/behavior for scout,
+  pull scoring, edge proposal, promotion, or probation; `grep -rn "fn .*scout\|fn .*pull\|fn .*promot" src/`
+  remains empty.
+- Runtime dependencies unchanged (`serde`, `serde_json`, `sha2`; `tempfile` dev-only). Verification:
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, **122 unit + 41 CLI = 163 tests**
+  (`cargo test --locked`), release build, `uh eval --json` **11/11 scenarios, 62/62 checks**
+  (`ok: true`, version `0.13.1`), including a Linux `rust:latest` container run without bubblewrap
+  and with the forced-no-sandbox debug hook.
+
 ## v0.13.0 — 2026-12-19 (Mind: persistent cross-project Mind graph, gap capture, capability sync, tools, context injection, CLI/REPL/status/doctor/dashboard)
 
 - **mind-1 — persistent user-level Mind store (`src/mind.rs`):** append-only JSONL op logs

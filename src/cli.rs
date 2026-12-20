@@ -1360,12 +1360,12 @@ fn handle_slash(session: &mut AgentSession, line: &str) -> ReplAction {
                                 "type": mind::events::MIND_GAP,
                                 "key": node.key,
                                 "node_id": node.id,
-                                "demand_delta": 1.0,
+                                "demand_delta": 2.0,
                                 "effective_demand": eff,
                             }),
                         );
                         ui::ok(&format!(
-                            "Recorded gap `{}` ({}) — demand +1 (effective {:.2}).",
+                            "Recorded gap `{}` ({}) — demand +2 (effective {:.2}).",
                             node.title, node.id, eff
                         ));
                     }
@@ -2720,7 +2720,7 @@ fn record_gap_text(
         key: format!("user:{slug}"),
         title: title.clone(),
         body: format!("Reported via uh gap: {title}"),
-        demand: 1.0,
+        demand: 2.0,
         origin: mind::Origin::User,
     };
     let node = mind::record_gap(signal, root, session)?;
@@ -2777,7 +2777,7 @@ fn cmd_gap(args: &[String]) -> i32 {
                 );
             } else {
                 ui::ok(&format!(
-                    "Recorded gap `{}` ({}) — demand +1 (effective {:.2}).",
+                    "Recorded gap `{}` ({}) — demand +2 (effective {:.2}).",
                     node.title, node.id, eff
                 ));
             }

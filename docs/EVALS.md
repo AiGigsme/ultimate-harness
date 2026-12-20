@@ -26,7 +26,7 @@ uh eval --suite core          # suite selection (core is the default/current sui
 | `compaction-on-resume` | Over-budget context on resume drops the old long turn from the outgoing request and logs a `compaction` event |
 | `tool-budget-final` | `--max-steps 1` with a tool call triggers a no-tools final-answer request with a budget note and returns the forced final answer |
 | `repair-play` | A failing command check triggers an agent step (`when_failed`), the agent writes the file, verification passes, and the play report shows `check=fail → fix=pass` with overall success |
-| `mind-gap-capture` | `uh gap` twice bumps the same user gap to demand 2.0 and links it to the workspace project; an unknown tool request in a scripted session logs `mind_gap {key: missing_tool:pdf_reader, demand_delta: 1.0}` and persists the gap with origin `agent` |
+| `mind-gap-capture` | `uh gap` records user gap demand 2.0 and a second identical call bumps it to 4.0, linked to the workspace project; an unknown tool request in a scripted session logs `mind_gap {key: missing_tool:pdf_reader, demand_delta: 1.0}` and persists the gap with origin `agent` |
 | `mind-readonly` | A `--read-only` scripted session calling `report_gap` (denied) creates no mind directory; `uh mind stats --read-only` still reads (0 nodes); `uh gap/sync/compact --read-only` fail with a read-only message and write nothing |
 
 ## JSON report schema
