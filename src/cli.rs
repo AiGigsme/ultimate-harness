@@ -2956,7 +2956,7 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                 Ok(m) => match resolve_mind_node(&m, target) {
                     Ok(node) => {
                         let neighbors: Vec<Value> = m
-                            .neighbors(&node.id)
+                            .neighbors_ranked(&node.id, usize::MAX)
                             .into_iter()
                             .map(|(e, n)| json!({"edge": e, "node": n}))
                             .collect();
@@ -2994,7 +2994,7 @@ OPTIONS: --json, --read-only, --workspace PATH, --kind K, --limit N, --confidenc
                                 ui::key_value("edges", "(none)");
                             } else {
                                 ui::key_value("edges", "");
-                                for (e, n) in m.neighbors(&node.id) {
+                                for (e, n) in m.neighbors_ranked(&node.id, 3) {
                                     println!(
                                         "    - {} → [{}:{}] {} ({})",
                                         e.kind.label(),

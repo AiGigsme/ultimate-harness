@@ -722,6 +722,20 @@ impl Mind {
         out
     }
 
+    /// Neighbors of `id` ordered by edge confidence descending (ties by node
+    /// id), optionally capped to `limit`.
+    pub fn neighbors_ranked(&self, id: &str, limit: usize) -> Vec<(&Edge, &Node)> {
+        let mut out = self.neighbors(id);
+        out.sort_by(|a, b| {
+            b.0.confidence
+                .partial_cmp(&a.0.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
+        out.truncate(limit);
+        out
+    }
+
     pub fn archive(&mut self, id: &str) -> Result<(), String> {
         let mut node = self
             .nodes

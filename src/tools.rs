@@ -1691,6 +1691,15 @@ fn handle_mind_query_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
                 crate::mind::neutralize_for_prompt(&truncate_chars(&body, 240))
             ));
         }
+        for (edge, other) in mind.neighbors_ranked(&n.id, 3) {
+            out.push_str(&format!(
+                "  └─ {} → [{}] {} ({})\n",
+                crate::mind::neutralize_for_prompt(edge.kind.label()),
+                crate::mind::neutralize_for_prompt(other.kind.label()),
+                crate::mind::neutralize_for_prompt(other.title.trim()),
+                crate::mind::neutralize_for_prompt(&other.id),
+            ));
+        }
     }
     ToolResult::ok(cap_chars(&out, MIND_QUERY_MAX_CHARS))
 }
@@ -2509,5 +2518,100 @@ mod mind_query_fence_tests {
             .unwrap();
         assert!(node.title.contains("</mind-notes>"));
         assert!(node.body.contains("<mind-notes>"));
+    }
+}
+
+#[cfg(test)]
+mod mind_query_neighbor_tests {
+    use super::*;
+    use crate::init;
+
+    fn sample(kind: crate::mind::NodeKind, key: &str, title: &str) -> crate::mind::Node {
+        let now = crate::util::utc_now_iso();
+        crate::mind::Node {
+            id: String::new(),
+            kind,
+            key: Some(key.into()),
+            title: title.into(),
+            body: String::new(),
+            tags: vec![],
+            source: crate::mind::Source::default(),
+            status: crate::mind::NodeStatus::Active,
+            demand: 0.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: now.clone(),
+            updated: now.clone(),
+            last_reinforced: now,
+        }
+    }
+
+    #[test]
+    fn mind_query_lists_addresses_neighbors_both_directions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        let ctx = ToolContext {
+            paths,
+            approval: ApprovalMode::ReadOnly,
+            trusted: false,
+            session_id: "mind-query-neighbors".into(),
+            sandbox: ResolvedSandbox::unsandboxed(),
+        };
+        let dir = tmp.path().join("mind");
+        let (gap, candidate) = {
+            let mut mind = crate::mind::Mind::load_at(&dir).unwrap();
+            let gap = mind
+                .upsert_node(sample(
+                    crate::mind::NodeKind::Gap,
+                    "missing_tool:fetch_pdf",
+                    "Missing tool: fetch_pdf",
+                ))
+                .unwrap();
+            let candidate = mind
+                .upsert_node(sample(
+                    crate::mind::NodeKind::Candidate,
+                    "candidate:https://example.test/fetch-pdf",
+                    "PDF fetch candidate",
+                ))
+                .unwrap();
+            let edge = crate::mind::Edge {
+                id: String::new(),
+                from: candidate.id.clone(),
+                to: gap.id.clone(),
+                kind: crate::mind::EdgeKind::Addresses,
+                confidence: 0.8,
+                origin: crate::mind::EdgeOrigin::Observed,
+                status: crate::mind::EdgeStatus::Confirmed,
+                created: String::new(),
+                last_reinforced: String::new(),
+            };
+            mind.upsert_edge(edge).unwrap();
+            (gap, candidate)
+        };
+        let r = handle_mind_query_in(&ctx, &json!({"query": "PDF fetch"}), &dir);
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content.contains(&format!(
+                "└─ addresses → [gap] Missing tool: fetch_pdf ({})",
+                gap.id
+            )),
+            "candidate hit missing gap neighbor: {}",
+            r.content
+        );
+        let r = handle_mind_query_in(&ctx, &json!({"query": "Missing tool fetch_pdf"}), &dir);
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content.contains(&format!(
+                "└─ addresses → [candidate] PDF fetch candidate ({})",
+                candidate.id
+            )),
+            "gap hit missing candidate neighbor: {}",
+            r.content
+        );
     }
 }
