@@ -24,6 +24,27 @@ use crate::util::{harness_home, unix_millis, utc_now_iso, write_atomic};
 
 pub const LOG_CAP_BYTES: usize = 2 * 1024 * 1024;
 
+/// Neutralize git's repo-config-driven code execution (core.fsmonitor, hooks,
+/// diff.external, pager, upload-pack hooks) for every bench item and
+/// Constructor verify-chain step. Command-line config overrides repo config.
+pub const HARDENED_GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_COUNT", "5"),
+    ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+    ("GIT_CONFIG_VALUE_0", "false"),
+    ("GIT_CONFIG_KEY_1", "core.hooksPath"),
+    ("GIT_CONFIG_VALUE_1", "/dev/null"),
+    ("GIT_CONFIG_KEY_2", "diff.external"),
+    ("GIT_CONFIG_VALUE_2", ""),
+    ("GIT_CONFIG_KEY_3", "core.pager"),
+    ("GIT_CONFIG_VALUE_3", "cat"),
+    ("GIT_CONFIG_KEY_4", "uploadpack.packObjectsHook"),
+    ("GIT_CONFIG_VALUE_4", ""),
+    ("GIT_PAGER", "cat"),
+    ("PAGER", "cat"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+
 type ChunkCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// Explicit approval classes per item id. Nothing runs unless the item's
@@ -992,7 +1013,7 @@ fn run_one_item(
                     item.timeout_secs,
                     false,
                     None,
-                    &[],
+                    HARDENED_GIT_ENV,
                     &sandbox,
                     Some(Arc::clone(&cb)),
                     Some(Arc::clone(stop_flag)),
