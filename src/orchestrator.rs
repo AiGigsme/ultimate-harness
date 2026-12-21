@@ -1878,6 +1878,61 @@ pub fn validate_sources(
     validate_sources_with_home(sources, dest, harness_home, user_home.as_deref())
 }
 
+/// The PC Mind Map targets the plan was designed from, as read-only sources.
+/// Each is validated on its own and skipped if unusable (e.g. it contains the
+/// destination), so a bad target never blocks the build.
+fn sources_from_targets(plan: &Plan, dest: &Path, harness_home: &Path) -> Vec<ConstructorSource> {
+    let mut out: Vec<ConstructorSource> = Vec::new();
+    let user_home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from);
+    for t in &plan.targets {
+        let p = Path::new(t.trim());
+        if !p.is_dir() {
+            continue;
+        }
+        let base: String = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let base = base.trim_matches('.').to_string();
+        if base.is_empty() {
+            continue;
+        }
+        let mut name = base.clone();
+        let mut n = 2;
+        while out.iter().any(|s| s.name == name) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        let cand = ConstructorSource {
+            path: t.trim().to_string(),
+            name,
+        };
+        if validate_sources_with_home(
+            std::slice::from_ref(&cand),
+            dest,
+            harness_home,
+            user_home.as_deref(),
+        )
+        .is_ok()
+        {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 pub fn validate_sources_with_home(
     sources: &[ConstructorSource],
     dest: &Path,
@@ -2124,7 +2179,19 @@ pub fn resume_constructor_job_sync(
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from);
-    let sources = validate_sources_with_home(&job.sources, &dest, &home, user_home.as_deref())?;
+    let job_sources = if job.sources.is_empty() {
+        let auto = sources_from_targets(&plan, &dest, &home);
+        if !auto.is_empty() {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(j) = st.constructor.as_mut() {
+                j.sources = auto.clone();
+            }
+        }
+        auto
+    } else {
+        job.sources.clone()
+    };
+    let sources = validate_sources_with_home(&job_sources, &dest, &home, user_home.as_deref())?;
     // Refuse to resume on a red base, surfacing X-2's base_failing message.
     let baseline_for_gate = baseline_job_counts(&plan, &resume_indices);
     // If task 1 never merged (e.g. job stopped needs_tests because project setup
@@ -3295,7 +3362,13 @@ pub fn start_constructor_with_options(
     let route = resolve_route(root, Some("worker"), &["director"])?;
     let director = resolve_route(root, Some("director"), &[]).ok();
     let dest = expand_destination(destination)?;
-    let validated_sources = validate_sources(&opts.sources, &dest, &harness_home())?;
+    // No folders given: use the Mind Map targets the plan was designed from.
+    let requested_sources = if opts.sources.is_empty() {
+        sources_from_targets(&plan, &dest, &harness_home())
+    } else {
+        opts.sources.clone()
+    };
+    let validated_sources = validate_sources(&requested_sources, &dest, &harness_home())?;
     let source_job: Vec<ConstructorSource> = validated_sources
         .iter()
         .map(|s| ConstructorSource {
@@ -4213,6 +4286,30 @@ mod constructor_path_tests {
         .unwrap();
         let cmd = detect_install_command(tmp4.path(), false).unwrap();
         assert!(cmd.contains("python3 -m venv .venv"), "{cmd}");
+    }
+
+    #[test]
+    fn plan_targets_become_sources_and_bad_ones_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c0fi = tmp.path().join("c0fi");
+        let other = tmp.path().join("My App");
+        fs::create_dir_all(&c0fi).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let dest = tmp.path().join("out/uh-c0fi-tools");
+        let home = tmp.path().join("hhome");
+        let plan = Plan {
+            targets: vec![
+                c0fi.to_string_lossy().to_string(),
+                other.to_string_lossy().to_string(),
+                tmp.path().join("missing").to_string_lossy().to_string(),
+                // Contains the destination: unusable, must be skipped, not fatal.
+                tmp.path().to_string_lossy().to_string(),
+            ],
+            ..Default::default()
+        };
+        let got = sources_from_targets(&plan, &dest, &home);
+        let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["c0fi", "My-App"], "{got:?}");
     }
 
     #[test]

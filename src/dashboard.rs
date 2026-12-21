@@ -3013,7 +3013,7 @@ if(TOKEN){history.replaceState(null,'',location.pathname);}
 const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['bench','Workbench'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
-async function restartUh(){if(!confirm('Restart UH on the installed binary? Running Workbench runs are cut off.'))return;const b=el('restartBtn');b.disabled=true;b.textContent='Restarting…';try{await api('/api/restart',{method:'POST'})}catch(e){toast('Restart refused: '+e.message);b.disabled=false;b.textContent='Restart UH';return}const t0=Date.now();await new Promise(r=>setTimeout(r,1200));while(Date.now()-t0<60000){try{const o=await api('/api/overview');toast('UH restarted · v'+o.version+' — reloading page');setTimeout(()=>location.reload(),600);return}catch(_){await new Promise(r=>setTimeout(r,700))}}b.disabled=false;b.textContent='Restart UH';toast('UH did not come back within 60s — check the terminal')}
+async function restartUh(){if(!confirm('Restart UH on the installed binary? Running Workbench runs are cut off.'))return;const b=el('restartBtn');b.disabled=true;b.textContent='Restarting…';try{await api('/api/restart',{method:'POST'})}catch(e){toast('Restart refused: '+e.message);b.disabled=false;b.textContent='Restart UH';return}const t0=Date.now();await new Promise(r=>setTimeout(r,1200));while(Date.now()-t0<60000){try{const o=await api('/api/overview');toast('UH restarted · v'+o.version+' — reloading page');setTimeout(()=>{location.href=location.pathname+'?token='+encodeURIComponent(TOKEN)+location.hash},600);return}catch(_){await new Promise(r=>setTimeout(r,700))}}b.disabled=false;b.textContent='Restart UH';toast('UH did not come back within 60s — check the terminal')}
 async function api(path,opt){opt=opt||{};const h=Object.assign({'X-UH-Token':TOKEN},opt.headers||{});if(opt.body&&typeof opt.body!=='string'){opt.body=JSON.stringify(opt.body);h['Content-Type']='application/json'}const r=await fetch(path,{method:opt.method||'GET',headers:h,body:opt.body});if(!r.ok){let e='HTTP '+r.status;try{const j=await r.json();e=j.error||e}catch(_){}throw new Error(e)}return r.json()}
 function el(id){return document.getElementById(id)}
 function kv(k,v,cls){return `<div class="kv"><span>${k}</span><span class="${cls||''}">${v}</span></div>`}
@@ -3250,7 +3250,7 @@ function renderOrchState(d){
   if((!job||job.status!=='running')&&orchPollId){clearInterval(orchPollId);orchPollId=null}
 }
 async function loadOrchestrator(silent){
-  try{const d=await api('/api/orchestrator');orchData=d;routeProbes={};renderOrchState(d);if(silent!==true&&document.getElementById('sandbox').classList.contains('on'))loadSandbox();}
+  try{const d=await api('/api/orchestrator');orchData=d;routeProbes={};renderOrchState(d);renderConstructSources();if(silent!==true&&document.getElementById('sandbox').classList.contains('on'))loadSandbox();}
   catch(e){if(silent!==true)toast('Orchestrator: '+e.message)}
 }
 async function sendOrchChat(){
@@ -3278,7 +3278,7 @@ function resetConstructPath(){if(orchData&&orchData.suggested_destination)el('co
 let constructSourceList=[];
 function renderConstructSources(){
   const box=el('constructSourceList');if(!box)return;
-  if(!constructSourceList.length){box.innerHTML='<span class="muted">No source folders added.</span>';return}
+  if(!constructSourceList.length){const plan=orchData&&orchData.state&&orchData.state.plan;const job=orchData&&orchData.state&&orchData.state.constructor;const auto=(job&&job.sources&&job.sources.length?job.sources.map(s=>({name:s.as||s.name,path:s.path})):(plan&&plan.targets||[]).map(t=>({name:(t.split('/').filter(Boolean).pop()||t),path:t})));box.innerHTML=auto.length?auto.map(s=>`<span class="badge">.harness/sources/${esc(s.name)} ← <code class="path">${esc(s.path)}</code> <span class="muted">(automatic, from the Mind Map selection)</span></span>`).join('')+'<div class="muted">Used automatically. Add folders here only to override.</div>':'<span class="muted">No source folders — select projects on the PC Mind Map before designing the plan, or add one here.</span>';return}
   box.innerHTML=constructSourceList.map((s,i)=>`<span class="badge">.harness/sources/${esc(s.name)} ← <code class="path">${esc(s.path)}</code> <a href="#" onclick="removeConstructSource(${i});return false">✕</a></span>`).join('');
 }
 function addConstructSource(){
