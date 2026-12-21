@@ -1486,6 +1486,14 @@ fn record_verify_run(state: &Arc<Mutex<ControlState>>, run_id: &str) {
     }
 }
 
+const PY_REQUIREMENT_FILES: &[&str] = &[
+    "requirements.txt",
+    "requirements-dev.txt",
+    "dev-requirements.txt",
+    "requirements-test.txt",
+    "test-requirements.txt",
+];
+
 /// Detect the single dependency install command from project manifests.
 pub fn detect_install_command(root: &Path, install_scripts: bool) -> Option<String> {
     let ignore = if install_scripts {
@@ -1508,20 +1516,29 @@ pub fn detect_install_command(root: &Path, install_scripts: bool) -> Option<Stri
     if root.join("Cargo.toml").is_file() {
         return Some("cargo fetch".to_string());
     }
-    if root.join("requirements.txt").is_file() {
+    // Python: one venv, every requirements file, plus pytest so the usual
+    // verify step (`python3 -m pytest`, `.venv/bin` first on PATH) can run.
+    let req_files: Vec<&str> = PY_REQUIREMENT_FILES
+        .iter()
+        .copied()
+        .filter(|f| root.join(f).is_file())
+        .collect();
+    let py_project = !req_files.is_empty()
+        || root.join("pyproject.toml").is_file()
+        || root.join("setup.py").is_file()
+        || root.join("conftest.py").is_file()
+        || root.join("tests/conftest.py").is_file()
+        || root.join("pytest.ini").is_file();
+    if py_project {
         let pip_args = if install_scripts {
             String::new()
         } else {
             " --only-binary=:all:".to_string()
         };
+        let reqs: String = req_files.iter().map(|f| format!(" -r {f}")).collect();
         return Some(format!(
-            "if [ ! -x .venv/bin/pip ]; then python3 -m venv .venv; fi && .venv/bin/pip install{pip_args} -r requirements.txt"
+            "if [ ! -x .venv/bin/pip ]; then python3 -m venv .venv; fi && .venv/bin/pip install{pip_args}{reqs} pytest"
         ));
-    }
-    if root.join("pyproject.toml").is_file() {
-        return Some(
-            "if [ ! -x .venv/bin/python ]; then python3 -m venv .venv; else true; fi".to_string(),
-        );
     }
     None
 }
@@ -1532,9 +1549,12 @@ fn manifest_snapshot(root: &Path) -> std::collections::BTreeMap<String, Option<V
         "package.json",
         "pnpm-lock.yaml",
         "Cargo.toml",
-        "requirements.txt",
         "pyproject.toml",
-    ] {
+        "setup.py",
+    ]
+    .iter()
+    .chain(PY_REQUIREMENT_FILES.iter())
+    {
         out.insert(name.to_string(), fs::read(root.join(name)).ok());
     }
     out
@@ -4006,6 +4026,26 @@ mod constructor_path_tests {
         let exclude = fs::read_to_string(dest.join(".git/info/exclude")).unwrap();
         assert!(exclude.lines().any(|l| l == ".venv"), "{exclude}");
         assert!(exclude.lines().any(|l| l == "node_modules"), "{exclude}");
+    }
+
+    #[test]
+    fn python_install_covers_dev_requirements_and_pytest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let before = manifest_snapshot(root);
+        fs::write(root.join("requirements-dev.txt"), "pytest\n").unwrap();
+        assert_ne!(before, manifest_snapshot(root));
+        let cmd = detect_install_command(root, false).unwrap();
+        assert!(cmd.contains("-r requirements-dev.txt"), "{cmd}");
+        assert!(cmd.ends_with(" pytest"), "{cmd}");
+        let tmp2 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp2.path().join("tests")).unwrap();
+        fs::write(tmp2.path().join("tests/conftest.py"), "").unwrap();
+        let cmd = detect_install_command(tmp2.path(), false).unwrap();
+        assert!(
+            cmd.contains(".venv/bin/pip install --only-binary=:all: pytest"),
+            "{cmd}"
+        );
     }
 
     #[test]
