@@ -2777,6 +2777,52 @@ fn run_constructor_job(
                                 ),
                             );
                             last_feedback = Some(feedback);
+                            // Worker twice found nothing to change. If the project
+                            // already passes this task's checks (the full plan
+                            // checks on the final task), the work is done.
+                            // Analyze/docs tasks produce a file tests can't
+                            // prove, so they still need changes.
+                            let satisfied = if attempts >= max_attempts
+                                && !matches!(kind.as_str(), "analyze" | "docs")
+                            {
+                                let gate_final = i + 1 >= plan.tasks.len();
+                                let outcome = verify_base_cached(
+                                    &harness_home(),
+                                    &dest,
+                                    sandbox_mode,
+                                    &job_id,
+                                    &plan,
+                                    project_verify.as_deref(),
+                                    &root_cfg.bench,
+                                    gate_final,
+                                    &mut base_cache,
+                                );
+                                if let Some(rid) = verify_outcome_run_id(&outcome) {
+                                    record_verify_run(&state, rid);
+                                }
+                                match outcome {
+                                    VerifyOutcome::Passed { cmd, .. } => Some(cmd),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(cmd) = satisfied {
+                                log_job(
+                                    &state,
+                                    format!(
+                                        "Task {}/{} already satisfied: no changes needed and the project passes `{cmd}`",
+                                        i + 1,
+                                        total
+                                    ),
+                                );
+                                final_status = "done".to_string();
+                                final_note = format!(
+                                    "already satisfied — worker found nothing to change and the project passes `{cmd}`. {summary}"
+                                );
+                                verified += 1;
+                                break;
+                            }
                             if attempts >= max_attempts {
                                 final_status = "no_changes".to_string();
                                 final_note = format!(
