@@ -195,6 +195,55 @@ pub fn load_state() -> ControlState {
         .unwrap_or_default()
 }
 
+/// Cooperative stop for the running Constructor job (checked between tasks
+/// and attempts; an in-flight model call finishes first).
+static CONSTRUCTOR_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_constructor_stop() {
+    CONSTRUCTOR_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn stop_requested() -> bool {
+    CONSTRUCTOR_STOP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Load state at process start. A job saved as "running" cannot be running
+/// in a fresh process (UH was killed or restarted mid-job), so it becomes
+/// "interrupted" and resumable instead of blocking Resume/Restart forever.
+pub fn load_state_recovering() -> ControlState {
+    let mut st = load_state();
+    if recover_interrupted(&mut st) {
+        let _ = save_state(&st);
+    }
+    st
+}
+
+fn recover_interrupted(st: &mut ControlState) -> bool {
+    let Some(job) = st.constructor.as_mut() else {
+        return false;
+    };
+    if job.status != "running" {
+        return false;
+    }
+    job.status = "interrupted".to_string();
+    job.current_task.clear();
+    job.note =
+        "UH stopped while this job was running. Use Resume failed tasks to continue.".to_string();
+    job.log.push(format!(
+        "[{}] Job interrupted (UH was stopped or restarted mid-run); marked resumable",
+        utc_now_iso()
+    ));
+    if let Some(plan) = st.plan.as_mut() {
+        for t in plan.tasks.iter_mut() {
+            if t.status == "running" {
+                t.status = "failed".to_string();
+                t.note = "interrupted: UH stopped mid-task".to_string();
+            }
+        }
+    }
+    true
+}
+
 pub fn save_state(state: &ControlState) -> Result<(), String> {
     let home = harness_home();
     fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
@@ -2074,7 +2123,8 @@ fn resumable_task_indices(plan: &Plan, job_status: &str) -> Vec<usize> {
         .filter_map(|(i, t)| {
             let st = t.status.as_str();
             let resumable = matches!(st, "failed" | "no_changes" | "skipped" | "needs_tests")
-                || (job_status == "needs_tests" && st == "pending");
+                || (matches!(job_status, "needs_tests" | "stopped" | "interrupted")
+                    && st == "pending");
             if resumable { Some(i) } else { None }
         })
         .collect()
@@ -2424,9 +2474,33 @@ fn run_constructor_job(
     // Set when task 1 ran in this pass and did not merge.
     let mut setup_failure: Option<(String, String)> = None;
 
+    CONSTRUCTOR_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
     for (i, task) in plan.tasks.iter().enumerate() {
         if !is_selected(i) {
             continue;
+        }
+        if stop_requested() {
+            log_job(
+                &state,
+                "Stopped by user before this task; remaining tasks stay pending (Resume failed tasks continues)",
+            );
+            if let Ok(mut st) = state.lock() {
+                if let Some(job) = st.constructor.as_mut() {
+                    job.status = "stopped".to_string();
+                    job.note =
+                        "Stopped by user. Resume failed tasks continues from here.".to_string();
+                    job.merged = merged;
+                    job.merged_unverified = merged_unverified;
+                    job.failed = failed;
+                    job.empty = empty;
+                    job.verified = verified;
+                    job.verify_failed = verify_failed;
+                    job.current_task.clear();
+                    job.updated_at = utc_now_iso();
+                }
+                persist_locked(&st);
+            }
+            return;
         }
         let has_test_chain = resolve_verify_chain(&plan, project_verify.as_deref(), &dest)
             .iter()
@@ -2532,6 +2606,10 @@ fn run_constructor_job(
         let mut broke_base_outcome: Option<VerifyOutcome> = None;
 
         while attempts < max_attempts {
+            if stop_requested() {
+                final_note = "stopped by user".to_string();
+                break;
+            }
             attempts += 1;
             let direction = manager_direction(
                 director.as_ref(),
@@ -4310,6 +4388,32 @@ mod constructor_path_tests {
         let got = sources_from_targets(&plan, &dest, &home);
         let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["c0fi", "My-App"], "{got:?}");
+    }
+
+    #[test]
+    fn stale_running_job_becomes_interrupted_and_resumable() {
+        let mut plan = Plan::default();
+        let mk = |st: &str| PlanTask {
+            status: st.into(),
+            ..Default::default()
+        };
+        plan.tasks = vec![mk("done"), mk("running"), mk("pending")];
+        let mut st = ControlState {
+            plan: Some(plan),
+            constructor: Some(ConstructorJob {
+                status: "running".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(recover_interrupted(&mut st));
+        let job = st.constructor.as_ref().unwrap();
+        assert_eq!(job.status, "interrupted");
+        let plan = st.plan.as_ref().unwrap();
+        assert_eq!(plan.tasks[1].status, "failed");
+        assert_eq!(resumable_task_indices(plan, &job.status), vec![1, 2]);
+        // Not running: untouched.
+        assert!(!recover_interrupted(&mut st));
     }
 
     #[test]

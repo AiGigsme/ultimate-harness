@@ -1400,6 +1400,23 @@ fn api(
                 Err(e) => json_err(e),
             }
         }
+        ("POST", "/api/constructor/stop") => {
+            let running = ctx
+                .control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .constructor
+                .as_ref()
+                .map(|j| j.status == "running")
+                .unwrap_or(false);
+            if !running {
+                return json_err("no Constructor job is running");
+            }
+            crate::orchestrator::request_constructor_stop();
+            json_ok(
+                json!({"ok": true, "stopping": true, "message": "Stopping after the current model call finishes."}),
+            )
+        }
         ("POST", "/api/constructor/resume") => {
             let job_id = parsed
                 .get("job_id")
@@ -2745,7 +2762,7 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
         token,
         port: addr.port(),
         exe,
-        control: Arc::new(Mutex::new(crate::orchestrator::load_state())),
+        control: Arc::new(Mutex::new(crate::orchestrator::load_state_recovering())),
         map_cache: Arc::new(Mutex::new(None)),
         scout: Arc::new(Mutex::new(ScoutDryState {
             status: "idle".to_string(),
@@ -2921,7 +2938,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
  <div class="card"><h3>Build model</h3><div id="constructRoute" class="muted">Loading…</div><p class="muted" id="constructDestNote"></p></div>
 </div><div class="sp"></div>
 <div class="card"><h3>Destination &amp; execution</h3>
- <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><select id="constructSandbox" title="Constructor sandbox mode"><option value="">sandbox: auto</option><option value="none">sandbox: none</option><option value="sandbox-exec">sandbox-exec</option><option value="bwrap">bwrap</option><option value="docker">docker</option></select><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" id="constructResumeBtn" onclick="resumeConstructor()">Resume failed tasks</button><button class="btn" id="constructVerifyPromotionBtn" onclick="verifyPromotionFromDashboard()">Verify promotion</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
+ <div class="row"><input id="constructPath" style="flex:1;min-width:300px" placeholder="~/uh-constructs/my-project"><select id="constructSandbox" title="Constructor sandbox mode"><option value="">sandbox: auto</option><option value="none">sandbox: none</option><option value="sandbox-exec">sandbox-exec</option><option value="bwrap">bwrap</option><option value="docker">docker</option></select><button class="btn" onclick="resetConstructPath()">Use default path</button><button class="btn pri" id="constructStartBtn" onclick="startConstructor()">Start Construction</button><button class="btn" id="constructResumeBtn" onclick="resumeConstructor()">Resume failed tasks</button><button class="btn" id="constructStopBtn" onclick="stopConstructor()">Stop job</button><button class="btn" id="constructVerifyPromotionBtn" onclick="verifyPromotionFromDashboard()">Verify promotion</button><button class="btn" onclick="loadOrchestrator()">Refresh</button></div>
  <div class="sp"></div><div class="row"><label class="switchrow" style="margin:0"><input type="checkbox" id="constructRequireTests" checked> Require tests before merging (task 1 may set up the project unverified; uncheck to merge unverified)</label><label class="muted">worker max steps <input id="constructWorkerMaxSteps" type="number" min="5" max="100" value="30" style="width:70px"></label></div>
  <p class="muted">Creates a fresh git project at the destination (existing non-empty path is refused). The Constructor <b>Manager</b> runs plan tasks <b>one at a time</b>: it briefs the worker with the Orchestrator plan + director direction + existing files, verifies each task committed changes <b>and passes the detected test command</b> (in the sandboxed worktree), retries no-change/failed/test-failing tasks with manager feedback, and merges verified work before moving on. With Require tests on, task 1 may merge unverified to set up the project, then task 2 requires a real test command or the job stops <code>needs_tests</code>. Conflicts or failed verification after retry keep their worktree for review.</p>
  <div id="constructStatus" class="muted"></div><div class="sp"></div><div id="constructTasks"></div><div class="sp"></div><pre id="constructLog" style="max-height:260px">No job yet.</pre>
@@ -3300,6 +3317,7 @@ async function startConstructor(){
   catch(e){toast('Constructor failed: '+e.message);el('constructStatus').textContent=e.message}
   finally{clearInterval(live);if(btn)btn.disabled=false;await loadOrchestrator()}
 }
+async function stopConstructor(){if(!confirm('Stop the running Constructor job? It stops after the current model call; Resume continues later.'))return;try{const r=await api('/api/constructor/stop',{method:'POST',body:{}});toast(r.message||'Stopping…');setTimeout(()=>loadOrchestrator(true),1500)}catch(e){toast(e.message)}}
 async function resumeConstructor(){
   const job=orchData&&orchData.state&&orchData.state.constructor;
   if(!job){toast('No constructor job to resume');return}
