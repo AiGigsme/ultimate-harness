@@ -481,7 +481,9 @@ Be concise and practical. When asked for a plan, return ONLY strict JSON with th
 \"tasks\":[{\"title\":\"short task title\",\"description\":\"self-contained coding task for a worker agent\"}],\
 \"verify\":[{\"name\":\"optional extra check name\",\"command\":\"one-line command\",\"risk\":\"build\"}]}. \
 Provide 2-6 concrete, independent tasks suitable for a local worker coding agent in a fresh git repo. \
-The first task must create a minimal runnable test command for the chosen stack (e.g. npm test with one smoke test, cargo test, pytest) unless the destination already has one. \
+The first task must create a minimal runnable test command for the chosen stack (e.g. npm test with one smoke test, cargo test, pytest) unless the destination already has one; \
+declare test tools as project dependencies (pytest in requirements.txt, jest in package.json devDependencies) because only declared dependencies are installed, \
+and prefer runtime-qualified verify commands such as `python3 -m pytest -q`. \
 You may propose extra stack-appropriate verify steps (e.g. tsc --noEmit, cargo clippy -- -D warnings); they go through validation like any pack item. \
 Do not assume sibling source repositories exist on disk. \
 No markdown fences, no extra keys outside the JSON.";
@@ -1221,13 +1223,14 @@ fn verify_dir_at(
             Ok(run) => {
                 if let Some(item) = run.items.iter().find(|i| i.status != "passed") {
                     let detail = format!(
-                        "verify step `{}` {} ({}): {}",
+                        "verify step `{}` {} ({}): {}{}",
                         item.title,
                         item.status,
                         item.class
                             .map(|c| c.label().to_string())
                             .unwrap_or_else(|| "refused".to_string()),
-                        item.reasons.join("; ")
+                        item.reasons.join("; "),
+                        verify_failure_hint(item.exit_code, &item.command)
                     );
                     let log_path = home
                         .join("bench/runs")
@@ -1542,7 +1545,9 @@ fn ensure_dependency_git_exclude(root: &Path) {
     let _ = fs::create_dir_all(&info);
     let path = info.join("exclude");
     let mut text = fs::read_to_string(&path).unwrap_or_default();
-    for entry in ["node_modules/", ".venv/"] {
+    // Slash-less entries also match the symlinks that task worktrees get to
+    // the destination's installed dependency dirs.
+    for entry in ["node_modules/", ".venv/", "node_modules", ".venv"] {
         if !text.lines().any(|l| l.trim() == entry) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -1617,6 +1622,63 @@ pub fn run_dependency_install(
         Some(format!(
             "Previous dependency install failed; continue with partial progress if possible. {detail}"
         ))
+    }
+}
+
+/// Make dependencies available inside a task worktree before verification.
+/// Worktrees are fresh checkouts with no `.venv`/`node_modules`, so a verify
+/// step like `pytest` exits 127 there. If the task changed a dependency
+/// manifest, install into the worktree; otherwise symlink the destination's
+/// already-installed dirs. Returns install feedback for the worker on failure.
+fn prepare_worktree_deps(
+    state: &Arc<Mutex<ControlState>>,
+    dest: &Path,
+    wt: &Path,
+    dest_manifests: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    root_cfg: &Config,
+    sandbox_mode: Option<SandboxMode>,
+    verify_will_run: bool,
+) -> Option<String> {
+    // Worktrees share the destination's .git/info/exclude.
+    ensure_dependency_git_exclude(dest);
+    if manifest_snapshot(wt) != *dest_manifests {
+        // Installing costs network time; only do it when something will run.
+        if !verify_will_run {
+            return None;
+        }
+        if detect_install_command(wt, root_cfg.constructor.install_scripts).is_some() {
+            log_job(
+                state,
+                "Task changed dependency manifests; installing into the task worktree before verification",
+            );
+            return run_dependency_install(state, wt, root_cfg, sandbox_mode);
+        }
+        return None;
+    }
+    for dir in [".venv", "node_modules"] {
+        let src = dest.join(dir);
+        let link = wt.join(dir);
+        if src.is_dir() && fs::symlink_metadata(&link).is_err() {
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&src, &link);
+        }
+    }
+    None
+}
+
+/// Extra guidance for verify failures whose cause is environmental.
+fn verify_failure_hint(exit_code: Option<i32>, command: &str) -> &'static str {
+    match exit_code {
+        Some(127) => {
+            let first = command.split_whitespace().next().unwrap_or("");
+            if matches!(first, "pytest" | "py.test") {
+                " Hint: exit 127 means the command was not found. Add pytest to requirements.txt (it is installed into .venv, which is on PATH for verification) or use `python3 -m pytest`."
+            } else {
+                " Hint: exit 127 means the command was not found on PATH. Declare the tool as a project dependency (requirements.txt / package.json) so it is installed, or invoke it through the language runtime."
+            }
+        }
+        Some(126) => " Hint: exit 126 means the command exists but is not executable.",
+        _ => "",
     }
 }
 
@@ -2095,13 +2157,28 @@ fn run_constructor_job(
         .next_back();
     let mut base_cache: std::collections::HashMap<(String, bool), VerifyOutcome> =
         std::collections::HashMap::new();
+    // Set when task 1 ran in this pass and did not merge.
+    let mut setup_failure: Option<(String, String)> = None;
 
     for (i, task) in plan.tasks.iter().enumerate() {
         if !is_selected(i) {
             continue;
         }
-        if require_tests && i > 0 && detect_test_command(&dest).is_none() {
-            let note = "No test command detected after task 1. Add a test script (or uncheck Require tests) and resume.";
+        let has_test_chain = resolve_verify_chain(&plan, project_verify.as_deref(), &dest)
+            .iter()
+            .any(|s| s.command.trim() != "uh adopted check-manifest .");
+        // A plan verify chain only counts once task 1 actually merged.
+        let has_tests =
+            detect_test_command(&dest).is_some() || (has_test_chain && setup_failure.is_none());
+        if require_tests && i > 0 && !has_tests {
+            let note = match &setup_failure {
+                Some((title, why)) => format!(
+                    "Task 1 `{title}` did not merge ({}), so the project has no working test command yet. Fix the cause and use Resume failed tasks (or uncheck Require tests).",
+                    truncate_chars(why, 400)
+                ),
+                None => "No test command detected after task 1. Add a test script (or uncheck Require tests) and resume.".to_string(),
+            };
+            let note = note.as_str();
             log_job(&state, format!("Stopping job: {note}"));
             if let Ok(mut st) = state.lock() {
                 if let Some(job) = st.constructor.as_mut() {
@@ -2363,6 +2440,16 @@ fn run_constructor_job(
                                 final_note = format!("path sanity check failed: {conflict}");
                                 continue;
                             }
+                            let wt_install_feedback = prepare_worktree_deps(
+                                &state,
+                                &dest,
+                                &wt_path,
+                                &manifest_snap,
+                                &root_cfg,
+                                sandbox_mode,
+                                !resolve_verify_chain(&plan, project_verify.as_deref(), &wt_path)
+                                    .is_empty(),
+                            );
                             match verify_worktree_at(
                                 &harness_home(),
                                 &wt_path,
@@ -2418,7 +2505,11 @@ fn run_constructor_job(
                                                 tasks::git(&dest, &["branch", "-D", &ct.branch]);
                                         }
                                         last_feedback = Some(format!(
-                                            "Attempt {attempts} committed changes but verification failed. Command: `{cmd}`. Output: {detail}. Fix the failing code/tests so the verification command passes.{}",
+                                            "Attempt {attempts} committed changes but verification failed. Command: `{cmd}`. Output: {detail}. Fix the failing code/tests so the verification command passes.{}{}",
+                                            wt_install_feedback
+                                                .as_deref()
+                                                .map(|m| format!(" {m}"))
+                                                .unwrap_or_default(),
                                             if tail.is_empty() {
                                                 String::new()
                                             } else {
@@ -2738,6 +2829,9 @@ fn run_constructor_job(
             }
         }
         set_plan_task(&state, i, &final_status, &final_note, &campaign_task_id);
+        if i == 0 && !matches!(final_status.as_str(), "done" | "merged_unverified") {
+            setup_failure = Some((task.title.clone(), final_note.clone()));
+        }
         if last_attempt_broke_base && final_status == "failed" {
             if let Some(outcome) = broke_base_outcome.as_ref() {
                 stop_base_failing(
@@ -3888,6 +3982,41 @@ mod constructor_path_tests {
     }
 
     #[test]
+    fn worktree_deps_symlink_when_manifests_match_and_excluded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let wt = dest.join(".harness/worktrees/t1");
+        fs::create_dir_all(dest.join(".git/info")).unwrap();
+        fs::create_dir_all(dest.join(".venv/bin")).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(dest.join("requirements.txt"), "pytest\n").unwrap();
+        fs::write(wt.join("requirements.txt"), "pytest\n").unwrap();
+        let snap = manifest_snapshot(&dest);
+        let state = Arc::new(Mutex::new(ControlState::default()));
+        let fb = prepare_worktree_deps(&state, &dest, &wt, &snap, &Config::default(), None, true);
+        assert!(fb.is_none());
+        let link = wt.join(".venv");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(link.join("bin").is_dir());
+        let exclude = fs::read_to_string(dest.join(".git/info/exclude")).unwrap();
+        assert!(exclude.lines().any(|l| l == ".venv"), "{exclude}");
+        assert!(exclude.lines().any(|l| l == "node_modules"), "{exclude}");
+    }
+
+    #[test]
+    fn verify_failure_hint_explains_exit_127() {
+        assert!(verify_failure_hint(Some(127), "pytest tests/ -v").contains("requirements.txt"));
+        assert!(verify_failure_hint(Some(127), "jest").contains("not found on PATH"));
+        assert_eq!(verify_failure_hint(Some(1), "pytest"), "");
+        assert_eq!(verify_failure_hint(None, "pytest"), "");
+    }
+
+    #[test]
     fn dependency_install_fails_closed_on_resolve_error_and_auto_none_guard() {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().canonicalize().unwrap();
@@ -4174,6 +4303,44 @@ mod verify_chain_tests {
         ]);
         assert_eq!(cleaned.len(), 1);
         assert_eq!(cleaned[0].name, "ok");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn verify_chain_resolves_pytest_from_worktree_venv() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(wt.join(".venv/bin")).unwrap();
+        let fake = wt.join(".venv/bin/pytest");
+        fs::write(&fake, "#!/bin/sh\necho fake-venv-pytest\nexit 0\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let plan = verify_plan(vec![("pytest-smoke", "pytest tests/ -v")]);
+        let outcome = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-venv",
+            1,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        match outcome {
+            VerifyOutcome::Passed { run_id, .. } => {
+                let log = fs::read_to_string(
+                    home.join("bench/runs")
+                        .join(&run_id)
+                        .join("pytest-smoke.log"),
+                )
+                .unwrap_or_default();
+                assert!(log.contains("fake-venv-pytest"), "{log}");
+            }
+            VerifyOutcome::Failed { detail, tail, .. } => panic!("expected pass: {detail}\n{tail}"),
+            VerifyOutcome::Skipped => panic!("expected pass, got skipped"),
+        }
     }
 
     #[test]

@@ -456,6 +456,17 @@ fn check_json_one(chk: &BenchJsonCheck, root: Option<&Value>) -> ExpectationResu
 }
 
 /// Evaluate all expectations in code and return `(results, failed_reasons)`.
+/// Project-local executable dirs under `root` that exist (`.venv/bin`,
+/// `node_modules/.bin`), in PATH priority order.
+pub fn project_local_bin_dirs(root: &Path) -> Vec<String> {
+    [".venv/bin", "node_modules/.bin"]
+        .iter()
+        .map(|rel| root.join(rel))
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
+}
+
 pub fn evaluate_expectations(
     expect: &BenchExpect,
     stdout: &str,
@@ -1062,6 +1073,15 @@ fn run_one_item(
                 } else {
                     format!("{exe_dir}:{old_path}")
                 };
+                // Project-local tool dirs (.venv/bin, node_modules/.bin) come
+                // first so `pytest`, `jest`, etc. installed by the Constructor's
+                // dependency step resolve instead of exiting 127.
+                let local_bins = project_local_bin_dirs(&root);
+                let path_env = if local_bins.is_empty() {
+                    path_env
+                } else {
+                    format!("{}:{path_env}", local_bins.join(":"))
+                };
                 let home_env = opts.home.to_string_lossy().to_string();
                 let mut exec_env: Vec<(&str, &str)> = HARDENED_GIT_ENV.to_vec();
                 exec_env.push(("PATH", path_env.as_str()));
@@ -1295,6 +1315,18 @@ fn run_one_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_local_bin_dirs_lists_existing_venv_and_node_bins() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(project_local_bin_dirs(tmp.path()).is_empty());
+        std::fs::create_dir_all(tmp.path().join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("node_modules/.bin")).unwrap();
+        let dirs = project_local_bin_dirs(tmp.path());
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs[0].ends_with(".venv/bin"));
+        assert!(dirs[1].ends_with("node_modules/.bin"));
+    }
     use crate::bench::parse_pack_text;
     use crate::sandbox::ResolvedSandbox;
 
