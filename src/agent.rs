@@ -112,6 +112,9 @@ pub struct AgentOptions {
     pub sandbox_network: Option<bool>,
     pub project: Option<ProjectInfo>,
     pub read_only_sources: Vec<crate::sandbox::ReadOnlySource>,
+    /// Constructor workers: a final answer before any file was written gets
+    /// sent back once ("you said you would write it; write it now").
+    pub require_writes: bool,
 }
 
 impl Default for AgentOptions {
@@ -136,6 +139,7 @@ impl Default for AgentOptions {
             sandbox_network: None,
             project: None,
             read_only_sources: Vec::new(),
+            require_writes: false,
         }
     }
 }
@@ -407,6 +411,41 @@ pub struct AgentSession {
     pub skipped_hook_note: bool,
     pub tool_call_counter: u64,
     lock_path: Option<std::path::PathBuf>,
+    require_writes: bool,
+}
+
+/// A final reply that says files are about to be written ("Writing report.md
+/// now", "I'll create src/main.rs next") when none were.
+fn announces_unwritten_work(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    if t.contains("already done")
+        || t.contains("nothing to change")
+        || t.contains("no changes needed")
+    {
+        return false;
+    }
+    let intent = [
+        "writing ",
+        "will write",
+        "i'll write",
+        "i will write",
+        "now write",
+        "next i",
+        "i'll create",
+        "i will create",
+        "creating ",
+        "will create",
+        "let me write",
+        "let me create",
+        "going to write",
+        "going to create",
+        "now — ",
+        " now.",
+        " now:",
+        " now!",
+        "next step",
+    ];
+    intent.iter().any(|k| t.contains(k))
 }
 
 impl AgentSession {
@@ -710,6 +749,7 @@ impl AgentSession {
             skipped_hook_note: false,
             tool_call_counter: 0,
             lock_path: Some(lock_path),
+            require_writes: options.require_writes,
         };
         if !config_warnings.is_empty() {
             let _ = memory::log_event(
@@ -1774,6 +1814,7 @@ impl AgentSession {
             sandbox_network: Some(self.sandbox.network),
             project: None,
             read_only_sources: Vec::new(),
+            require_writes: false,
         };
         let mut child = match AgentSession::new(&wt, self.config.clone(), child_opts) {
             Ok(c) => c,
@@ -1920,6 +1961,8 @@ impl AgentSession {
         self.log_message(&user_msg);
         let mut tool_calls_total = 0usize;
         let mut empty_nudges = 0usize;
+        let mut wrote_files = false;
+        let mut write_nudged = false;
 
         for step in 1..=self.max_steps {
             self.compact_if_needed();
@@ -1979,6 +2022,23 @@ impl AgentSession {
                     println!("{} {}", ui::magenta("uh›"), c);
                 }
             }
+            // Constructor workers often end with "writing report.md now" and
+            // no write at all. Send that back once while steps remain.
+            if !has_calls
+                && self.require_writes
+                && !wrote_files
+                && !write_nudged
+                && step < self.max_steps
+                && announces_unwritten_work(content_opt.as_deref().unwrap_or(""))
+            {
+                write_nudged = true;
+                let nudge = Message::user(
+                    "[harness] You ended your turn without writing any file — nothing you described exists yet. Do it now: call write_file / edit_file to create or change the files this task requires, then finish with a short summary. (If the existing files already fully satisfy the task, reply ALREADY DONE and stop.)",
+                );
+                self.log_message(&nudge);
+                self.messages.push(nudge);
+                continue;
+            }
             if !has_calls {
                 let text = content_opt
                     .unwrap_or_else(|| "(The model returned an empty response.)".to_string());
@@ -1996,7 +2056,15 @@ impl AgentSession {
             for call in &reply.tool_calls {
                 self.tool_call_counter += 1;
                 tool_calls_total += 1;
-                let (content, _is_error) = self.run_tool_call(call);
+                let (content, is_error) = self.run_tool_call(call);
+                if !is_error
+                    && matches!(
+                        call.function.name.as_str(),
+                        "write_file" | "edit_file" | "apply_patch" | "multi_edit" | "run_command"
+                    )
+                {
+                    wrote_files = true;
+                }
                 let tool_msg = Message::tool(&call.id, &content);
                 self.messages.push(tool_msg.clone());
                 self.log_message(&tool_msg);
@@ -2298,6 +2366,33 @@ mod tests {
         let _ = rx.recv_timeout(StdDuration::from_secs(3)).unwrap();
         let second = rx.recv_timeout(StdDuration::from_secs(3)).unwrap();
         assert!(second.contains("read-only"));
+        session.finish("exit");
+    }
+
+    #[test]
+    fn worker_that_only_announces_a_write_is_sent_back_once() {
+        let (_tmp, root) = setup_workspace();
+        let (base, rx) = fake_server(vec![
+            final_response("All patterns extracted. Writing report.md now."),
+            tool_call_response(
+                "call_1",
+                "write_file",
+                r##"{"path":"report.md","content":"# Report\n"}"##,
+            ),
+            final_response("Wrote report.md."),
+        ]);
+        let mut opts = base_options(&base);
+        opts.max_steps = Some(10);
+        opts.approval = ApprovalMode::Auto;
+        opts.require_writes = true;
+        opts.yes = true;
+        let mut session = AgentSession::new(&root, Config::default(), opts).unwrap();
+        let out = session.send("Write report.md").unwrap();
+        assert_eq!(out.text, "Wrote report.md.");
+        assert!(root.join("report.md").exists());
+        let _ = rx.recv_timeout(StdDuration::from_secs(3)).unwrap();
+        let second = rx.recv_timeout(StdDuration::from_secs(3)).unwrap();
+        assert!(second.contains("without writing any file"), "{second}");
         session.finish("exit");
     }
 

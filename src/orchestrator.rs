@@ -3127,6 +3127,7 @@ fn run_constructor_job(
                 sandbox_mode,
                 sandbox_network: None,
                 read_only_sources: sources.clone(),
+                require_writes: true,
             };
             let outcome = campaign::run_campaign(&dest, &cfg, &[brief], &opts);
             match outcome {

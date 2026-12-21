@@ -764,6 +764,7 @@ pub fn run_play(
                     sandbox_network: opts.sandbox_network,
                     project: None,
                     read_only_sources: Vec::new(),
+                    require_writes: false,
                 };
                 match agent::AgentSession::new(&paths.root, opts.config.clone(), agent_opts) {
                     Ok(mut session) => {
