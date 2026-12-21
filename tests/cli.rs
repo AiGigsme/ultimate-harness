@@ -7947,3 +7947,40 @@ for line in sys.stdin:
         stderr(&out)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn dashboard_restart_reexecs_on_same_port_and_token() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let pid = child.id();
+    let (status, body) = http_request(port, "POST", "/api/restart", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    thread::sleep(Duration::from_millis(1500));
+    let mut back = false;
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            let (status, body) = http_request(port, "GET", "/api/overview", Some(&token), None);
+            if status == 200 {
+                assert!(body.contains("\"version\""), "{body}");
+                back = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        back,
+        "dashboard did not come back on port {port} with the same token"
+    );
+    // Same process (exec), still running.
+    assert_eq!(child.id(), pid);
+    assert!(child.try_wait().unwrap().is_none());
+    // Unauthenticated restart is refused like every other API call.
+    let (status, _) = http_request(port, "POST", "/api/restart", None, None);
+    assert_ne!(status, 200);
+    let _ = child.kill();
+    let _ = child.wait();
+}

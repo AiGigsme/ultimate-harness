@@ -326,6 +326,9 @@ fn classify_segment(raw: &str) -> RiskClass {
         "python" | "python3" => {
             if args.len() >= 3 && args[0] == "-m" && args[1] == "pip" && args[2] == "install" {
                 RiskClass::Network
+            } else if args.len() >= 2 && args[0] == "-m" && matches!(args[1], "pytest" | "unittest")
+            {
+                RiskClass::Build
             } else {
                 RiskClass::Writes
             }
@@ -714,6 +717,9 @@ mod tests {
             ("yarn ci", Network),
             ("yarn run build", Build),
             ("pytest -q", Build),
+            ("python3 -m pytest -q", Build),
+            ("python -m unittest discover -v", Build),
+            ("python3 -m http.server", Writes),
             ("pip install requests", Network),
             ("uv pip install x", Network),
             ("uv pip sync", Network),

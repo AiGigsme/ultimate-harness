@@ -58,6 +58,8 @@ struct BinaryVersionCache {
 struct Ctx {
     paths: HarnessPaths,
     token: String,
+    /// Port actually bound (the `--port 0` case resolves here); reused on restart.
+    port: u16,
     exe: PathBuf,
     control: Arc<Mutex<crate::orchestrator::ControlState>>,
     map_cache: Arc<Mutex<Option<(String, crate::mindmap::MindMap)>>>,
@@ -710,6 +712,54 @@ fn send(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) {
     let _ = stream.flush();
 }
 
+/// Env var that carries the dashboard token across a self-restart so open
+/// browser tabs keep working. Read once at startup and removed.
+const RESTART_TOKEN_ENV: &str = "UH_DASHBOARD_RESTART_TOKEN";
+const RESTART_PORT_ENV: &str = "UH_DASHBOARD_RESTART_PORT";
+
+fn inherited_restart_port() -> Option<u16> {
+    let p = std::env::var(RESTART_PORT_ENV).ok()?;
+    // SAFETY: called once in `serve` before any worker threads are spawned.
+    unsafe { std::env::remove_var(RESTART_PORT_ENV) };
+    p.parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+fn inherited_restart_token() -> Option<String> {
+    let t = std::env::var(RESTART_TOKEN_ENV).ok()?;
+    // SAFETY: called once in `serve` before any worker threads are spawned.
+    unsafe { std::env::remove_var(RESTART_TOKEN_ENV) };
+    valid_restart_token(&t).then_some(t)
+}
+
+fn valid_restart_token(t: &str) -> bool {
+    t.len() >= 32 && t.len() <= 128 && t.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Replace this process with the `uh` binary currently on disk, same argv.
+/// argv[0] is re-resolved (PATH lookup), so a rebuilt or reinstalled binary is
+/// what comes back. Only returns on failure.
+fn restart_self(token: &str, port: u16) -> String {
+    let mut args = std::env::args_os();
+    let Some(argv0) = args.next() else {
+        return "missing argv[0]".to_string();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&argv0)
+            .args(args)
+            .env(RESTART_TOKEN_ENV, token)
+            .env(RESTART_PORT_ENV, port.to_string())
+            .exec();
+        err.to_string()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (argv0, args, token, port);
+        "restart is only supported on unix".to_string()
+    }
+}
+
 fn json_ok(v: Value) -> (u16, Value) {
     (200, v)
 }
@@ -730,6 +780,30 @@ fn api(
         serde_json::from_str(body).unwrap_or(Value::Null)
     };
     match (method, path) {
+        ("POST", "/api/restart") => {
+            let busy = {
+                let st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                st.constructor
+                    .as_ref()
+                    .map(|j| j.status == "running")
+                    .unwrap_or(false)
+            };
+            if busy {
+                return (
+                    409,
+                    json!({"ok": false, "error": "a Constructor job is running; wait for it to stop before restarting"}),
+                );
+            }
+            let token = ctx.token.clone();
+            let port = ctx.port;
+            std::thread::spawn(move || {
+                // Let the HTTP response flush before the process image is replaced.
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let err = restart_self(&token, port);
+                eprintln!("uh dashboard restart failed: {err}");
+            });
+            json_ok(json!({"ok": true, "restarting": true}))
+        }
         ("GET", "/api/overview") => json_ok(ctx.overview()),
         ("GET", "/api/capabilities") => json_ok(ctx.capabilities()),
         ("GET", "/api/live") => {
@@ -2580,7 +2654,9 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
     let filled = fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut rand_bytes))
         .is_ok();
-    let token = if filled {
+    let token = if let Some(t) = inherited_restart_token() {
+        t
+    } else if filled {
         rand_bytes
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -2598,6 +2674,7 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
         )[..32]
             .to_string()
     };
+    let port = inherited_restart_port().unwrap_or(port);
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
@@ -2611,6 +2688,7 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
     let ctx = Arc::new(Ctx {
         paths,
         token,
+        port: addr.port(),
         exe,
         control: Arc::new(Mutex::new(crate::orchestrator::load_state())),
         map_cache: Arc::new(Mutex::new(None)),
@@ -2760,7 +2838,7 @@ nav{width:196px}main{grid-template-columns:196px 1fr}
 #mapDetail .row{padding:2px 0;font-size:12px}
 code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-all}
 </style></head><body>
-<header><h1>◆ Ultimate Harness — Control Room</h1><span id="live" class="badge ok">connecting…</span><span id="ws" class="muted"></span><span id="ver" class="badge"></span><span id="staleBadge" class="badge bad" style="display:none"></span></header>
+<header><h1>◆ Ultimate Harness — Control Room</h1><span id="live" class="badge ok">connecting…</span><span id="ws" class="muted"></span><span id="ver" class="badge"></span><span id="staleBadge" class="badge bad" style="display:none"></span><button class="btn" id="restartBtn" onclick="restartUh()" title="Restart the dashboard on the uh binary currently installed (picks up a rebuild)">Restart UH</button></header>
 <main><nav id="nav"></nav><div id="view">
 <section id="overview" class="on"><h2>Overview <span class="muted" style="font-weight:400;font-size:12px">auto-refreshes every 5s · click the tabs on the left</span></h2><div class="cards" id="ovCards"></div><div class="sp"></div><div class="card"><h3>Effective policy</h3><pre id="ovPolicy"></pre></div></section>
 <section id="orchestrator">
@@ -2879,6 +2957,7 @@ if(TOKEN){history.replaceState(null,'',location.pathname);}
 const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['bench','Workbench'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
+async function restartUh(){if(!confirm('Restart UH on the installed binary? Running Workbench runs are cut off.'))return;const b=el('restartBtn');b.disabled=true;b.textContent='Restarting…';try{await api('/api/restart',{method:'POST'})}catch(e){toast('Restart refused: '+e.message);b.disabled=false;b.textContent='Restart UH';return}const t0=Date.now();await new Promise(r=>setTimeout(r,1200));while(Date.now()-t0<60000){try{const o=await api('/api/overview');toast('UH restarted · v'+o.version);b.disabled=false;b.textContent='Restart UH';loadOverview();return}catch(_){await new Promise(r=>setTimeout(r,700))}}b.disabled=false;b.textContent='Restart UH';toast('UH did not come back within 60s — check the terminal')}
 async function api(path,opt){opt=opt||{};const h=Object.assign({'X-UH-Token':TOKEN},opt.headers||{});if(opt.body&&typeof opt.body!=='string'){opt.body=JSON.stringify(opt.body);h['Content-Type']='application/json'}const r=await fetch(path,{method:opt.method||'GET',headers:h,body:opt.body});if(!r.ok){let e='HTTP '+r.status;try{const j=await r.json();e=j.error||e}catch(_){}throw new Error(e)}return r.json()}
 function el(id){return document.getElementById(id)}
 function kv(k,v,cls){return `<div class="kv"><span>${k}</span><span class="${cls||''}">${v}</span></div>`}
@@ -3498,6 +3577,14 @@ mod token_tests {
 #[cfg(test)]
 mod dashboard_version_tests {
     use super::*;
+
+    #[test]
+    fn restart_token_must_be_hex_of_sane_length() {
+        assert!(valid_restart_token(&"ab".repeat(24)));
+        assert!(!valid_restart_token("short"));
+        assert!(!valid_restart_token(&format!("{}zz", "ab".repeat(20))));
+        assert!(!valid_restart_token(&"a".repeat(200)));
+    }
 
     #[test]
     fn stale_binary_warning_compares_running_and_installed_versions() {

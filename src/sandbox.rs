@@ -60,6 +60,9 @@ fn default_image() -> String {
 fn default_build_network() -> bool {
     true
 }
+fn default_build_loopback() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -70,6 +73,11 @@ pub struct SandboxPolicy {
     /// `run_command`, custom plays, and custom tools keep the strict `network` policy.
     #[serde(default = "default_build_network")]
     pub build_network: bool,
+    /// Let build/test commands (cargo test, pytest, npm test) bind and connect
+    /// to localhost only, even with network denied. Off for run_command,
+    /// custom tools and adopted tools.
+    #[serde(default = "default_build_loopback")]
+    pub build_loopback: bool,
     pub writable: Vec<String>,
     pub image: String,
 }
@@ -80,6 +88,7 @@ impl Default for SandboxPolicy {
             mode: SandboxMode::Auto,
             network: false,
             build_network: default_build_network(),
+            build_loopback: default_build_loopback(),
             writable: default_writable(),
             image: default_image(),
         }
@@ -97,6 +106,10 @@ pub struct ResolvedSandbox {
     pub backend: SandboxMode,
     pub network: bool,
     pub build_network: bool,
+    /// Policy allows loopback for trusted build/test commands.
+    pub build_loopback: bool,
+    /// Effective: localhost reachable even when `network` is false.
+    pub loopback: bool,
     pub image: String,
     pub writable: Vec<PathBuf>,
     pub read_only_binds: Vec<(PathBuf, PathBuf)>,
@@ -108,6 +121,8 @@ impl ResolvedSandbox {
             backend: SandboxMode::None,
             network: false,
             build_network: false,
+            build_loopback: false,
+            loopback: false,
             image: DEFAULT_DOCKER_IMAGE.to_string(),
             writable: Vec::new(),
             read_only_binds: Vec::new(),
@@ -190,6 +205,8 @@ impl ResolvedSandbox {
             backend,
             network,
             build_network: policy.build_network,
+            build_loopback: policy.build_loopback,
+            loopback: false,
             image,
             writable,
             read_only_binds: Vec::new(),
@@ -265,6 +282,9 @@ impl ResolvedSandbox {
         if trusted && self.build_network {
             s.network = true;
         }
+        if trusted && self.build_loopback {
+            s.loopback = true;
+        }
         s
     }
 
@@ -295,6 +315,7 @@ impl ResolvedSandbox {
                     &root,
                     &self.writable,
                     self.network,
+                    self.loopback,
                     &read_paths,
                 );
                 let tmpdir = if Path::new("/private/tmp").is_dir() {
@@ -672,19 +693,27 @@ fn escape_profile_path(p: &str) -> String {
 }
 
 pub fn sandbox_exec_profile(root: &Path, writable: &[PathBuf], network: bool) -> String {
-    sandbox_exec_profile_with_reads(root, writable, network, &[])
+    sandbox_exec_profile_with_reads(root, writable, network, false, &[])
 }
 
 pub fn sandbox_exec_profile_with_reads(
     root: &Path,
     writable: &[PathBuf],
     network: bool,
+    loopback: bool,
     read_paths: &[PathBuf],
 ) -> String {
     let mut profile = String::new();
     profile.push_str("(version 1)\n(allow default)\n");
     if !network {
         profile.push_str("(deny network*)\n");
+        if loopback {
+            // Later rules win in SBPL: re-allow IP traffic to localhost only
+            // (test servers on 127.0.0.1/::1). Unix sockets stay denied.
+            profile.push_str(
+                "(allow network-bind (local ip \"localhost:*\"))\n(allow network-inbound (local ip \"localhost:*\"))\n(allow network-outbound (remote ip \"localhost:*\"))\n",
+            );
+        }
     }
     if !read_paths.is_empty() {
         profile.push_str("(allow file-read*\n");
@@ -821,11 +850,34 @@ pub fn explicit_mode_available(mode: SandboxMode) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn loopback_profile_allows_localhost_only_when_network_denied() {
+        let root = Path::new("/w");
+        let strict = sandbox_exec_profile_with_reads(root, &[], false, false, &[]);
+        assert!(strict.contains("(deny network*)"));
+        assert!(!strict.contains("localhost"));
+        let lo = sandbox_exec_profile_with_reads(root, &[], false, true, &[]);
+        let deny = lo.find("(deny network*)").unwrap();
+        let allow = lo
+            .find("(allow network-outbound (remote ip \"localhost:*\"))")
+            .unwrap();
+        assert!(allow > deny, "allow must follow deny: {lo}");
+        assert!(lo.contains("(allow network-bind (local ip \"localhost:*\"))"));
+        assert!(!lo.contains("unix-socket"));
+        // for_build grants loopback only to trusted builds.
+        let sb = resolved(SandboxMode::SandboxExec, false);
+        assert!(!sb.loopback);
+        assert!(sb.for_build(true).loopback);
+        assert!(!sb.for_build(false).loopback);
+    }
+
     fn resolved(backend: SandboxMode, network: bool) -> ResolvedSandbox {
         ResolvedSandbox {
             backend,
             network,
             build_network: true,
+            build_loopback: true,
+            loopback: false,
             image: DEFAULT_DOCKER_IMAGE.to_string(),
             writable: vec![PathBuf::from("/tmp")],
             read_only_binds: Vec::new(),

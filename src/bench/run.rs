@@ -1039,6 +1039,9 @@ fn run_one_item(
                 let mut sandbox = opts.sandbox.clone();
                 sandbox.network = current_class == RiskClass::Network;
                 sandbox.build_network = false;
+                // Test suites often start servers on 127.0.0.1; allow that
+                // for build-class items only.
+                sandbox.loopback = sandbox.build_loopback && current_class == RiskClass::Build;
                 let exec_start = std::time::Instant::now();
                 let exe_dir = std::env::current_exe()
                     .ok()
