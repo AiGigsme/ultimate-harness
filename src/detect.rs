@@ -341,7 +341,13 @@ fn detect_stacks(root: &Path, set: &HashSet<String>, test_signal: bool) -> Vec<S
             if use_pytest {
                 Some("python3 -m pytest -q".to_string())
             } else {
-                Some("python3 -m unittest discover -v".to_string())
+                // Plain `discover` from the root misses a tests/ folder that has
+                // no __init__.py (exit 5, "NO TESTS RAN").
+                if set.contains("tests") || set.iter().any(|f| f.starts_with("tests/")) {
+                    Some("python3 -m unittest discover -s tests -v".to_string())
+                } else {
+                    Some("python3 -m unittest discover -v".to_string())
+                }
             }
         } else {
             None

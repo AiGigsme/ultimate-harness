@@ -1585,7 +1585,16 @@ fn ensure_dependency_git_exclude(root: &Path) {
     let mut text = fs::read_to_string(&path).unwrap_or_default();
     // Slash-less entries also match the symlinks that task worktrees get to
     // the destination's installed dependency dirs.
-    for entry in ["node_modules/", ".venv/", "node_modules", ".venv"] {
+    for entry in [
+        "node_modules/",
+        ".venv/",
+        "node_modules",
+        ".venv",
+        // Test-run byproducts must not make the destination look dirty.
+        "__pycache__/",
+        "*.pyc",
+        ".pytest_cache/",
+    ] {
         if !text.lines().any(|l| l.trim() == entry) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -2177,6 +2186,7 @@ fn run_constructor_job(
     set_constructor_progress(&state, 0, total, "");
     let paths = HarnessPaths::new(&dest);
     let cfg = Config::default();
+    ensure_dependency_git_exclude(&dest);
     let mut manifest_snap = manifest_snapshot(&dest);
     let mut pending_install_feedback =
         run_dependency_install(&state, &dest, &root_cfg, sandbox_mode);

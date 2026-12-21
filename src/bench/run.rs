@@ -1089,6 +1089,8 @@ fn run_one_item(
                 let mut exec_env: Vec<(&str, &str)> = HARDENED_GIT_ENV.to_vec();
                 exec_env.push(("PATH", path_env.as_str()));
                 exec_env.push(("HARNESS_HOME", home_env.as_str()));
+                // Keep test runs from littering the tree with __pycache__.
+                exec_env.push(("PYTHONDONTWRITEBYTECODE", "1"));
                 // `uh adopted smoke` launches the adopted tool inside its own
                 // sandbox (bwrap/sandbox-exec). Nested sandbox-exec is denied
                 // by macOS (sandbox_apply EPERM) and nested bwrap can fail, so
