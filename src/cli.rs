@@ -3915,7 +3915,7 @@ fn cmd_constructor(args: &[String]) -> i32 {
         }
     };
     let state = std::sync::Arc::new(std::sync::Mutex::new(crate::orchestrator::load_state()));
-    match crate::orchestrator::resume_constructor_job_sync(&root, state, job_id) {
+    match crate::orchestrator::resume_constructor_job_sync(&root, state, job_id, None) {
         Ok(job) => {
             if p.flag("--json") {
                 println!(

@@ -1418,10 +1418,31 @@ fn api(
             let Some(job_id) = job_id else {
                 return json_err("no constructor job to resume");
             };
+            // Current Source folders list (paths are re-validated by the resume).
+            let new_sources: Option<Vec<crate::orchestrator::ConstructorSource>> =
+                parsed.get("sources").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|it| {
+                            let path = it.get("path")?.as_str()?.trim().to_string();
+                            if path.is_empty() {
+                                return None;
+                            }
+                            let name = it
+                                .get("as")
+                                .or_else(|| it.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            Some(crate::orchestrator::ConstructorSource { path, name })
+                        })
+                        .collect()
+                });
             match crate::orchestrator::resume_constructor_job_sync(
                 &ctx.paths.root,
                 Arc::clone(&ctx.control),
                 &job_id,
+                new_sources,
             ) {
                 Ok(job) => {
                     let state = ctx
@@ -3287,7 +3308,7 @@ async function resumeConstructor(){
   el('constructStatus').textContent='Resuming job '+job.id+' on current destination HEAD…';
   // The resume call blocks until the run ends; refresh so the job shows "running" now, not its stale status.
   const live=setInterval(()=>{loadOrchestrator().catch(()=>{})},3000);setTimeout(()=>{loadOrchestrator().catch(()=>{})},800);
-  try{const r=await api('/api/constructor/resume',{method:'POST',body:{job_id:job.id}});toast('Resume finished: '+((r.job||{}).status||''))}
+  try{const r=await api('/api/constructor/resume',{method:'POST',body:Object.assign({job_id:job.id},constructSourceList.length?{sources:constructSourceList.map(s=>({path:s.path,as:s.as}))}:{})});toast('Resume finished: '+((r.job||{}).status||''))}
   catch(e){toast('Resume failed: '+e.message);el('constructStatus').textContent=e.message}
   finally{clearInterval(live);if(btn)btn.disabled=false;await loadOrchestrator()}
 }

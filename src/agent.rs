@@ -1848,6 +1848,7 @@ impl AgentSession {
         self.messages.push(user_msg.clone());
         self.log_message(&user_msg);
         let mut tool_calls_total = 0usize;
+        let mut empty_nudges = 0usize;
 
         for step in 1..=self.max_steps {
             self.compact_if_needed();
@@ -1865,6 +1866,30 @@ impl AgentSession {
             } else {
                 Some(reply.content.trim().to_string())
             };
+            // Reasoning models (gpt-oss, qwen3, Muse) sometimes spend a whole
+            // reply thinking and return no text and no tool call. That is not
+            // a finished answer: nudge them to act instead of ending the turn.
+            if !has_calls && content_opt.is_none() && empty_nudges < 2 && step < self.max_steps {
+                empty_nudges += 1;
+                let truncated = reply.finish_reason == "length";
+                if truncated {
+                    self.max_output_tokens = (self.max_output_tokens.max(1024) * 2).min(32_768);
+                }
+                self.log_internal(json!({
+                    "type": "empty_reply_nudge",
+                    "step": step,
+                    "finish_reason": reply.finish_reason,
+                    "max_output_tokens": self.max_output_tokens,
+                }));
+                let nudge = Message::user(if truncated {
+                    "Your last reply ran out of output tokens before producing anything. Keep reasoning short and act now: call a tool (write_file, edit_file, run_command, read_file, ...) or give your final answer."
+                } else {
+                    "Your last reply was empty. Continue the task now: call a tool (write_file, edit_file, run_command, read_file, ...) or, if the task is complete, give your final answer."
+                });
+                self.messages.push(nudge.clone());
+                self.log_message(&nudge);
+                continue;
+            }
             let assistant = Message::assistant(content_opt.clone(), reply.tool_calls.clone());
             self.messages.push(assistant.clone());
             self.log_message(&assistant);

@@ -2055,11 +2055,20 @@ pub fn resume_constructor_job_sync(
     root: &Path,
     state: Arc<Mutex<ControlState>>,
     job_id: &str,
+    new_sources: Option<Vec<ConstructorSource>>,
 ) -> Result<ConstructorJob, String> {
     let (plan, job) = {
-        let st = state
+        let mut st = state
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
+        // Source folders added after the job started apply to the resume.
+        if let Some(ns) = new_sources.filter(|v| !v.is_empty()) {
+            if let Some(j) = st.constructor.as_mut() {
+                if j.id == job_id && j.status != "running" {
+                    j.sources = ns;
+                }
+            }
+        }
         let plan = st
             .plan
             .clone()

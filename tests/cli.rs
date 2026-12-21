@@ -8167,3 +8167,37 @@ fn dashboard_restart_reexecs_on_same_port_and_token() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn empty_reasoning_reply_is_nudged_not_treated_as_done() {
+    let env = TestEnv::new();
+    env.write("hello.txt", "hello harness\n");
+    env.rust_fixture();
+    let empty_length = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": "", "reasoning_content": "thinking..."}, "finish_reason": "length"}]
+    })
+    .to_string();
+    let (base, rx) = scripted_server(vec![
+        empty_length,
+        tool_call("call_1", "read_file", r#"{"path":"hello.txt"}"#),
+        final_msg("The file says hello harness."),
+    ]);
+    let out = env.run_env(
+        &["launch", "Read hello.txt and report it", "--yes"],
+        &[("HARNESS_BASE_URL", &base), ("HARNESS_MODEL", "fake-model")],
+    );
+    assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("The file says hello harness."), "{text}");
+    assert!(!text.contains("empty response"), "{text}");
+    let _req1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let req2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        req2.contains("ran out of output tokens"),
+        "nudge missing: {req2}"
+    );
+    assert!(
+        req2.contains("\"max_tokens\":8192"),
+        "max tokens should double: {req2}"
+    );
+}
