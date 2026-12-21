@@ -2007,6 +2007,32 @@ pub fn run_dependency_install(
     }
 }
 
+/// Dependency manifests, lockfiles and ignore files: changing only these is
+/// not delivering a code task.
+fn is_plumbing_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        name,
+        "Cargo.toml"
+            | "Cargo.lock"
+            | "package.json"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "pyproject.toml"
+            | "poetry.lock"
+            | "uv.lock"
+            | "Pipfile"
+            | "Pipfile.lock"
+            | "go.mod"
+            | "go.sum"
+            | "Gemfile"
+            | "Gemfile.lock"
+            | ".gitignore"
+            | ".gitattributes"
+    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+}
+
 /// Canonical task kind or empty.
 fn normalize_task_kind(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -2980,8 +3006,30 @@ fn run_constructor_job(
                         .ok()
                         .and_then(|s| s.trim().parse::<usize>().ok())
                         .unwrap_or(0);
-                        if ahead == 0 {
-                            // Worker finished but committed nothing: clean up and retry.
+                        // A code/test task that only touched dependency manifests,
+                        // lockfiles or ignore files delivered nothing, even if the
+                        // old tests still pass. Treat it like no changes.
+                        let changed: Vec<String> = if ahead > 0 {
+                            tasks::git(
+                                &dest,
+                                &["diff", "--name-only", &format!("HEAD...{}", ct.branch)],
+                            )
+                            .map(|s| {
+                                s.lines()
+                                    .map(|l| l.trim().to_string())
+                                    .filter(|l| !l.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let plumbing_only = ahead > 0
+                            && matches!(kind.as_str(), "code" | "test")
+                            && !changed.is_empty()
+                            && changed.iter().all(|f| is_plumbing_file(f));
+                        if ahead == 0 || plumbing_only {
+                            // Worker finished but committed nothing real: clean up and retry.
                             if !ct.worktree.is_empty() {
                                 let _ = tasks::git(
                                     &dest,
@@ -3000,7 +3048,12 @@ fn run_constructor_job(
                                 .and_then(|rest| rest.split('/').next())
                                 .and_then(|n| n.trim().parse::<usize>().ok())
                                 .unwrap_or(0);
-                            let feedback = if budget_exhausted {
+                            let feedback = if plumbing_only {
+                                format!(
+                                    "Attempt {attempts} only changed dependency/config files ({}) — none of the task's actual code (Steps: {steps_used}/{effective_steps}). This task needs real source changes: write the code it describes in the source files (e.g. src/) plus a test that exercises it. Edit dependency files only as needed for that code, and commit working partial progress early.",
+                                    changed.join(", ")
+                                )
+                            } else if budget_exhausted {
                                 format!(
                                     "Attempt {attempts} made NO committed file changes (Steps: {steps_used}/{effective_steps}). You ran out of steps before committing. Commit working partial progress early."
                                 )
@@ -3023,6 +3076,7 @@ fn run_constructor_job(
                             // Analyze/docs tasks produce a file tests can't
                             // prove, so they still need changes.
                             let satisfied = if attempts >= max_attempts
+                                && !plumbing_only
                                 && !matches!(kind.as_str(), "analyze" | "docs")
                             {
                                 let gate_final = i + 1 >= plan.tasks.len();

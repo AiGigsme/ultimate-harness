@@ -7892,6 +7892,148 @@ fn constructor_no_changes_with_passing_checks_counts_as_done() {
 }
 
 #[test]
+fn constructor_manifest_only_change_on_code_task_is_not_done() {
+    let env = TestEnv::new();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let dest = env.root.join("resume-built");
+    fs::create_dir_all(&dest).unwrap();
+    let init_out = Command::new(bin())
+        .args(["init", "--quiet"])
+        .current_dir(&dest)
+        .env("HARNESS_HOME", &env.home)
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "dest init failed");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, stderr(&out));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "t@example.test"]);
+    fs::write(dest.join("base.txt"), "base\n").unwrap();
+    fs::create_dir_all(dest.join("tests")).unwrap();
+    fs::write(
+        dest.join("tests/test_base.py"),
+        "import unittest\n\nclass BaseTest(unittest.TestCase):\n    def test_base(self):\n        self.assertTrue(True)\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "base"]);
+    let verify_cmd =
+        "python3 -c \"import os,sys; sys.exit(0 if os.path.exists('base.txt') else 1)\"";
+    let plan = serde_json::json!({
+        "id": "plan-resume",
+        "project_name": "resume-demo",
+        "goal": "resume failed tasks",
+        "summary": "three tasks",
+        "stack": ["python"],
+        "tasks": [
+            {"id": "p1", "title": "Base task", "description": "base", "status": "done", "note": "merged"},
+            {"id": "p2", "title": "Fix task", "description": "Create fix.txt", "status": "failed", "note": "failed"},
+            {"id": "p3", "title": "Later task", "description": "Create later.txt and uh-tool.json", "status": "skipped", "note": "skipped"}
+        ],
+        "model": "worker-model",
+        "created_at": "2026-12-20T00:00:00Z",
+        "origin": {"candidate_id": "n_cand", "gap_ids": [], "pull": 1.0, "created_at": "2026-12-20T00:00:00Z"},
+        "require_tests": true,
+        "sources": [],
+        "verify": [{"name": "basecheck", "command": verify_cmd}]
+    });
+    let job = serde_json::json!({
+        "id": "construct-resume-1",
+        "plan_id": "plan-resume",
+        "status": "partial",
+        "project_dir": dest.to_string_lossy(),
+        "model": "ollama:worker-model",
+        "merged": 1,
+        "failed": 1,
+        "empty": 0,
+        "verified": 1,
+        "verify_failed": 2,
+        "merged_unverified": 0,
+        "total_tasks": 3,
+        "require_tests": true,
+        "worker_max_steps": 30,
+        "sandbox_mode": "none",
+        "note": "partial earlier"
+    });
+    fs::write(
+        env.home.join("orchestrator.json"),
+        serde_json::json!({"goal": "g", "plan": plan, "constructor": job}).to_string(),
+    )
+    .unwrap();
+    let mind_dir = env.home.join("mind");
+    fs::create_dir_all(&mind_dir).unwrap();
+    fs::write(
+        mind_dir.join("nodes.jsonl"),
+        serde_json::json!({"op":"upsert","node":{"id":"n_cand","kind":"candidate","key":"test:n_cand","title":"Resume tool","body":"built","source":{"origin":"scout"},"status":"proposed","demand":0.0,"pull":0.0,"occurrences":1,"sessions":[],"created":"2026-12-20T00:00:00Z","updated":"2026-12-20T00:00:00Z","last_reinforced":"2026-12-20T00:00:00Z","meta":{"build_eligible":true,"archived":false,"promotion":{"status":"partial","dest":dest.to_string_lossy(),"plan_id":"plan-resume","job_id":"construct-resume-1"}}}}).to_string()
+            + "\n",
+    )
+    .unwrap();
+    fs::write(mind_dir.join("edges.jsonl"), "").unwrap();
+    let (planner_base, _planner_rx) = scripted_server(vec![
+        final_msg(r#"{"instruction":"Create fix.txt"}"#),
+        final_msg(r#"{"instruction":"Create fix.txt"}"#),
+        final_msg(r#"{"instruction":"Create later.txt"}"#),
+        final_msg(r#"{"instruction":"Create later.txt"}"#),
+    ]);
+    let w = || {
+        tool_call(
+            "call_w",
+            "write_file",
+            r#"{"path":"Cargo.toml","content":"[package]\nname = \"x\"\nversion = \"0.1.0\"\n"}"#,
+        )
+    };
+    let (builder_base, _builder_rx) = scripted_server(vec![
+        w(),
+        final_msg("Added dependencies."),
+        w(),
+        final_msg("Added dependencies again."),
+        w(),
+        final_msg("Added dependencies."),
+        w(),
+        final_msg("Added dependencies again."),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let out = env.run(&["constructor", "resume", "construct-resume-1", "--json"]);
+    assert!(
+        out.status.success(),
+        "resume failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let res: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let log = res["job"]["log"].to_string();
+    assert!(
+        log.contains("only changed dependency/config files (Cargo.toml)"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("already satisfied"),
+        "manifest-only must never count as done: {log}"
+    );
+    assert_eq!(
+        res["job"]["merged"], 1,
+        "only the original task 1 merge: {res}"
+    );
+}
+
+#[test]
 fn constructor_routes_tasks_to_roster_roles_by_kind() {
     let env = TestEnv::new();
     env.run(&["init", "--quiet"]);
