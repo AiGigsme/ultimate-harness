@@ -89,10 +89,35 @@ pub struct Plan {
     pub require_tests: Option<bool>,
     #[serde(default)]
     pub sources: Vec<String>,
+    /// Existing projects on this machine (not selected) that the Orchestrator
+    /// chose to reuse or learn from; mounted read-only like targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reuse: Vec<ReuseTarget>,
     /// Optional Constructor verify chain (v0.16 bench-8). Empty -> trusted
     /// .harness/verify.json -> detected test command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verify: Vec<VerifyStep>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ReuseTarget {
+    pub path: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub why: String,
+}
+
+/// Something already on this machine the Orchestrator can weigh against the
+/// goal: an unselected Mind Map project or a configured MCP server.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Capability {
+    pub kind: String, // "project" | "mcp"
+    pub name: String,
+    pub path: String,
+    pub summary: String,
+    pub score: f64,
+    pub matched: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -537,6 +562,176 @@ fn simple_complete(
     Err(last_err)
 }
 
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "make", "build", "want", "using",
+    "use", "new", "app", "tool", "tools", "every", "each", "day", "about", "your", "will", "can",
+    "get", "gets", "set", "should", "would", "could", "have", "has", "are", "was", "but", "not",
+    "all", "any", "out", "via", "its", "then", "than", "also", "just", "like", "create", "creates",
+    "project", "code", "file", "files", "run", "runs",
+];
+
+fn goal_tokens(text: &str) -> std::collections::BTreeSet<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3 && !STOPWORDS.contains(w))
+        .map(|w| w.trim_end_matches('s').to_string())
+        .filter(|w| w.len() >= 3)
+        .collect()
+}
+
+/// README / manifest description for a project dir, capped.
+fn project_blurb(dir: &Path) -> String {
+    for name in ["README.md", "readme.md", "README", "README.txt"] {
+        if let Ok(t) = fs::read_to_string(dir.join(name)) {
+            let cleaned: String = t
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("![") && !l.trim().starts_with("```"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return truncate_chars(
+                cleaned
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .as_str(),
+                600,
+            );
+        }
+    }
+    for name in ["Cargo.toml", "package.json", "pyproject.toml"] {
+        if let Ok(t) = fs::read_to_string(dir.join(name)) {
+            if let Some(line) = t.lines().find(|l| l.contains("description")) {
+                return truncate_chars(line.trim(), 300);
+            }
+        }
+    }
+    String::new()
+}
+
+/// Rank unselected projects and MCP servers by overlap with the goal.
+/// `projects` are (name, path) pairs from the PC Mind Map.
+pub fn rank_capabilities(
+    goal: &str,
+    selected: &[String],
+    projects: &[(String, String)],
+    mcp: &[(String, String)],
+    limit: usize,
+) -> Vec<Capability> {
+    let want = goal_tokens(goal);
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let sel: std::collections::BTreeSet<String> = selected
+        .iter()
+        .map(|p| {
+            fs::canonicalize(p)
+                .map(|c| c.to_string_lossy().to_string())
+                .unwrap_or_else(|_| p.clone())
+        })
+        .collect();
+    let mut out: Vec<Capability> = Vec::new();
+    for (name, path) in projects {
+        let canon = fs::canonicalize(path)
+            .map(|c| c.to_string_lossy().to_string())
+            .unwrap_or_else(|_| path.clone());
+        if sel.contains(&canon) {
+            continue;
+        }
+        let blurb = project_blurb(Path::new(path));
+        let have = goal_tokens(&format!("{name} {blurb}"));
+        let matched: Vec<String> = want.intersection(&have).cloned().collect();
+        if matched.is_empty() {
+            continue;
+        }
+        // Name hits count double: a project named for the thing is a strong signal.
+        let name_toks = goal_tokens(name);
+        let score =
+            matched.len() as f64 + matched.iter().filter(|m| name_toks.contains(*m)).count() as f64;
+        out.push(Capability {
+            kind: "project".into(),
+            name: name.clone(),
+            path: canon,
+            summary: blurb,
+            score,
+            matched,
+        });
+    }
+    for (name, command) in mcp {
+        let have = goal_tokens(&format!("{name} {command}"));
+        let matched: Vec<String> = want.intersection(&have).cloned().collect();
+        if matched.is_empty() {
+            continue;
+        }
+        out.push(Capability {
+            kind: "mcp".into(),
+            name: name.clone(),
+            path: String::new(),
+            summary: format!("MCP server `{name}` ({command}) configured for this workspace"),
+            score: matched.len() as f64 * 2.0,
+            matched,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.name.cmp(&b.name))
+    });
+    out.truncate(limit);
+    out
+}
+
+/// Only paths that came from the inventory are accepted, never arbitrary
+/// model-supplied paths (a plan can't mount ~/.ssh by naming it).
+fn accepted_reuse(raw: &[RawReuse], capabilities: &[Capability]) -> Vec<ReuseTarget> {
+    let mut reuse: Vec<ReuseTarget> = Vec::new();
+    for r in raw {
+        let want = r.path.trim().trim_end_matches('/');
+        if want.is_empty() {
+            continue;
+        }
+        if let Some(c) = capabilities.iter().find(|c| {
+            c.kind == "project" && !c.path.is_empty() && (c.path == want || c.name == want)
+        }) {
+            if !reuse.iter().any(|x| x.path == c.path) {
+                reuse.push(ReuseTarget {
+                    path: c.path.clone(),
+                    name: c.name.clone(),
+                    why: truncate_chars(r.why.trim(), 240),
+                });
+            }
+        }
+    }
+    reuse
+}
+
+fn capability_context(caps: &[Capability]) -> String {
+    if caps.is_empty() {
+        return "(nothing else on this machine matched the goal)".to_string();
+    }
+    caps.iter()
+        .map(|c| {
+            format!(
+                "- [{}] {}{} — matched: {} — {}",
+                c.kind,
+                c.name,
+                if c.path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", c.path)
+                },
+                c.matched.join(", "),
+                if c.summary.is_empty() {
+                    "(no README)".to_string()
+                } else {
+                    c.summary.clone()
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn selected_context(selected: &[String]) -> String {
     if selected.is_empty() {
         return "(no PC Mind Map targets selected — design a greenfield project)".to_string();
@@ -576,6 +771,10 @@ Be concise and practical. When asked for a plan, return ONLY strict JSON with th
 {\"project_name\":\"short-kebab-name\",\"summary\":\"2-4 sentences\",\"stack\":[\"language/tools\"],\
 \"tasks\":[{\"title\":\"short task title\",\"description\":\"self-contained coding task for a worker agent\",\"kind\":\"setup|code|analyze|test|docs\"}],\
 \"verify\":[{\"name\":\"optional extra check name\",\"command\":\"one-line command\",\"risk\":\"build\"}]}. \
+Before designing, check \"Other capabilities on this machine\": if an existing project or MCP server already does part of the goal \
+(for example it already integrates the service the goal needs), reuse or learn from it instead of re-inventing it, and never invent an API \
+an existing project already shows how to reach. List each one you rely on in \"use_existing\":[{\"path\":\"exact path from that list\",\"why\":\"one sentence\"}] \
+— those projects are mounted read-only for the workers; reference them in task descriptions by their folder name under .harness/sources/. \
 Provide 2-6 concrete, independent tasks suitable for a local worker coding agent in a fresh git repo. \
 Tag each task with a kind (setup = project/config/dependency scaffolding, code = implementing features, analyze = reading sources and writing a report only, test = writing tests, docs = documentation); kinds route tasks to different worker models. \
 An analyze task must only write its report file, never new code or tests. \
@@ -635,6 +834,16 @@ struct RawPlan {
     tasks: Vec<RawTask>,
     #[serde(default)]
     verify: Vec<VerifyStep>,
+    #[serde(default)]
+    use_existing: Vec<RawReuse>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawReuse {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    why: String,
 }
 
 fn clean_verify_steps(raw: Vec<VerifyStep>) -> Vec<VerifyStep> {
@@ -784,6 +993,17 @@ pub fn generate_plan(
     generate_plan_with_extra(root, selected, goal, None)
 }
 
+/// [`generate_plan`] that also weighs `capabilities` (unselected projects and
+/// MCP servers already on this machine) and records which ones it reuses.
+pub fn generate_plan_with_capabilities(
+    root: &Path,
+    selected: &[String],
+    goal: &str,
+    capabilities: &[Capability],
+) -> Result<(Plan, RouteInfo), String> {
+    generate_plan_inner(root, selected, goal, None, capabilities)
+}
+
 /// Like [`generate_plan`], appending extra system instructions (used by
 /// Promoted Candidate origin plans to include the uh-tool.json manifest format).
 pub fn generate_plan_with_extra(
@@ -792,14 +1012,25 @@ pub fn generate_plan_with_extra(
     goal: &str,
     extra_system: Option<&str>,
 ) -> Result<(Plan, RouteInfo), String> {
+    generate_plan_inner(root, selected, goal, extra_system, &[])
+}
+
+fn generate_plan_inner(
+    root: &Path,
+    selected: &[String],
+    goal: &str,
+    extra_system: Option<&str>,
+    capabilities: &[Capability],
+) -> Result<(Plan, RouteInfo), String> {
     let goal = goal.trim();
     if goal.is_empty() {
         return Err("enter a goal or design brief for the Orchestrator first".to_string());
     }
     let route = resolve_route(root, Some("director"), &[])?;
     let mut system = format!(
-        "{ORCH_SYSTEM}\n\nSelected PC targets:\n{}",
-        selected_context(selected)
+        "{ORCH_SYSTEM}\n\nSelected PC targets:\n{}\n\nOther capabilities on this machine (not selected), ranked by overlap with the goal:\n{}",
+        selected_context(selected),
+        capability_context(capabilities)
     );
     if let Some(extra) = extra_system {
         system.push_str("\n\n");
@@ -860,6 +1091,7 @@ pub fn generate_plan_with_extra(
             kind: String::new(),
         });
     }
+    let reuse = accepted_reuse(&raw.use_existing, capabilities);
     let stack: Vec<String> = raw
         .stack
         .into_iter()
@@ -880,6 +1112,7 @@ pub fn generate_plan_with_extra(
         origin: None,
         require_tests: None,
         sources: Vec::new(),
+        reuse,
         verify: clean_verify_steps(raw.verify.clone()),
     };
     Ok((plan, route.info))
@@ -1936,9 +2169,15 @@ fn sources_from_targets(plan: &Plan, dest: &Path, harness_home: &Path) -> Vec<Co
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from);
-    for t in &plan.targets {
+    let all: Vec<String> = plan
+        .targets
+        .iter()
+        .cloned()
+        .chain(plan.reuse.iter().map(|r| r.path.clone()))
+        .collect();
+    for t in &all {
         let p = Path::new(t.trim());
-        if !p.is_dir() {
+        if !p.is_dir() || out.iter().any(|s| s.path == t.trim()) {
             continue;
         }
         let base: String = p
@@ -4460,6 +4699,84 @@ mod constructor_path_tests {
         assert_eq!(resumable_task_indices(plan, &job.status), vec![1, 2]);
         // Not running: untouched.
         assert!(!recover_interrupted(&mut st));
+    }
+
+    #[test]
+    fn capabilities_rank_unselected_projects_and_reuse_accepts_only_inventory_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |name: &str, readme: &str| {
+            let d = tmp.path().join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("README.md"), readme).unwrap();
+            d.to_string_lossy().to_string()
+        };
+        let c0fi = mk(
+            "c0fi",
+            "Visual workflow orchestration engine with an MCP stdio bridge.",
+        );
+        let mcprs = mk(
+            "mcprs",
+            "# MCPrs\nBots that connect to MCP servers (Suno, Replit, LinkedIn) and run daily routines.\n![shot](x.png)",
+        );
+        let other = mk("diesel-parts", "Truck parts storefront.");
+        let projects = vec![
+            ("c0fi".to_string(), c0fi.clone()),
+            ("mcprs".to_string(), mcprs.clone()),
+            ("diesel-parts".to_string(), other),
+        ];
+        let goal = "build an mcp bot with suno to create a colombian love song that gets scheduled and repeats every day";
+        let caps = rank_capabilities(
+            goal,
+            std::slice::from_ref(&c0fi),
+            &projects,
+            &[("suno-mcp".into(), "npx suno-mcp".into())],
+            6,
+        );
+        let names: Vec<&str> = caps.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"mcprs"), "{names:?}");
+        assert!(names.contains(&"suno-mcp"), "{names:?}");
+        assert!(
+            !names.contains(&"c0fi"),
+            "selected target must not be re-listed: {names:?}"
+        );
+        assert!(
+            !names.contains(&"diesel-parts"),
+            "unrelated project listed: {names:?}"
+        );
+        let m = caps.iter().find(|c| c.name == "mcprs").unwrap();
+        assert!(m.matched.contains(&"suno".to_string()), "{:?}", m.matched);
+        assert!(capability_context(&caps).contains("mcprs"));
+        let mcprs_canon = fs::canonicalize(&mcprs)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let raw = vec![
+            RawReuse {
+                path: mcprs_canon.clone(),
+                why: "already has Suno + routines".into(),
+            },
+            RawReuse {
+                path: "/etc".into(),
+                why: "nope".into(),
+            },
+            RawReuse {
+                path: "mcprs".into(),
+                why: "dup by name".into(),
+            },
+        ];
+        let reuse = accepted_reuse(&raw, &caps);
+        assert_eq!(reuse.len(), 1, "{reuse:?}");
+        assert_eq!(reuse[0].path, mcprs_canon);
+        // Reused projects are mounted like targets.
+        let plan = Plan {
+            targets: vec![c0fi.clone()],
+            reuse,
+            ..Default::default()
+        };
+        let srcs =
+            sources_from_targets(&plan, &tmp.path().join("out/dest"), &tmp.path().join("hh"));
+        let names: Vec<&str> = srcs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["c0fi", "mcprs"], "{srcs:?}");
     }
 
     #[test]

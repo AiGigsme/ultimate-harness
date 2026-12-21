@@ -3770,6 +3770,10 @@ fn p12_visual_orchestrator_constructor_mindmap_and_sandbox() {
         plan_req.contains("alpha-project"),
         "plan request missing selected target context"
     );
+    assert!(
+        plan_req.contains("Other capabilities on this machine"),
+        "plan request must weigh other local capabilities"
+    );
 
     // Constructor builds the plan in a fresh project using the worker route.
     let dest = env.root.join("built-project");

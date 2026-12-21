@@ -1263,11 +1263,31 @@ fn api(
                     }
                 })
                 .unwrap_or_default();
-            let (plan, route) =
-                match crate::orchestrator::generate_plan(&ctx.paths.root, &selected, &goal) {
-                    Ok(v) => v,
-                    Err(e) => return json_err(e),
-                };
+            // Weigh everything else already on this machine, not only the
+            // selected targets: other Mind Map projects and MCP servers.
+            let map = load_mindmap(ctx, false);
+            let projects: Vec<(String, String)> = map
+                .projects
+                .iter()
+                .map(|p| (p.name.clone(), p.path.clone()))
+                .collect();
+            let mcp: Vec<(String, String)> = crate::mcp_client::load_server_configs(&ctx.paths)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| c.enabled)
+                .map(|c| (c.name, c.command))
+                .collect();
+            let capabilities =
+                crate::orchestrator::rank_capabilities(&goal, &selected, &projects, &mcp, 6);
+            let (plan, route) = match crate::orchestrator::generate_plan_with_capabilities(
+                &ctx.paths.root,
+                &selected,
+                &goal,
+                &capabilities,
+            ) {
+                Ok(v) => v,
+                Err(e) => return json_err(e),
+            };
             let mut st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
             st.goal = plan.goal.clone();
             st.plan = Some(plan.clone());
@@ -1277,6 +1297,7 @@ fn api(
                 "ok": true,
                 "plan": plan,
                 "route": route,
+                "capabilities": capabilities,
                 "state": st.clone(),
             }))
         }
@@ -3260,8 +3281,8 @@ function renderOrchPlan(plan){
     return;
   }
   const tasks=(plan.tasks||[]).map(t=>`<div class="taskrow"><div class="ttl">${esc(t.title)} <span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div><div class="desc">${esc(t.description||'')}</div>${t.note?`<div class="desc">${esc(t.note)}</div>`:''}</div>`).join('');
-  if(meta)meta.innerHTML=`<b>${esc(plan.project_name)}</b> <span class="muted">· ${esc(plan.model||'')} · ${esc(plan.created_at||'')}</span><div class="sp"></div><div>${esc(plan.summary||'')}</div><div class="sp"></div><div class="row">${(plan.stack||[]).map(x=>`<span class="badge">${esc(x)}</span>`).join('')}</div><div class="sp"></div><div class="muted">Goal: ${esc(plan.goal||'')}</div>`;
-  if(prev)prev.innerHTML=`<b>${esc(plan.project_name)}</b><div class="muted">${esc(plan.summary||'')}</div><div class="sp"></div><div class="muted">${(plan.tasks||[]).length} task(s) · model ${esc(plan.model||'')}</div><div class="sp"></div>${(plan.tasks||[]).slice(0,4).map(t=>`<div class="kv"><span>${esc(t.title)}</span><span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div>`).join('')}`;
+  if(meta)meta.innerHTML=`<b>${esc(plan.project_name)}</b> <span class="muted">· ${esc(plan.model||'')} · ${esc(plan.created_at||'')}</span><div class="sp"></div><div>${esc(plan.summary||'')}</div><div class="sp"></div><div class="row">${(plan.stack||[]).map(x=>`<span class="badge">${esc(x)}</span>`).join('')}</div><div class="sp"></div><div class="muted">Goal: ${esc(plan.goal||'')}</div>${(plan.reuse||[]).length?`<div class="sp"></div><div><b>Reusing from this machine:</b> ${(plan.reuse||[]).map(r=>`<span class="badge ok" title="${escAttr(r.path)}">${esc(r.name||r.path)}</span> <span class="muted">${esc(r.why||'')}</span>`).join('<br>')}</div>`:''}`;
+  if(prev)prev.innerHTML=`<b>${esc(plan.project_name)}</b><div class="muted">${esc(plan.summary||'')}</div><div class="sp"></div><div class="muted">${(plan.tasks||[]).length} task(s) · model ${esc(plan.model||'')}</div>${(plan.reuse||[]).length?`<div class="sp"></div><div><b>Reusing:</b> ${(plan.reuse||[]).map(r=>`<span class="badge ok" title="${escAttr((r.why||'')+' — '+r.path)}">${esc(r.name||r.path)}</span>`).join(' ')}</div>`:''}<div class="sp"></div>${(plan.tasks||[]).slice(0,4).map(t=>`<div class="kv"><span>${esc(t.title)}</span><span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div>`).join('')}`;
   if(el('constructTasks'))el('constructTasks').innerHTML=tasks||'<span class="muted">No tasks in plan.</span>';
   const cr=el('constructPath');
   if(cr&&!cr.value.trim()&&orchData&&orchData.suggested_destination)cr.value=orchData.suggested_destination;
