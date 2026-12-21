@@ -309,6 +309,9 @@ pub struct HierarchyConfig {
     pub director: RoleConfig,
     #[serde(default)]
     pub worker: RoleConfig,
+    /// Constructor Manager (directs each task); empty = use the director.
+    #[serde(default, skip_serializing_if = "RoleConfig::is_empty")]
+    pub manager: RoleConfig,
     /// Optional Scout route role (v0.14); defaults to worker via fallback.
     #[serde(default)]
     pub scout: RoleConfig,
@@ -469,6 +472,7 @@ impl Config {
         let hierarchy_role = match key.as_str() {
             "director" => Some(&self.hierarchy.director),
             "worker" => Some(&self.hierarchy.worker),
+            "manager" => Some(&self.hierarchy.manager),
             "scout" => Some(&self.hierarchy.scout),
             _ => None,
         }
@@ -1036,6 +1040,29 @@ mod tests {
 #[cfg(test)]
 mod mind_config_tests {
     use super::*;
+
+    #[test]
+    fn manager_role_is_optional_and_resolves_when_set() {
+        let mut c = Config::default();
+        assert!(
+            c.role_config("manager").is_none(),
+            "empty manager falls back to director"
+        );
+        c.hierarchy.manager = RoleConfig {
+            provider: "ollama".into(),
+            model: "qwen3.6:35b-a3b-64k".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.role_config("Manager").unwrap().model,
+            "qwen3.6:35b-a3b-64k"
+        );
+        let json = serde_json::to_string(&HierarchyConfig::default()).unwrap();
+        assert!(
+            !json.contains("manager"),
+            "empty manager is not serialized: {json}"
+        );
+    }
 
     #[test]
     fn default_mind_config_values_and_reserved_roundtrip() {

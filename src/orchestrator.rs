@@ -2463,7 +2463,8 @@ pub fn resume_constructor_job_sync(
         .as_deref()
         .and_then(|s| SandboxMode::parse(s).ok());
     let route = resolve_route(root, Some("worker"), &["director"])?;
-    let director = resolve_route(root, Some("director"), &[]).ok();
+    // Manager directs each task; falls back to the director (Orchestrator).
+    let director = resolve_route(root, Some("manager"), &["director"]).ok();
     let user_home = std::env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
@@ -3723,7 +3724,8 @@ pub fn start_constructor_with_options(
         .unwrap_or(base_cfg.constructor.worker_max_steps)
         .clamp(5, 100);
     let route = resolve_route(root, Some("worker"), &["director"])?;
-    let director = resolve_route(root, Some("director"), &[]).ok();
+    // Manager directs each task; falls back to the director (Orchestrator).
+    let director = resolve_route(root, Some("manager"), &["director"]).ok();
     let dest = expand_destination(destination)?;
     // No folders given: use the Mind Map targets the plan was designed from.
     let requested_sources = if opts.sources.is_empty() {
