@@ -147,6 +147,17 @@ pub fn builtin_profiles() -> Vec<ProviderProfile> {
             note: "La Plateforme OpenAI-compatible API.",
         },
         ProviderProfile {
+            id: "meta",
+            name: "Meta (Muse)",
+            api: ApiKind::OpenAiCompatible,
+            base_url: "https://api.meta.ai/v1",
+            env_key: "MODEL_API_KEY",
+            local: false,
+            context_tokens: 1_048_576,
+            default_model: "muse-ember-1.1",
+            note: "Meta Model API (Muse Spark / Muse Ember), OpenAI-compatible chat completions.",
+        },
+        ProviderProfile {
             id: "xai",
             name: "xAI",
             api: ApiKind::OpenAiCompatible,
@@ -197,6 +208,7 @@ pub fn builtin_profiles() -> Vec<ProviderProfile> {
 pub fn canonical_provider_id(id: &str) -> String {
     match id.trim().to_ascii_lowercase().as_str() {
         "grok" | "x-ai" | "xai" => "xai".to_string(),
+        "meta" | "muse" | "meta-ai" | "metaai" => "meta".to_string(),
         "claude" | "anthropic" => "anthropic".to_string(),
         "chatgpt" | "gpt" | "openai" => "openai".to_string(),
         "google" | "gemini" => "gemini".to_string(),
