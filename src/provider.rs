@@ -224,6 +224,20 @@ pub fn key_env_for_provider(raw: &str) -> Result<KeyInfo, String> {
     if trimmed.is_empty() {
         return Err("provider name is required".to_string());
     }
+    // A raw key name (e.g. MODEL_API_KEY for a roster role's api_key_env).
+    if trimmed.len() > 8
+        && trimmed.ends_with("_API_KEY")
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Ok(KeyInfo {
+            provider: trimmed.to_string(),
+            name: trimmed.to_string(),
+            env_key: trimmed.to_string(),
+            local: false,
+        });
+    }
     let low = canonical_provider_id(trimmed);
     if low == "custom" || low == "harness" || low == "default" {
         return Ok(KeyInfo {
@@ -1353,6 +1367,14 @@ pub fn resolve_api_key_for_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_env_accepts_raw_api_key_names() {
+        let k = key_env_for_provider("MODEL_API_KEY").unwrap();
+        assert_eq!(k.env_key, "MODEL_API_KEY");
+        assert_eq!(key_env_for_provider("grok").unwrap().env_key, "XAI_API_KEY");
+        assert!(key_env_for_provider("model_api_key").is_err());
+    }
     use serde_json::json;
 
     fn fake_env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {

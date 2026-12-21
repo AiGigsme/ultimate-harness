@@ -6143,7 +6143,7 @@ fn cmd_keys(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh keys [list] [--json] | uh keys set <provider> [--from-env VAR] | uh keys remove <provider>\n\nManage provider API keys/secrets outside project files and Git history: macOS uses the login Keychain (OS-encrypted at rest); other platforms / HARNESS_SECRETS_BACKEND=file use ~/.ultimate-harness/secrets.json (mode 0600). Keys are resolved only at runtime, never returned by status/dashboard/list, and env vars take precedence.\n\nProviders accept friendly aliases: grok → xai (XAI_API_KEY), claude → anthropic (ANTHROPIC_API_KEY), chatgpt → openai (OPENAI_API_KEY), gemini (GEMINI_API_KEY), groq (GROQ_API_KEY), deepseek, openrouter, mistral, together, fireworks, custom (HARNESS_API_KEY). Local providers (ollama/lmstudio/llamacpp) need no key.\n\nExamples:\n  uh keys set grok                  # hidden prompt (or pipe key on stdin)\n  XAI_API_KEY=... uh keys set xai --from-env XAI_API_KEY\n  uh keys list\n  uh models --provider grok         # test connection + list available models\n  uh keys remove grok\n  uh model grok-4 --provider grok   # save non-secret provider/model selection\n  uh hierarchy set --director grok:grok-4 --worker ollama:qwen3-coder:30b"
+            "USAGE: uh keys [list] [--json] | uh keys set <provider> [--from-env VAR] | uh keys remove <provider>\n\nManage provider API keys/secrets outside project files and Git history: macOS uses the login Keychain (OS-encrypted at rest); other platforms / HARNESS_SECRETS_BACKEND=file use ~/.ultimate-harness/secrets.json (mode 0600). Keys are resolved only at runtime, never returned by status/dashboard/list, and env vars take precedence.\n\nProviders accept friendly aliases: grok → xai (XAI_API_KEY), claude → anthropic (ANTHROPIC_API_KEY), chatgpt → openai (OPENAI_API_KEY), gemini (GEMINI_API_KEY), groq (GROQ_API_KEY), deepseek, openrouter, mistral, together, fireworks, custom (HARNESS_API_KEY). Local providers (ollama/lmstudio/llamacpp) need no key. A raw NAME_API_KEY (e.g. MODEL_API_KEY) stores a key for a roster role's api_key_env.\n\nExamples:\n  uh keys set grok                  # hidden prompt (or pipe key on stdin)\n  XAI_API_KEY=... uh keys set xai --from-env XAI_API_KEY\n  uh keys set MODEL_API_KEY         # key for a roster role (api_key_env)\n  uh keys list\n  uh models --provider grok         # test connection + list available models\n  uh keys remove grok\n  uh model grok-4 --provider grok   # save non-secret provider/model selection\n  uh hierarchy set --director grok:grok-4 --worker ollama:qwen3-coder:30b"
         );
         return 0;
     }
@@ -6303,9 +6303,15 @@ fn cmd_keys(args: &[String]) -> i32 {
                         "Note: environment variable {env_key} is also set and takes precedence for this shell."
                     ));
                 }
-                ui::info(&format!(
-                    "Select a model with `uh model <model> --provider {canon}`, then run `uh doctor`."
-                ));
+                if canon == env_key {
+                    ui::info(&format!(
+                        "Use it from a roster role: set its API key env to {env_key} (Controls → Model roster)."
+                    ));
+                } else {
+                    ui::info(&format!(
+                        "Select a model with `uh model <model> --provider {canon}`, then run `uh doctor`."
+                    ));
+                }
             }
             0
         }
