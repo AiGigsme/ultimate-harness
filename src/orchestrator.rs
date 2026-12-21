@@ -2138,6 +2138,88 @@ pub fn run_dependency_install(
 
 /// Dependency manifests, lockfiles and ignore files: changing only these is
 /// not delivering a code task.
+/// `uh site call <site> <tool>` promises in a task's text.
+fn promised_site_calls(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("uh site call ") {
+        let after = &rest[i + "uh site call ".len()..];
+        let mut words = after.split_whitespace();
+        let clean = |w: &str| -> String {
+            w.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .to_string()
+        };
+        let (raw_site, raw_tool) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let placeholder = raw_site.contains('<') || raw_tool.contains('<');
+        if let (Some(site), Some(tool)) = (Some(clean(raw_site)), Some(clean(raw_tool))) {
+            if !placeholder
+                && crate::sites::valid_name(&site)
+                && !tool.is_empty()
+                && !out.contains(&(site.clone(), tool.clone()))
+            {
+                out.push((site, tool));
+            }
+        }
+        rest = after;
+    }
+    out
+}
+
+/// Promised site calls that no source file in `root` contains (the tool name
+/// as a literal plus the word "site"). Docs, build output and the harness
+/// folder do not count.
+fn missing_site_calls(root: &Path, task_text: &str) -> Vec<String> {
+    let promised = promised_site_calls(task_text);
+    if promised.is_empty() {
+        return Vec::new();
+    }
+    let mut sources: Vec<String> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let skip = [
+        ".git",
+        ".harness",
+        "target",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        "harness",
+    ];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !skip.contains(&name.as_str()) && sources.len() < 400 {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let ext = p
+                .extension()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if matches!(
+                ext.as_str(),
+                "rs" | "py" | "js" | "ts" | "mjs" | "go" | "sh" | "rb" | "swift" | "java" | "kt"
+            ) {
+                if let Ok(t) = fs::read_to_string(&p) {
+                    sources.push(t);
+                }
+            }
+        }
+    }
+    promised
+        .into_iter()
+        .filter(|(site, tool)| {
+            !sources.iter().any(|t| {
+                t.contains(tool.as_str()) && t.contains("site") && t.contains(site.as_str())
+            })
+        })
+        .map(|(site, tool)| format!("`uh site call {site} {tool}`"))
+        .collect()
+}
+
 fn is_plumbing_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     matches!(
@@ -3314,6 +3396,48 @@ fn run_constructor_job(
                                 ));
                                 final_status = "failed".to_string();
                                 final_note = format!("path sanity check failed: {conflict}");
+                                continue;
+                            }
+                            // Contract: a code task that says the program calls
+                            // `uh site call <site> <tool>` must contain that call
+                            // (not a dry-run stub or a raw endpoint env var).
+                            let missing_calls = if kind == "code" {
+                                missing_site_calls(
+                                    &wt_path,
+                                    &format!("{} {}", task.title, task.description),
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            if !missing_calls.is_empty() {
+                                let msg = format!(
+                                    "The task says the program calls {} but no source file does. UH is already signed in to the site: invoke it with std::process::Command / subprocess as `uh` with args [\"site\", \"call\", <site>, <tool>, <json>] (stub that command in tests). Do not replace it with a dry run, an endpoint env var or your own HTTP client.",
+                                    missing_calls.join(", ")
+                                );
+                                log_job(
+                                    &state,
+                                    format!(
+                                        "Contract check failed ({} attempt {attempts}): {msg}",
+                                        task.title
+                                    ),
+                                );
+                                if !ct.worktree.is_empty() && wt_path.is_dir() {
+                                    let _ = tasks::git(
+                                        &dest,
+                                        &["worktree", "remove", "--force", &ct.worktree],
+                                    );
+                                    let _ = tasks::git(&dest, &["worktree", "prune"]);
+                                }
+                                if !ct.branch.is_empty() {
+                                    let _ = tasks::git(&dest, &["branch", "-D", &ct.branch]);
+                                }
+                                final_status = "failed".to_string();
+                                final_note = format!("contract check failed: {msg}");
+                                if attempts >= max_attempts {
+                                    failed += 1;
+                                    break;
+                                }
+                                last_feedback = Some(format!("Attempt {attempts}: {msg}"));
                                 continue;
                             }
                             let wt_install_feedback = prepare_worktree_deps(
@@ -5797,5 +5921,26 @@ mod verify_chain_tests {
         assert!(out.contains("\"lyrics\""), "{out}");
         assert!(!out.contains("audio-wait"), "{out}");
         assert!(site_tool_schemas(h, "write a README").is_empty());
+    }
+
+    #[test]
+    fn site_call_contract_catches_dry_run_stubs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        fs::create_dir_all(d.join("src")).unwrap();
+        let task = "Execute `uh site call suno audio-create` with the JSON payload";
+        assert_eq!(
+            promised_site_calls(task),
+            vec![("suno".to_string(), "audio-create".to_string())]
+        );
+        assert!(promised_site_calls("call `uh site call <site> <tool>`").is_empty());
+        fs::write(d.join("src/main.rs"), "fn main(){ if std::env::var(\"SUNO_MCP_ENDPOINT\").is_err(){ println!(\"Dry-run\"); } }").unwrap();
+        fs::write(d.join("README.md"), "uh site call suno audio-create").unwrap();
+        assert_eq!(
+            missing_site_calls(d, task),
+            vec!["`uh site call suno audio-create`".to_string()]
+        );
+        fs::write(d.join("src/main.rs"), "fn main(){ std::process::Command::new(\"uh\").args([\"site\",\"call\",\"suno\",\"audio-create\"]); }").unwrap();
+        assert!(missing_site_calls(d, task).is_empty());
     }
 }

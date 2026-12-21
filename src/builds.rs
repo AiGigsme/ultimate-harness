@@ -765,6 +765,7 @@ pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Resul
         "started_at": utc_now_iso(), "finished_at": ""});
     let _ = fs::write(&meta_path, m.to_string());
     let meta_path2 = meta_path.clone();
+    let log_path2 = log_path.clone();
     let id2 = id.clone();
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(RUN_TIMEOUT_SECS);
@@ -780,6 +781,12 @@ pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Resul
                 Err(_) => break ("failed", None),
             }
         };
+        // A clean exit that only printed "dry run" did not do the job.
+        let status = if status == "ok" && log_says_dry_run(&log_path2) {
+            "dry-run"
+        } else {
+            status
+        };
         let mut m2 = m.clone();
         m2["status"] = json!(status);
         m2["exit_code"] = json!(code);
@@ -788,6 +795,21 @@ pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Resul
         let _ = fs::write(&meta_path2, m2.to_string());
     });
     Ok(id)
+}
+
+fn log_says_dry_run(log: &Path) -> bool {
+    let t = fs::read_to_string(log)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let tail: String = t
+        .chars()
+        .rev()
+        .take(4000)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    tail.contains("dry-run") || tail.contains("dry run") || tail.contains("(dry_run)")
 }
 
 fn run_argv(b: &Build) -> Result<(Vec<String>, Option<Runner>), String> {
