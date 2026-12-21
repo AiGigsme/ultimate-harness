@@ -923,13 +923,24 @@ pub fn view(b: &Build) -> Value {
             tail(&t, 3000)
         })
         .unwrap_or_default();
-    let summary = if b.summary.trim().is_empty() {
+    let git_tasks = if exists {
+        merged_task_titles(&dest)
+    } else {
+        Vec::new()
+    };
+    let mut summary = if b.summary.trim().is_empty() {
         readme_blurb(&readme)
     } else {
         b.summary.clone()
     };
+    if summary.trim().is_empty() && !git_tasks.is_empty() {
+        summary = format!("Built tasks: {}", git_tasks.join(", "));
+    }
+    let empty = exists && git_tasks.is_empty() && b.tasks.is_empty() && readme.is_empty();
+    let usable = !b.run_command.is_empty() || runner.is_some() || schedule.is_some();
     json!({
         "id": b.id, "name": b.name, "dest": b.dest, "exists": exists,
+        "empty": empty, "usable": usable,
         "summary": summary, "goal": b.goal, "stack": b.stack, "status": b.status,
         "created_at": b.created_at, "finished_at": b.finished_at, "tasks": b.tasks,
         "history": b.history, "run_command": b.run_command,
@@ -943,6 +954,27 @@ pub fn view(b: &Build) -> Value {
     })
 }
 
+/// Titles of the Constructor tasks merged into a project, oldest first
+/// (from commit subjects "uh task <id>: Task: <title>").
+fn merged_task_titles(dest: &Path) -> Vec<String> {
+    let out = crate::tasks::git(dest, &["log", "--format=%s", "--reverse", "-n", "200"])
+        .unwrap_or_default();
+    let mut titles: Vec<String> = Vec::new();
+    for l in out.lines() {
+        if l.starts_with("Merge ") {
+            continue;
+        }
+        if let Some((_, t)) = l.split_once(": Task: ") {
+            let t = t.trim().to_string();
+            if !t.is_empty() && !titles.contains(&t) {
+                titles.push(t);
+            }
+        }
+    }
+    titles.truncate(8);
+    titles
+}
+
 pub fn list_view() -> Value {
     let home = harness_home();
     if let Some(dir) = default_constructs_dir() {
@@ -950,7 +982,19 @@ pub fn list_view() -> Value {
     }
     let mut builds = load_at(&home);
     builds.sort_by(|a, b| b.finished_at.cmp(&a.finished_at));
-    json!({"builds": builds.iter().map(view).collect::<Vec<_>>()})
+    let mut views: Vec<Value> = builds.iter().map(view).collect();
+    // Scheduled, then runnable, then the rest; newest first within each.
+    let rank = |v: &Value| -> u8 {
+        if v["schedule"].is_object() {
+            0
+        } else if v["usable"] == true {
+            1
+        } else {
+            2
+        }
+    };
+    views.sort_by_key(rank);
+    json!({"builds": views})
 }
 
 #[cfg(test)]
@@ -1043,6 +1087,21 @@ mod tests {
             UH_INIT_COMMIT,
         ]);
         assert!(is_uh_build(&proj));
+        fs::write(proj.join("a.txt"), "x").unwrap();
+        g(&["add", "-A"]);
+        g(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "uh task t-1-2: Task: Make the thing",
+        ]);
+        assert_eq!(
+            merged_task_titles(&proj),
+            vec!["Make the thing".to_string()]
+        );
         assert_eq!(backfill_at(&home, &constructs), 1);
         assert_eq!(backfill_at(&home, &constructs), 0, "no duplicates");
         let b = load_at(&home).remove(0);
