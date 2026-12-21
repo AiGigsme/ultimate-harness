@@ -304,6 +304,10 @@ fn detect_stacks(root: &Path, set: &HashSet<String>, test_signal: bool) -> Vec<S
         "requirements.txt",
         "setup.py",
         "setup.cfg",
+        "requirements-dev.txt",
+        "dev-requirements.txt",
+        "requirements-test.txt",
+        "test-requirements.txt",
     ]
     .iter()
     .find(|m| set.contains(**m))
@@ -318,6 +322,10 @@ fn detect_stacks(root: &Path, set: &HashSet<String>, test_signal: bool) -> Vec<S
             "setup.cfg",
             "pytest.ini",
             "tox.ini",
+            "requirements-dev.txt",
+            "dev-requirements.txt",
+            "requirements-test.txt",
+            "test-requirements.txt",
         ] {
             if set.contains(m) {
                 py_blob.push_str(&read_text(&root.join(m)));

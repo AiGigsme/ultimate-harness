@@ -1135,7 +1135,24 @@ fn verify_dir_at(
     enforce_manifest: bool,
 ) -> VerifyOutcome {
     use crate::bench::risk::effective_class;
-    let mut chain = resolve_verify_chain(plan, project_verify, dir);
+    // Plan-level verify steps describe the finished project (they often import
+    // modules a later task creates), so they gate only the final task. Earlier
+    // tasks are judged by the project's own test command; if none is detected
+    // yet, fall back to the full plan chain as before.
+    let mut chain = if enforce_manifest || plan.verify.is_empty() {
+        resolve_verify_chain(plan, project_verify, dir)
+    } else {
+        let mut early = plan.clone();
+        early.verify.clear();
+        let c = resolve_verify_chain(&early, project_verify, dir);
+        if c.iter()
+            .any(|s| s.command.trim() != "uh adopted check-manifest .")
+        {
+            c
+        } else {
+            resolve_verify_chain(plan, project_verify, dir)
+        }
+    };
     // Origin plans append `uh adopted check-manifest .` to their verify chain,
     // but the uh-tool.json manifest is normally created by a later task. Keep
     // the manifest gate on the final task, not on intermediate tasks that
@@ -1287,7 +1304,8 @@ fn verify_worktree_at(
 ) -> VerifyOutcome {
     let run_id = format!("job-{}-t{}", sanitize_run_part(job_id), task_index);
     let pack_id = format!("verify-{}", sanitize_run_part(job_id));
-    let enforce_manifest = plan.origin.is_none() || task_index >= plan.tasks.len();
+    // "Final gate": plan verify steps and the origin manifest check.
+    let enforce_manifest = task_index >= plan.tasks.len();
     verify_dir_at(
         home,
         wt,
@@ -1377,7 +1395,7 @@ fn verify_after_merge(
     total_tasks: usize,
     cache: &mut std::collections::HashMap<(String, bool), VerifyOutcome>,
 ) -> VerifyOutcome {
-    let enforce_manifest = plan.origin.is_none() || merged_task_index + 1 >= total_tasks;
+    let enforce_manifest = merged_task_index + 1 >= total_tasks;
     let outcome = verify_base_cached(
         home,
         dest,
@@ -1994,7 +2012,7 @@ pub fn resume_constructor_job_sync(
             .last()
             .map(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
             .unwrap_or(false);
-        let enforce_manifest = plan.origin.is_some() && final_task_completed;
+        let enforce_manifest = final_task_completed;
         let mut cache = std::collections::HashMap::new();
         let base_outcome = verify_base_cached(
             &home,
@@ -2245,7 +2263,7 @@ fn run_constructor_job(
                 .last()
                 .map(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
                 .unwrap_or(false);
-            let enforce_manifest = plan.origin.is_some() && final_task_completed;
+            let enforce_manifest = final_task_completed;
             let base_outcome = verify_base_cached(
                 &harness_home(),
                 &dest,
@@ -4363,6 +4381,63 @@ mod verify_chain_tests {
         ]);
         assert_eq!(cleaned.len(), 1);
         assert_eq!(cleaned[0].name, "ok");
+    }
+
+    #[test]
+    fn plan_verify_steps_gate_only_the_final_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(wt.join("tests")).unwrap();
+        fs::write(wt.join("requirements-dev.txt"), "pytest\n").unwrap();
+        fs::write(
+            wt.join("tests/test_smoke.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        // A plan step that only passes once a later task exists.
+        let mut plan = verify_plan(vec![(
+            "import-verify",
+            "python3 -c \"import uh_tools_not_built_yet\"",
+        )]);
+        plan.tasks = vec![Default::default(), Default::default(), Default::default()];
+        let early = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-early",
+            1,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        match early {
+            VerifyOutcome::Passed { cmd, .. } => {
+                assert!(cmd.contains("pytest"), "{cmd}");
+                assert!(!cmd.contains("uh_tools_not_built_yet"), "{cmd}");
+            }
+            VerifyOutcome::Failed { detail, tail, .. } => {
+                panic!("task 1 should pass: {detail}\n{tail}")
+            }
+            VerifyOutcome::Skipped => panic!("task 1 should run the detected test command"),
+        }
+        let last = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-last",
+            3,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        match last {
+            VerifyOutcome::Failed { detail, .. } => {
+                assert!(detail.contains("import-verify"), "{detail}")
+            }
+            _ => panic!("final task must enforce the plan verify step"),
+        }
     }
 
     #[test]
