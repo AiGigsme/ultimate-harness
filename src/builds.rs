@@ -534,13 +534,30 @@ fn launchctl_loaded(label: &str) -> bool {
 }
 
 pub fn detect_schedule(dest: &Path) -> Option<Schedule> {
-    let mut plists: Vec<PathBuf> = fs::read_dir(dest)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "plist").unwrap_or(false))
-        .collect();
-    plists.sort();
+    // Project root first, then the usual subfolders builds put them in.
+    let mut plists: Vec<PathBuf> = Vec::new();
+    for dir in [
+        "",
+        "launchd",
+        "LaunchAgents",
+        "deploy",
+        "scripts",
+        "scheduler",
+    ] {
+        let d = if dir.is_empty() {
+            dest.to_path_buf()
+        } else {
+            dest.join(dir)
+        };
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        let mut found: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "plist").unwrap_or(false))
+            .collect();
+        found.sort();
+        plists.extend(found);
+    }
     let p = plists.into_iter().next()?;
     let text = fs::read_to_string(&p).ok()?;
     let mut s = parse_plist(&text)?;
@@ -957,6 +974,16 @@ mod tests {
 		<integer>0</integer>
 	</dict>
 </dict></plist>"#;
+
+    #[test]
+    fn finds_schedule_in_launchd_subfolder() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("launchd")).unwrap();
+        fs::write(tmp.path().join("launchd/com.x.plist"), PLIST).unwrap();
+        let s = detect_schedule(tmp.path()).unwrap();
+        assert_eq!(s.when, "Every day at 09:00");
+        assert!(s.plist.ends_with("launchd/com.x.plist"));
+    }
 
     #[test]
     fn parses_launchd_plist() {
