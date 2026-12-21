@@ -1970,46 +1970,66 @@ pub fn resume_constructor_job_sync(
         .map(PathBuf::from);
     let sources = validate_sources_with_home(&job.sources, &dest, &home, user_home.as_deref())?;
     // Refuse to resume on a red base, surfacing X-2's base_failing message.
-    let final_task_completed = plan
-        .tasks
-        .last()
-        .map(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
-        .unwrap_or(false);
-    let enforce_manifest = plan.origin.is_some() && final_task_completed;
-    let mut cache = std::collections::HashMap::new();
-    let base_outcome = verify_base_cached(
-        &home,
-        &dest,
-        sandbox_mode,
-        job_id,
-        &plan,
-        project_verify.as_deref(),
-        &root_cfg.bench,
-        enforce_manifest,
-        &mut cache,
-    );
-    if let Some(rid) = verify_outcome_run_id(&base_outcome) {
-        record_verify_run(&state, rid);
-    }
-    if let VerifyOutcome::Failed {
-        cmd, detail, tail, ..
-    } = &base_outcome
-    {
-        let head = tasks::git(&dest, &["rev-parse", "HEAD"])
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let short = &head[..12.min(head.len())];
-        let last_merged = plan
+    let baseline_for_gate = baseline_job_counts(&plan, &resume_indices);
+    // If task 1 never merged (e.g. job stopped needs_tests because project setup
+    // failed), the initial destination HEAD is expected to be red: there is no
+    // project/test command yet. Resume must be allowed to re-run task 1 so it
+    // can establish a green base; the normal X-2 checks guard all later tasks.
+    let task1_never_merged = baseline_for_gate.merged == 0
+        && baseline_for_gate.merged_unverified == 0
+        && resume_indices.contains(&0)
+        && plan
             .tasks
-            .iter()
-            .rev()
-            .find(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
-            .map(|t| t.title.clone())
-            .unwrap_or_else(|| "initial HEAD".to_string());
-        return Err(format!(
-            "cannot resume: base is red (base_failing at HEAD {short} after last merged task `{last_merged}`): failing step `{cmd}` — {detail}. Last 30 lines:\n{tail}"
-        ));
+            .first()
+            .map(|t| {
+                matches!(
+                    t.status.as_str(),
+                    "failed" | "no_changes" | "skipped" | "needs_tests" | "pending"
+                )
+            })
+            .unwrap_or(false);
+    if !task1_never_merged {
+        let final_task_completed = plan
+            .tasks
+            .last()
+            .map(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
+            .unwrap_or(false);
+        let enforce_manifest = plan.origin.is_some() && final_task_completed;
+        let mut cache = std::collections::HashMap::new();
+        let base_outcome = verify_base_cached(
+            &home,
+            &dest,
+            sandbox_mode,
+            job_id,
+            &plan,
+            project_verify.as_deref(),
+            &root_cfg.bench,
+            enforce_manifest,
+            &mut cache,
+        );
+        if let Some(rid) = verify_outcome_run_id(&base_outcome) {
+            record_verify_run(&state, rid);
+        }
+        if let VerifyOutcome::Failed {
+            cmd, detail, tail, ..
+        } = &base_outcome
+        {
+            let head = tasks::git(&dest, &["rev-parse", "HEAD"])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let short = &head[..12.min(head.len())];
+            let last_merged = plan
+                .tasks
+                .iter()
+                .rev()
+                .find(|t| matches!(t.status.as_str(), "done" | "merged_unverified"))
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "initial HEAD".to_string());
+            return Err(format!(
+                "cannot resume: base is red (base_failing at HEAD {short} after last merged task `{last_merged}`): failing step `{cmd}` — {detail}. Last 30 lines:\n{tail}"
+            ));
+        }
     }
     let require_tests = if plan.origin.is_some() {
         true
