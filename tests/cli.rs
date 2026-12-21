@@ -4469,7 +4469,7 @@ fn mind_dashboard_endpoints_and_readonly_card() {
     let port: u16 = host_port.split(':').nth(1).unwrap().parse().unwrap();
     let (status, html) = http_request(port, "GET", "/", Some(token), None);
     assert_eq!(status, 200);
-    assert!(html.contains("Mind (read-only)"));
+    assert!(html.contains("mindSwitches"));
     let (status, body) = http_request(port, "GET", "/api/mind/stats", Some(token), None);
     assert_eq!(status, 200, "{body}");
     let stats: Value = serde_json::from_str(&body).unwrap();

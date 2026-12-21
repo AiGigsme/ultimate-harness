@@ -339,6 +339,7 @@ fn propose_edges(
             n.kind == NodeKind::Gap
                 && n.status != NodeStatus::Archived
                 && !gap_satisfied_for_others(m, n)
+                && !is_everyday_command_gap(&n.title)
         })
         .cloned()
         .collect();
@@ -738,9 +739,53 @@ pub fn run_pass(opts: AttractOptions) -> Result<AttractReport, String> {
     Ok(report)
 }
 
+/// Everyday shell plumbing a worker repeats constantly (sed, wc, mkdir,
+/// find|head, python3 -m pip|tail, ...). Those "Repeated command" gaps are
+/// not missing capabilities, so the Attractor leaves them out of pairing.
+fn is_everyday_command_gap(title: &str) -> bool {
+    let sig = if let Some(s) = title.strip_prefix("Repeated command: ") {
+        s
+    } else {
+        return false;
+    };
+    const EVERYDAY: &[&str] = &[
+        "sed", "awk", "wc", "mkdir", "find", "head", "tail", "cat", "ls", "grep", "rg", "echo",
+        "cd", "cp", "mv", "rm", "touch", "sort", "uniq", "cut", "tr", "xargs", "diff", "pwd",
+        "which", "chmod", "ln", "tee", "test", "true", "date", "env", "printf", "stat", "file",
+        "basename", "dirname", "realpath", "git", "python", "python3", "pip", "pip3", "node",
+        "npm", "cargo", "ruby", "bash", "sh", "zsh",
+    ];
+    let parts: Vec<&str> = sig
+        .split('|')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.iter().all(|p| {
+            let first = p.split_whitespace().next().unwrap_or("");
+            let first = first.rsplit('/').next().unwrap_or(first);
+            EVERYDAY.contains(&first)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everyday_command_gaps_are_excluded_from_pairing() {
+        for t in [
+            "Repeated command: sed",
+            "Repeated command: find|head",
+            "Repeated command: python3 -m pip|tail",
+            "Repeated command: wc",
+            "Repeated command: /usr/bin/mkdir",
+        ] {
+            assert!(is_everyday_command_gap(t), "{t}");
+        }
+        assert!(!is_everyday_command_gap("Repeated command: ffmpeg|head"));
+        assert!(!is_everyday_command_gap("Missing PDF table extraction"));
+    }
     use crate::config::Config;
     use crate::mind::parse_iso_secs;
     use crate::mind::{
