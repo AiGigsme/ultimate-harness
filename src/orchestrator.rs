@@ -51,6 +51,9 @@ pub struct PlanTask {
     pub campaign_task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<usize>,
+    /// Worker routing kind: setup, code, analyze, test, docs. Empty = inferred.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -267,6 +270,31 @@ pub fn resolve_route(
     fallbacks: &[&str],
 ) -> Result<Route, String> {
     let (cfg, role_used) = config_for_role(root, preferred, fallbacks);
+    route_from_cfg(&cfg, role_used)
+}
+
+/// Resolve a named role from an already-loaded config (no workspace reload),
+/// falling back to the hierarchy worker, then the plain selection.
+pub fn route_for_role(cfg: &Config, role: &str) -> Result<Route, String> {
+    let mut c = cfg.clone();
+    for name in [role, "worker"] {
+        if let Some(rc) = c.role_config(name) {
+            if !rc.provider.trim().is_empty() {
+                c.provider = rc.provider.trim().to_ascii_lowercase();
+            }
+            if !rc.model.trim().is_empty() {
+                c.model = rc.model.trim().to_string();
+            }
+            if !rc.base_url.trim().is_empty() {
+                c.base_url = rc.base_url.trim().trim_end_matches('/').to_string();
+            }
+            return route_from_cfg(&c, name.to_string());
+        }
+    }
+    route_from_cfg(&c, String::new())
+}
+
+fn route_from_cfg(cfg: &Config, role_used: String) -> Result<Route, String> {
     let selection = provider::load_selection();
     let get = |k: &str| credentials::env_or_stored(k);
     let target = provider::resolve_target(
@@ -274,12 +302,31 @@ pub fn resolve_route(
             provider_override: None,
             model_override: None,
             base_url_override: None,
-            config: &cfg,
+            config: cfg,
             selection: &selection,
         },
         &get,
     )?;
-    let api_key = provider::resolve_api_key_for_target(None, &target, &get)?;
+    let key_env = if role_used.is_empty() {
+        String::new()
+    } else {
+        cfg.role_config(&role_used)
+            .map(|rc| rc.api_key_env.trim().to_string())
+            .unwrap_or_default()
+    };
+    let api_key = if key_env.is_empty() {
+        provider::resolve_api_key_for_target(None, &target, &get)?
+    } else {
+        match get(&key_env) {
+            Some(k) => Some(k),
+            None if target.local => None,
+            None => {
+                return Err(format!(
+                    "role `{role_used}` needs API key `{key_env}` (set the env var or `uh keys set {key_env}`)"
+                ));
+            }
+        }
+    };
     let model = resolve_model_for_target(&target, api_key.as_deref())?;
     let role = if role_used.is_empty() {
         "selection".to_string()
@@ -478,9 +525,11 @@ const ORCH_SYSTEM: &str = "You are the Orchestrator for Ultimate Harness on the 
 You analyze the selected PC Mind Map targets and help design a new project plan. \
 Be concise and practical. When asked for a plan, return ONLY strict JSON with this shape: \
 {\"project_name\":\"short-kebab-name\",\"summary\":\"2-4 sentences\",\"stack\":[\"language/tools\"],\
-\"tasks\":[{\"title\":\"short task title\",\"description\":\"self-contained coding task for a worker agent\"}],\
+\"tasks\":[{\"title\":\"short task title\",\"description\":\"self-contained coding task for a worker agent\",\"kind\":\"setup|code|analyze|test|docs\"}],\
 \"verify\":[{\"name\":\"optional extra check name\",\"command\":\"one-line command\",\"risk\":\"build\"}]}. \
 Provide 2-6 concrete, independent tasks suitable for a local worker coding agent in a fresh git repo. \
+Tag each task with a kind (setup = project/config/dependency scaffolding, code = implementing features, analyze = reading sources and writing a report only, test = writing tests, docs = documentation); kinds route tasks to different worker models. \
+An analyze task must only write its report file, never new code or tests. \
 The first task must create a minimal runnable test command for the chosen stack (e.g. npm test with one smoke test, cargo test, pytest) unless the destination already has one; \
 declare test tools as project dependencies (pytest in requirements.txt, jest in package.json devDependencies) because only declared dependencies are installed, \
 and prefer runtime-qualified verify commands such as `python3 -m pytest -q`. \
@@ -521,6 +570,8 @@ struct RawTask {
     description: String,
     #[serde(default)]
     max_steps: Option<usize>,
+    #[serde(default)]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -745,6 +796,7 @@ pub fn generate_plan_with_extra(
             note: String::new(),
             campaign_task_id: String::new(),
             max_steps: t.max_steps.map(|n| n.clamp(5, 100)),
+            kind: normalize_task_kind(&t.kind),
         });
     }
     if tasks_out.is_empty() {
@@ -756,6 +808,7 @@ pub fn generate_plan_with_extra(
             note: String::new(),
             campaign_task_id: String::new(),
             max_steps: None,
+            kind: String::new(),
         });
     }
     let stack: Vec<String> = raw
@@ -1672,6 +1725,73 @@ pub fn run_dependency_install(
     }
 }
 
+/// Canonical task kind or empty.
+fn normalize_task_kind(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "setup" | "scaffold" | "config" | "init" => "setup",
+        "code" | "implement" | "feature" | "build" => "code",
+        "analyze" | "analyse" | "analysis" | "research" | "review" => "analyze",
+        "test" | "tests" | "testing" => "test",
+        "docs" | "doc" | "documentation" => "docs",
+        _ => "",
+    }
+    .to_string()
+}
+
+/// The task's routing kind: the plan's tag, else inferred from its text.
+fn task_kind(task: &PlanTask) -> String {
+    let tagged = normalize_task_kind(&task.kind);
+    if !tagged.is_empty() {
+        return tagged;
+    }
+    let title = task.title.to_ascii_lowercase();
+    let text = format!("{} {}", title, task.description.to_ascii_lowercase());
+    let has = |words: &[&str], hay: &str| words.iter().any(|w| hay.contains(w));
+    if has(
+        &["analyze", "analyse", "audit", "review", "research"],
+        &title,
+    ) {
+        return "analyze".into();
+    }
+    if has(&["readme", "docs", "documentation"], &title) {
+        return "docs".into();
+    }
+    if has(
+        &[
+            "init",
+            "setup",
+            "set up",
+            "bootstrap",
+            "configure",
+            "devops",
+            "makefile",
+            "requirements",
+        ],
+        &title,
+    ) && !has(&["implement", "class ", "adapter", "bridge"], &text)
+    {
+        return "setup".into();
+    }
+    if has(&["test"], &title) && !has(&["implement"], &text) {
+        return "test".into();
+    }
+    "code".into()
+}
+
+/// Role for this task attempt: escalation role on retries (if set), else the
+/// kind route, else `default`, else the hierarchy worker.
+fn role_for_task(cfg: &crate::config::ConstructorConfig, kind: &str, attempt: usize) -> String {
+    if attempt > 1 && !cfg.escalate_role.trim().is_empty() {
+        return cfg.escalate_role.trim().to_string();
+    }
+    cfg.routes
+        .get(kind)
+        .or_else(|| cfg.routes.get("default"))
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "worker".to_string())
+}
+
 /// Make dependencies available inside a task worktree before verification.
 /// Worktrees are fresh checkouts with no `.venv`/`node_modules`, so a verify
 /// step like `pytest` exits 127 there. If the task changed a dependency
@@ -2394,11 +2514,48 @@ fn run_constructor_job(
                 },
                 last_feedback.as_deref().unwrap_or("(none)")
             );
+            let kind = task_kind(task);
+            let role_name = role_for_task(&root_cfg.constructor, &kind, attempts);
+            let routed = if root_cfg.constructor.routes.is_empty()
+                && root_cfg.constructor.escalate_role.trim().is_empty()
+            {
+                None
+            } else {
+                match route_for_role(&root_cfg, &role_name) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        log_job(
+                            &state,
+                            format!(
+                                "Route `{role_name}` for {kind} task unavailable ({e}); using {}",
+                                route.info.label
+                            ),
+                        );
+                        None
+                    }
+                }
+            };
+            let task_route = routed.as_ref().unwrap_or(&route);
+            log_job(
+                &state,
+                format!(
+                    "Task {}/{} attempt {attempts}: kind={kind} worker={} (role {})",
+                    i + 1,
+                    total,
+                    task_route.info.label,
+                    if routed.is_some() {
+                        role_name.as_str()
+                    } else {
+                        "worker"
+                    }
+                ),
+            );
             let opts = CampaignOptions {
-                model: Some(route.info.model.clone()),
-                provider: Some(route.info.provider.clone()),
+                model: Some(task_route.info.model.clone()),
+                provider: Some(task_route.info.provider.clone()),
                 role: None,
-                base_url: Some(route.info.base_url.clone()),
+                base_url: Some(task_route.info.base_url.clone()),
+                api_key: task_route.api_key.clone(),
                 max_steps: effective_steps,
                 concurrency: 1,
                 sandbox_mode,
@@ -4047,6 +4204,98 @@ mod constructor_path_tests {
         .unwrap();
         let cmd = detect_install_command(tmp4.path(), false).unwrap();
         assert!(cmd.contains("python3 -m venv .venv"), "{cmd}");
+    }
+
+    #[test]
+    fn task_kind_infers_c0fi_plan_tasks() {
+        let t = |title: &str, desc: &str| PlanTask {
+            title: title.into(),
+            description: desc.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            task_kind(&t(
+                "initialize-project-and-smoke-test",
+                "Create requirements-dev.txt declaring pytest"
+            )),
+            "setup"
+        );
+        assert_eq!(
+            task_kind(&t("analyze-c0fi-architecture", "Parse c0fi_server.py")),
+            "analyze"
+        );
+        assert_eq!(
+            task_kind(&t(
+                "scaffold-uh-core-base",
+                "Implement src/uh_core/base.py with abstract base classes"
+            )),
+            "code"
+        );
+        assert_eq!(
+            task_kind(&t(
+                "implement-uh-cli-bridge",
+                "Create src/uh_tools/cli_bridge.py"
+            )),
+            "code"
+        );
+        assert_eq!(
+            task_kind(&t(
+                "add-integration-test-and-verify",
+                "Write tests/test_cli_bridge.py"
+            )),
+            "test"
+        );
+        assert_eq!(
+            task_kind(&t(
+                "configure-devops-scripts",
+                "Add shell scripts and a Makefile"
+            )),
+            "setup"
+        );
+        let mut tagged = t("whatever", "");
+        tagged.kind = "Implement".into();
+        assert_eq!(task_kind(&tagged), "code");
+    }
+
+    #[test]
+    fn role_for_task_uses_routes_default_and_escalation() {
+        let mut c = crate::config::ConstructorConfig::default();
+        assert_eq!(role_for_task(&c, "code", 1), "worker");
+        c.routes.insert("setup".into(), "qwen".into());
+        c.routes.insert("code".into(), "gptoss".into());
+        assert_eq!(role_for_task(&c, "setup", 1), "qwen");
+        assert_eq!(role_for_task(&c, "code", 2), "gptoss");
+        assert_eq!(role_for_task(&c, "docs", 1), "worker");
+        c.routes.insert("default".into(), "qwen".into());
+        assert_eq!(role_for_task(&c, "docs", 1), "qwen");
+        c.escalate_role = "grok".into();
+        assert_eq!(role_for_task(&c, "setup", 1), "qwen");
+        assert_eq!(role_for_task(&c, "setup", 2), "grok");
+    }
+
+    #[test]
+    fn route_for_role_uses_role_api_key_env() {
+        let mut cfg = Config::default();
+        cfg.roles.insert(
+            "muse".into(),
+            crate::config::RoleConfig {
+                provider: "custom".into(),
+                model: "muse-ember".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                api_key_env: "UH_UNIT_MUSE_KEY_XYZ".into(),
+                ..Default::default()
+            },
+        );
+        // SAFETY: unique var name; this test is the only reader.
+        unsafe { std::env::set_var("UH_UNIT_MUSE_KEY_XYZ", "sk-muse") };
+        let r = route_for_role(&cfg, "muse").unwrap();
+        assert_eq!(r.info.model, "muse-ember");
+        assert_eq!(r.info.role, "muse");
+        assert_eq!(r.api_key.as_deref(), Some("sk-muse"));
+        unsafe { std::env::remove_var("UH_UNIT_MUSE_KEY_XYZ") };
+        cfg.roles.get_mut("muse").unwrap().provider = "openrouter".into();
+        let err = route_for_role(&cfg, "muse").err().unwrap_or_default();
+        assert!(err.contains("UH_UNIT_MUSE_KEY_XYZ"), "{err}");
     }
 
     #[test]

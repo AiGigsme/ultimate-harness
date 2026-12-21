@@ -2415,6 +2415,7 @@ fn cmd_campaign(args: &[String]) -> i32 {
             provider: p.value("--provider").map(|s| s.to_string()),
             role: p.value("--role").map(|s| s.to_string()),
             base_url: p.value("--base-url").map(|s| s.to_string()),
+            api_key: None,
             max_steps,
             concurrency,
             sandbox_mode,
@@ -6388,6 +6389,7 @@ fn parse_hierarchy_spec(raw: &str) -> Result<config::RoleConfig, String> {
         model,
         base_url: String::new(),
         max_steps: None,
+        api_key_env: String::new(),
     })
 }
 

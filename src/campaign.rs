@@ -21,6 +21,8 @@ pub struct CampaignOptions {
     pub provider: Option<String>,
     pub role: Option<String>,
     pub base_url: Option<String>,
+    /// Explicit API key for the child agents (per-role key routing).
+    pub api_key: Option<String>,
     pub max_steps: usize,
     pub concurrency: usize,
     pub sandbox_mode: Option<SandboxMode>,
@@ -130,7 +132,7 @@ pub fn run_campaign(
         } else {
             opts.base_url.clone()
         },
-        api_key: None,
+        api_key: opts.api_key.clone(),
         max_steps: Some(campaign_max_steps),
         approval: crate::tools::ApprovalMode::Auto,
         yes: false,

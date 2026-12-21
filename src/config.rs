@@ -68,6 +68,10 @@ pub struct RoleConfig {
     pub base_url: String,
     #[serde(default)]
     pub max_steps: Option<usize>,
+    /// Env var (or stored `uh keys` name) holding this role's API key, so two
+    /// roles on the same provider can use different keys, e.g. `MUSE_API_KEY`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key_env: String,
 }
 
 impl RoleConfig {
@@ -76,6 +80,7 @@ impl RoleConfig {
             && self.model.trim().is_empty()
             && self.base_url.trim().is_empty()
             && self.max_steps.is_none()
+            && self.api_key_env.trim().is_empty()
     }
     pub fn label(&self) -> String {
         let provider = if self.provider.trim().is_empty() {
@@ -335,6 +340,14 @@ pub struct ConstructorConfig {
     /// Allow npm/pnpm/yarn lifecycle scripts and pip source builds during the
     /// manager dependency install step (default false).
     pub install_scripts: bool,
+    /// Task kind -> role name for the worker, e.g. {"setup": "qwen",
+    /// "code": "gptoss"}. Kinds: setup, code, analyze, test, docs, default.
+    /// Unrouted kinds use the hierarchy `worker`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub routes: std::collections::BTreeMap<String, String>,
+    /// Role used for a task's retry after its first attempt fails (empty = off).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub escalate_role: String,
 }
 
 impl Default for ConstructorConfig {
@@ -343,6 +356,8 @@ impl Default for ConstructorConfig {
             require_tests: true,
             worker_max_steps: 30,
             install_scripts: false,
+            routes: Default::default(),
+            escalate_role: String::new(),
         }
     }
 }
@@ -1151,6 +1166,7 @@ mod mind_config_tests {
                 require_tests: false,
                 worker_max_steps: 99,
                 install_scripts: true,
+                ..Default::default()
             },
             ..Default::default()
         };
