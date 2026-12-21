@@ -1180,10 +1180,10 @@ pub fn exposed_name(site: &str, tool: &str) -> String {
 
 /// Agent-facing tools of every site whose access is not off and that is
 /// signed in, from the cached tool lists (no network at agent start).
-pub fn agent_tools(home: &Path) -> Vec<crate::mcp_client::McpTool> {
+pub fn agent_tools(home: &Path, unattended: bool) -> Vec<crate::mcp_client::McpTool> {
     let mut out = Vec::new();
     for site in load_sites_at(home) {
-        if site.access == "off" || !signed_in(&site) {
+        if site.access == "off" || !signed_in(&site) || (unattended && site.access != "auto") {
             continue;
         }
         for t in &site.tools {
@@ -1196,7 +1196,7 @@ pub fn agent_tools(home: &Path) -> Vec<crate::mcp_client::McpTool> {
                     if t.description.is_empty() {
                         t.name.clone()
                     } else {
-                        t.description.clone()
+                        short_description(&t.description)
                     },
                     if site.access == "auto" {
                         ""
@@ -1215,6 +1215,13 @@ pub fn agent_tools(home: &Path) -> Vec<crate::mcp_client::McpTool> {
         }
     }
     out
+}
+
+/// First paragraph of a tool description, at most 240 chars: full MCP
+/// descriptions run to pages and are sent with every model request.
+fn short_description(d: &str) -> String {
+    let para = d.split("\n\n").next().unwrap_or(d).replace('\n', " ");
+    truncate_chars(para.trim(), 240)
 }
 
 /// One line per usable site for planners: name, url and tool names.
@@ -1298,5 +1305,32 @@ mod tests {
         assert_eq!(get_site(h, "local").unwrap().access, "auto");
         remove_site(h, "local").unwrap();
         assert_eq!(load_sites_at(h).len(), 1);
+    }
+
+    #[test]
+    fn unattended_runs_only_get_auto_sites_with_short_descriptions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        add_site(h, "asky", "http://127.0.0.1:1/mcp", "none", None).unwrap();
+        add_site(h, "auto1", "http://127.0.0.1:2/mcp", "none", None).unwrap();
+        set_access(h, "auto1", "auto").unwrap();
+        let long = format!("Make a song\n\n{}", "details ".repeat(200));
+        for n in ["asky", "auto1"] {
+            update_site(h, n, |s| {
+                s.tools = vec![SiteTool {
+                    name: "make".into(),
+                    description: long.clone(),
+                    input_schema: json!({"type":"object"}),
+                    read_only: false,
+                }]
+            })
+            .unwrap();
+        }
+        let attended = agent_tools(h, false);
+        assert_eq!(attended.len(), 2);
+        let unattended = agent_tools(h, true);
+        assert_eq!(unattended.len(), 1);
+        assert_eq!(unattended[0].exposed_name, "site_auto1__make");
+        assert_eq!(unattended[0].description, "Make a song");
     }
 }

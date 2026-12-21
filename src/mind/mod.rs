@@ -1261,7 +1261,7 @@ pub fn sync_capabilities_at(
             .unwrap_or_default()
             .is_empty()
     {
-        if let Ok(registry) = crate::mcp_client::start_registry(paths) {
+        if let Ok(registry) = crate::mcp_client::start_registry(paths, false) {
             for def in registry.definitions {
                 if def.name.starts_with("mcp_") {
                     wanted.push((

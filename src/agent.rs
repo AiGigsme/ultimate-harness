@@ -421,7 +421,7 @@ impl AgentSession {
         let profile = crate::config::workspace_profile(&paths.root);
         // Trusted workspaces may launch project-configured MCP servers; untrusted repos cannot.
         let mcp = if trusted {
-            mcp_client::start_registry(&paths)
+            mcp_client::start_registry(&paths, options.approval == ApprovalMode::Auto)
                 .map_err(|e| format!("MCP server startup failed: {e}"))?
         } else {
             McpRegistry {
@@ -1923,6 +1923,16 @@ impl AgentSession {
 
         for step in 1..=self.max_steps {
             self.compact_if_needed();
+            // Budget warning: workers that keep reading run out of steps with
+            // nothing written. Three steps before the end, tell them to write.
+            let left = self.max_steps + 1 - step;
+            if self.max_steps >= 8 && left == 3 && step > 1 {
+                let warn = Message::user(
+                    "[harness] Only 3 steps left in this turn. Stop reading and exploring now: write or edit the deliverable files with what you already know (partial but working is better than nothing), then give your final summary.",
+                );
+                self.log_message(&warn);
+                self.messages.push(warn);
+            }
             let reply = match self.complete_with_recovery(true, None) {
                 Ok(r) => r,
                 Err(e) => {

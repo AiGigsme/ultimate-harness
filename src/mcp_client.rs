@@ -313,7 +313,10 @@ pub struct McpRegistry {
 
 /// Start all configured MCP servers. Caller must only invoke for trusted
 /// workspaces; untrusted repos must not be allowed to launch project commands.
-pub fn start_registry(paths: &HarnessPaths) -> Result<McpRegistry, String> {
+/// `unattended`: an Auto-approval run (Constructor workers, campaigns). Those
+/// only get tools of sites set to "auto"; tools they could not call would
+/// only fill the prompt.
+pub fn start_registry(paths: &HarnessPaths, unattended: bool) -> Result<McpRegistry, String> {
     let configs = load_server_configs(paths)?;
     let mut clients = Vec::new();
     let mut tools = Vec::new();
@@ -402,7 +405,10 @@ pub fn start_registry(paths: &HarnessPaths) -> Result<McpRegistry, String> {
     }
     // v0.20: signed-in hosted sites (user-level sites.json, cached tool lists).
     if trusted || crate::config::is_trusted_harness_worktree(&paths.root) {
-        tools.extend(crate::sites::agent_tools(&crate::util::harness_home()));
+        tools.extend(crate::sites::agent_tools(
+            &crate::util::harness_home(),
+            unattended,
+        ));
     }
     let mut defs = Vec::new();
     let mut seen = std::collections::HashSet::new();

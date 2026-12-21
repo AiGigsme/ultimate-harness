@@ -742,6 +742,43 @@ pub fn site_capabilities(home: &Path, goal: &str) -> Vec<Capability> {
     out
 }
 
+/// Exact argument schemas of the signed-in site tools a task names
+/// (`uh site call <site> <tool>`), so the worker does not guess arguments.
+/// Workers' sandboxes cannot read the harness home, so this is the only way
+/// they see them. Capped to keep briefs small.
+pub fn site_tool_schemas(home: &Path, text: &str) -> String {
+    let mut out = String::new();
+    for site in crate::sites::load_sites_at(home) {
+        if !crate::sites::signed_in(&site) {
+            continue;
+        }
+        for t in &site.tools {
+            let named = text.contains(&format!("{} {}", site.name, t.name))
+                || text.contains(&crate::sites::exposed_name(&site.name, &t.name))
+                || (text.contains(&site.name) && text.contains(&format!("`{}`", t.name)));
+            if !named || out.len() > 12_000 {
+                continue;
+            }
+            let schema = serde_json::to_string(&t.input_schema).unwrap_or_default();
+            out.push_str(&format!(
+                "\n- `uh site call {} {} '<json>'` — {}\n  arguments JSON schema: {}",
+                site.name,
+                t.name,
+                truncate_chars(t.description.split("\n\n").next().unwrap_or(""), 300)
+                    .replace('\n', " "),
+                truncate_chars(&schema, 4000)
+            ));
+        }
+    }
+    if out.is_empty() {
+        out
+    } else {
+        format!(
+            "\n\nSite tools this task uses (UH is signed in; call them via the command shown, stub it in tests):{out}"
+        )
+    }
+}
+
 fn capability_context(caps: &[Capability]) -> String {
     if caps.is_empty() {
         return "(nothing else on this machine matched the goal)".to_string();
@@ -822,7 +859,8 @@ the program you design must NOT ask for its API key or implement its OAuth; it c
 Name the exact tools from the capability line in the task descriptions. \
 Provide 2-6 concrete, independent tasks suitable for a local worker coding agent in a fresh git repo. \
 Tag each task with a kind (setup = project/config/dependency scaffolding, code = implementing features, analyze = reading sources and writing a report only, test = writing tests, docs = documentation); kinds route tasks to different worker models. \
-An analyze task must only write its report file, never new code or tests. \
+An analyze task must only write its report file, never new code or tests. Avoid analyze tasks: fold reading .harness/sources/ into the code task that uses what it learns (that worker can read the sources itself); plan one only when the user asks for a report. \
+When a task uses a [site] tool, write it as `uh site call <site> <tool>` in the task description; UH then gives that worker the tool's exact argument schema. \
 The first task must create a minimal runnable test command for the chosen stack (e.g. npm test with one smoke test, cargo test, pytest) unless the destination already has one; \
 declare test tools as project dependencies (pytest in requirements.txt, jest in package.json devDependencies) because only declared dependencies are installed, \
 and prefer runtime-qualified verify commands such as `python3 -m pytest -q`. \
@@ -3034,6 +3072,13 @@ fn run_constructor_job(
                     direction.as_str()
                 },
                 last_feedback.as_deref().unwrap_or("(none)")
+            );
+            let brief = format!(
+                "{brief}{}",
+                site_tool_schemas(
+                    &crate::util::harness_home(),
+                    &format!("{}\n{}\n{}", task.title, task.description, direction)
+                )
             );
             let kind = task_kind(task);
             let role_name = role_for_task(&root_cfg.constructor, &kind, attempts);
@@ -5684,5 +5729,24 @@ mod verify_chain_tests {
             "final task enforces manifest check: {:?}",
             run_last.items
         );
+    }
+
+    #[test]
+    fn worker_brief_gets_schemas_of_named_site_tools_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        crate::sites::add_site(h, "suno", "http://127.0.0.1:1/mcp", "none", None).unwrap();
+        let mut sites: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(h.join("sites.json")).unwrap()).unwrap();
+        sites["sites"][0]["tools"] = serde_json::json!([
+            {"name":"audio-create","description":"Generate audio","input_schema":{"type":"object","properties":{"lyrics":{"type":"string"}}}},
+            {"name":"audio-wait","description":"Wait","input_schema":{"type":"object"}}
+        ]);
+        std::fs::write(h.join("sites.json"), sites.to_string()).unwrap();
+        let out = site_tool_schemas(h, "Execute `uh site call suno audio-create` with lyrics");
+        assert!(out.contains("uh site call suno audio-create"), "{out}");
+        assert!(out.contains("\"lyrics\""), "{out}");
+        assert!(!out.contains("audio-wait"), "{out}");
+        assert!(site_tool_schemas(h, "write a README").is_empty());
     }
 }
