@@ -1276,6 +1276,9 @@ pub fn run(opts: ScoutOptions) -> Result<ScoutReport, String> {
         );
     }
     let mind_dir = harness_home().join("mind");
+    if !opts.dry_run && mind_dir.join("nodes.jsonl").is_file() {
+        let _ = crate::mind::with_mind_lock(&mind_dir, |m| m.prune_everyday_gaps());
+    }
     let run_id = format!("scout-{}", compact_utc_stamp());
     let stack_summary = crate::detect::load_project_state(&paths)
         .or_else(|| crate::detect::scan_project(&paths.root).ok())

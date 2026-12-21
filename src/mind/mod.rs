@@ -786,6 +786,62 @@ impl Mind {
         Ok(())
     }
 
+    /// Archive "Repeated command" gaps that are everyday shell plumbing, any
+    /// Active/Proposed candidate whose only linked gaps are those, and retire
+    /// pending (Candidate) edges that touch them. Returns (gaps, candidates).
+    pub fn prune_everyday_gaps(&mut self) -> Result<(usize, usize), String> {
+        let junk: std::collections::BTreeSet<String> = self
+            .nodes
+            .values()
+            .filter(|n| {
+                n.kind == NodeKind::Gap
+                    && n.status != NodeStatus::Archived
+                    && is_everyday_command_gap(&n.title)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        if junk.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut cands: Vec<String> = Vec::new();
+        for n in self.nodes.values() {
+            if n.kind != NodeKind::Candidate
+                || !matches!(n.status, NodeStatus::Active | NodeStatus::Proposed)
+            {
+                continue;
+            }
+            let gaps: Vec<&str> = self
+                .neighbors(&n.id)
+                .into_iter()
+                .filter(|(_, o)| o.kind == NodeKind::Gap)
+                .map(|(_, o)| o.id.as_str())
+                .collect();
+            if !gaps.is_empty() && gaps.iter().all(|g| junk.contains(*g)) {
+                cands.push(n.id.clone());
+            }
+        }
+        let pending: Vec<Edge> = self
+            .edges
+            .values()
+            .filter(|e| {
+                e.status == EdgeStatus::Candidate
+                    && (junk.contains(&e.from) || junk.contains(&e.to))
+            })
+            .cloned()
+            .collect();
+        for mut e in pending {
+            e.status = EdgeStatus::Decayed;
+            self.upsert_edge(e)?;
+        }
+        for id in &junk {
+            self.archive(id)?;
+        }
+        for id in &cands {
+            self.archive(id)?;
+        }
+        Ok((junk.len(), cands.len()))
+    }
+
     fn save_counters(&self) -> Result<(), String> {
         ensure_private_dir(&self.dir)?;
         let text = serde_json::to_string_pretty(&self.counters).map_err(|e| e.to_string())?;
@@ -896,6 +952,7 @@ impl Mind {
             .nodes
             .values()
             .filter(|n| n.kind == NodeKind::Gap && n.status != NodeStatus::Archived)
+            .filter(|n| !is_everyday_command_gap(&n.title))
             .filter_map(|n| {
                 let project = self.neighbors(&n.id).into_iter().find_map(|(e, other)| {
                     if e.kind == EdgeKind::BelongsTo && other.kind == NodeKind::Project {
@@ -1901,6 +1958,10 @@ pub fn observe_command_at(
     workspace_root: &Path,
     session: Option<&str>,
 ) -> Result<Option<(Node, f64)>, String> {
+    // Everyday shell plumbing repeated by workers is not a missing capability.
+    if is_everyday_command_gap(&format!("Repeated command: {signature}")) {
+        return Ok(None);
+    }
     with_mind_lock(dir, |mind| {
         let (old_count, old_distinct, new_count, new_distinct) =
             update_counter(mind, signature, session);
@@ -2135,6 +2196,33 @@ fn acquire_lock(path: &Path) -> Result<LockGuard, String> {
 /// Run a read-modify-write mutation on the mind under the blocking mutation
 /// lock: reloads fresh state from disk under `.lock`, runs `f`, then releases.
 /// Retries lock acquisition every 25 ms for up to 5 s; stale locks clear at 60 s.
+/// Everyday shell plumbing a worker repeats constantly (sed, wc, mkdir,
+/// find|head, python3 -m pip|tail, ...). "Repeated command" gaps made only of
+/// these are not missing capabilities: never captured, targeted or paired.
+pub fn is_everyday_command_gap(title: &str) -> bool {
+    let Some(sig) = title.strip_prefix("Repeated command: ") else {
+        return false;
+    };
+    const EVERYDAY: &[&str] = &[
+        "sed", "awk", "wc", "mkdir", "find", "head", "tail", "cat", "ls", "grep", "rg", "echo",
+        "cd", "cp", "mv", "rm", "touch", "sort", "uniq", "cut", "tr", "xargs", "diff", "pwd",
+        "which", "chmod", "ln", "tee", "test", "true", "date", "env", "printf", "stat", "file",
+        "basename", "dirname", "realpath", "git", "python", "python3", "pip", "pip3", "node",
+        "npm", "cargo", "ruby", "bash", "sh", "zsh", "pytest", "make",
+    ];
+    let parts: Vec<&str> = sig
+        .split('|')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.iter().all(|p| {
+            let first = p.split_whitespace().next().unwrap_or("");
+            let first = first.rsplit('/').next().unwrap_or(first);
+            EVERYDAY.contains(&first)
+        })
+}
+
 pub(crate) fn with_mind_lock<T>(
     dir: &Path,
     f: impl FnOnce(&mut Mind) -> Result<T, String>,
@@ -2150,6 +2238,65 @@ pub(crate) fn with_mind_lock<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everyday_gaps_are_not_captured_targeted_and_get_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let dir = tmp.path().join("mind");
+        // Not captured, however often it repeats.
+        for s in ["a", "b", "c", "d"] {
+            assert!(
+                observe_command_at(&dir, "sed", &ws, Some(s))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // A real repeated tool still is.
+        let mut got = None;
+        for s in ["a", "b", "c"] {
+            got = observe_command_at(&dir, "ffmpeg", &ws, Some(s)).unwrap();
+        }
+        assert!(got.is_some(), "non-everyday repeat must still become a gap");
+        // Legacy junk gap + a candidate found only for it.
+        let mut m = Mind::load_at(&dir).unwrap();
+        let junk = m
+            .upsert_node(sample_node(
+                NodeKind::Gap,
+                Some("repeated_command:wc"),
+                "Repeated command: wc",
+            ))
+            .unwrap();
+        let cand = m
+            .upsert_node(sample_node(
+                NodeKind::Candidate,
+                Some("cand:x"),
+                "some-tool",
+            ))
+            .unwrap();
+        let mut e = sample_edge(&cand.id, &junk.id, EdgeKind::Addresses);
+        e.status = EdgeStatus::Candidate;
+        m.upsert_edge(e).unwrap();
+        let titles: Vec<String> = m
+            .top_gaps(None, 50, 0)
+            .into_iter()
+            .map(|g| g.title)
+            .collect();
+        assert!(
+            !titles.iter().any(|t| t == "Repeated command: wc"),
+            "{titles:?}"
+        );
+        assert!(
+            titles.iter().any(|t| t == "Repeated command: ffmpeg"),
+            "{titles:?}"
+        );
+        let (g, c) = m.prune_everyday_gaps().unwrap();
+        assert_eq!((g, c), (1, 1));
+        assert_eq!(m.get(&junk.id).unwrap().status, NodeStatus::Archived);
+        assert_eq!(m.get(&cand.id).unwrap().status, NodeStatus::Archived);
+        assert_eq!(m.prune_everyday_gaps().unwrap(), (0, 0));
+    }
 
     fn tmp_mind() -> (tempfile::TempDir, Mind) {
         let tmp = tempfile::tempdir().unwrap();

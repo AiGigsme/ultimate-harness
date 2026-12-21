@@ -63,6 +63,11 @@ pub struct AttractReport {
     pub demoted: usize,
     pub top_pull: Vec<PullTop>,
     pub duration_ms: u128,
+    /// Everyday-command gaps / candidates archived this pass.
+    #[serde(default)]
+    pub pruned_gaps: usize,
+    #[serde(default)]
+    pub pruned_candidates: usize,
 }
 
 fn compact_stamp(now_ms: u128) -> String {
@@ -535,6 +540,10 @@ pub fn run_pass(opts: AttractOptions) -> Result<AttractReport, String> {
 
     let apply =
         |m: &mut Mind, report: &mut AttractReport, emitted: &mut Vec<Edge>| -> Result<(), String> {
+            // 0) Retire everyday-command gaps and the candidates found only for them.
+            let (pg, pc) = m.prune_everyday_gaps()?;
+            report.pruned_gaps = pg;
+            report.pruned_candidates = pc;
             // 1) Decay stale Proposed/Candidate edges (never Observed/User).
             for e in m.all_edges().into_iter().cloned().collect::<Vec<_>>() {
                 if edge_due_decay(&e, now_ms, acfg.decay_days) {
@@ -739,34 +748,7 @@ pub fn run_pass(opts: AttractOptions) -> Result<AttractReport, String> {
     Ok(report)
 }
 
-/// Everyday shell plumbing a worker repeats constantly (sed, wc, mkdir,
-/// find|head, python3 -m pip|tail, ...). Those "Repeated command" gaps are
-/// not missing capabilities, so the Attractor leaves them out of pairing.
-fn is_everyday_command_gap(title: &str) -> bool {
-    let sig = if let Some(s) = title.strip_prefix("Repeated command: ") {
-        s
-    } else {
-        return false;
-    };
-    const EVERYDAY: &[&str] = &[
-        "sed", "awk", "wc", "mkdir", "find", "head", "tail", "cat", "ls", "grep", "rg", "echo",
-        "cd", "cp", "mv", "rm", "touch", "sort", "uniq", "cut", "tr", "xargs", "diff", "pwd",
-        "which", "chmod", "ln", "tee", "test", "true", "date", "env", "printf", "stat", "file",
-        "basename", "dirname", "realpath", "git", "python", "python3", "pip", "pip3", "node",
-        "npm", "cargo", "ruby", "bash", "sh", "zsh",
-    ];
-    let parts: Vec<&str> = sig
-        .split('|')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    !parts.is_empty()
-        && parts.iter().all(|p| {
-            let first = p.split_whitespace().next().unwrap_or("");
-            let first = first.rsplit('/').next().unwrap_or(first);
-            EVERYDAY.contains(&first)
-        })
-}
+use super::is_everyday_command_gap;
 
 #[cfg(test)]
 mod tests {
