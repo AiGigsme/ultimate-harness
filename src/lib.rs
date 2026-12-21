@@ -30,6 +30,7 @@ pub mod plays;
 pub mod provider;
 pub mod sandbox;
 pub mod scout;
+pub mod sites;
 pub mod skills;
 pub mod tasks;
 pub mod tools;

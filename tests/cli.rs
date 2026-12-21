@@ -8472,3 +8472,360 @@ fn empty_reasoning_reply_is_nudged_not_treated_as_done() {
         "max tokens should double: {req2}"
     );
 }
+
+// ---------------------------------------------------------------- v0.20 sites
+
+/// Minimal fake "hosted MCP site": OAuth 2.1 (protected-resource metadata,
+/// auth-server metadata, dynamic registration, PKCE S256, refresh) plus a
+/// Streamable-HTTP MCP endpoint that needs a bearer token and a session id.
+struct FakeSite {
+    port: u16,
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn fake_site() -> FakeSite {
+    use sha2::{Digest, Sha256};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log2 = log.clone();
+    let challenge = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let log = log2.clone();
+            let challenge = challenge.clone();
+            thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let (head, mut body) = loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (
+                            String::from_utf8_lossy(&buf[..i]).to_string(),
+                            buf[i + 4..].to_vec(),
+                        );
+                    }
+                };
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while body.len() < len {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(&body).to_string();
+                let first = head.lines().next().unwrap_or("").to_string();
+                let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let hdr = |name: &str| -> String {
+                    head.lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default()
+                };
+                let form = |src: &str| -> std::collections::HashMap<String, String> {
+                    src.split('&')
+                        .filter_map(|p| p.split_once('='))
+                        .map(|(k, v)| {
+                            let mut out = Vec::new();
+                            let b = v.as_bytes();
+                            let mut i = 0;
+                            while i < b.len() {
+                                if b[i] == b'%' && i + 2 < b.len() {
+                                    out.push(u8::from_str_radix(&v[i + 1..i + 3], 16).unwrap());
+                                    i += 3;
+                                } else {
+                                    out.push(b[i]);
+                                    i += 1;
+                                }
+                            }
+                            (k.to_string(), String::from_utf8(out).unwrap())
+                        })
+                        .collect()
+                };
+                let base = format!("http://127.0.0.1:{port}");
+                let reply = |s: &mut TcpStream, code: &str, extra: &str, ctype: &str, b: &str| {
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{b}",
+                            b.len()
+                        )
+                        .as_bytes(),
+                    );
+                };
+                let path = target.split('?').next().unwrap_or("").to_string();
+                log.lock().unwrap().push(format!(
+                    "{} {}",
+                    first.split(' ').next().unwrap_or(""),
+                    path
+                ));
+                match path.as_str() {
+                    "/.well-known/oauth-protected-resource/mcp" => reply(
+                        &mut s,
+                        "200 OK",
+                        "",
+                        "application/json",
+                        &format!(
+                            r#"{{"resource":"{base}/mcp","authorization_servers":["{base}/auth"],"scopes_supported":["songs","profile"]}}"#
+                        ),
+                    ),
+                    "/auth/.well-known/oauth-authorization-server" => reply(
+                        &mut s,
+                        "200 OK",
+                        "",
+                        "application/json",
+                        &format!(
+                            r#"{{"authorization_endpoint":"{base}/authorize","token_endpoint":"{base}/token","registration_endpoint":"{base}/register"}}"#
+                        ),
+                    ),
+                    "/register" => {
+                        assert!(body.contains("\"token_endpoint_auth_method\":\"none\""));
+                        reply(
+                            &mut s,
+                            "201 Created",
+                            "",
+                            "application/json",
+                            r#"{"client_id":"cid-1"}"#,
+                        )
+                    }
+                    "/authorize" => {
+                        // Plays the user's browser approving: redirect to the loopback.
+                        let q = form(target.split_once('?').map(|x| x.1).unwrap_or(""));
+                        assert_eq!(q["client_id"], "cid-1");
+                        assert_eq!(q["code_challenge_method"], "S256");
+                        assert_eq!(q["scope"], "songs profile");
+                        assert_eq!(q["resource"], format!("{base}/mcp"));
+                        *challenge.lock().unwrap() = q["code_challenge"].clone();
+                        let cb = format!("{}?code=code-1&state={}", q["redirect_uri"], q["state"]);
+                        let after = cb.trim_start_matches("http://");
+                        let (hostport, rest) = after.split_once('/').unwrap();
+                        let mut c = TcpStream::connect(hostport).unwrap();
+                        c.write_all(
+                            format!("GET /{rest} HTTP/1.1\r\nHost: {hostport}\r\n\r\n").as_bytes(),
+                        )
+                        .unwrap();
+                        let mut page = String::new();
+                        let _ = c.read_to_string(&mut page);
+                        reply(&mut s, "200 OK", "", "text/plain", &page)
+                    }
+                    "/token" => {
+                        let f = form(&body);
+                        log.lock()
+                            .unwrap()
+                            .push(format!("grant {}", f["grant_type"]));
+                        let tok = if f["grant_type"] == "authorization_code" {
+                            assert_eq!(f["code"], "code-1");
+                            let want = challenge.lock().unwrap().clone();
+                            let got = harness::sites::b64url(&Sha256::digest(
+                                f["code_verifier"].as_bytes(),
+                            ));
+                            assert_eq!(got, want, "PKCE verifier must match the challenge");
+                            assert_eq!(f["resource"], format!("{base}/mcp"));
+                            // Short life: the next connect must refresh.
+                            r#"{"access_token":"AT-1","refresh_token":"RT-1","expires_in":60}"#
+                        } else {
+                            assert_eq!(f["refresh_token"], "RT-1");
+                            assert_eq!(f["client_id"], "cid-1");
+                            r#"{"access_token":"AT-2","expires_in":3600}"#
+                        };
+                        reply(&mut s, "200 OK", "", "application/json", tok)
+                    }
+                    "/mcp" => {
+                        let auth = hdr("authorization");
+                        if !auth.starts_with("Bearer AT-") {
+                            return reply(
+                                &mut s,
+                                "401 Unauthorized",
+                                &format!(
+                                    "WWW-Authenticate: Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"\r\n"
+                                ),
+                                "application/json",
+                                r#"{"error":"unauthorized"}"#,
+                            );
+                        }
+                        log.lock()
+                            .unwrap()
+                            .push(format!("token {}", auth.trim_start_matches("Bearer ")));
+                        let req: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let method = req["method"].as_str().unwrap_or("").to_string();
+                        if method == "initialize" {
+                            return reply(
+                                &mut s,
+                                "200 OK",
+                                "Mcp-Session-Id: sess-9\r\n",
+                                "application/json",
+                                &serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}).to_string(),
+                            );
+                        }
+                        assert_eq!(
+                            hdr("mcp-session-id"),
+                            "sess-9",
+                            "session id must be sent after initialize"
+                        );
+                        if req.get("id").is_none() {
+                            return reply(&mut s, "202 Accepted", "", "application/json", "");
+                        }
+                        let result = match method.as_str() {
+                            "tools/list" => serde_json::json!({"tools":[
+                                {"name":"create_song","description":"Make a song","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"}}}},
+                                {"name":"get_credits","description":"Credits left","annotations":{"readOnlyHint":true}}]}),
+                            "tools/call" => {
+                                serde_json::json!({"content":[{"type":"text","text":format!("made: {}", req["params"]["arguments"]["prompt"].as_str().unwrap_or(""))}]})
+                            }
+                            _ => serde_json::json!({}),
+                        };
+                        let sse = format!(
+                            "event: message\ndata: {}\n\n",
+                            serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":result})
+                        );
+                        reply(&mut s, "200 OK", "", "text/event-stream", &sse)
+                    }
+                    _ => reply(&mut s, "404 Not Found", "", "text/plain", "nope"),
+                }
+            });
+        }
+    });
+    FakeSite { port, log }
+}
+
+#[test]
+fn site_oauth_login_tools_call_and_refresh_end_to_end() {
+    let env = TestEnv::new();
+    let site = fake_site();
+    let url = format!("http://127.0.0.1:{}/mcp", site.port);
+
+    let out = env.run(&["site", "add", "fake", &url]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("uh site login fake"));
+
+    // Login: read the approval URL from stdout and "approve" it.
+    let mut child = env
+        .cmd(&["site", "login", "fake", "--no-browser"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut seen = String::new();
+    let mut b = [0u8; 1];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let auth_url = loop {
+        assert!(Instant::now() < deadline, "no auth url in: {seen}");
+        if stdout.read(&mut b).unwrap() == 0 {
+            panic!("login exited early: {seen}");
+        }
+        seen.push(b[0] as char);
+        if seen.ends_with('\n') {
+            if let Some(line) = seen.lines().find(|l| l.contains("/authorize?")) {
+                break line.trim().to_string();
+            }
+        }
+    };
+    let after = auth_url.trim_start_matches("http://");
+    let (hostport, rest) = after.split_once('/').unwrap();
+    let mut c = TcpStream::connect(hostport).unwrap();
+    c.write_all(format!("GET /{rest} HTTP/1.1\r\nHost: {hostport}\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut page = String::new();
+    let _ = c.read_to_string(&mut page);
+    assert!(page.contains("Signed in"), "{page}");
+    let mut rest_out = String::new();
+    let _ = stdout.read_to_string(&mut rest_out);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "login failed: {seen}{rest_out}");
+    assert!(
+        rest_out.contains("Signed in to fake. 2 tool(s) available"),
+        "{rest_out}"
+    );
+
+    // Tokens are in the secret store, never in sites.json.
+    let sites_json = fs::read_to_string(env.home.join("sites.json")).unwrap();
+    assert!(!sites_json.contains("AT-1") && !sites_json.contains("RT-1"));
+    let secrets = fs::read_to_string(env.home.join("secrets.json")).unwrap();
+    assert!(secrets.contains("UH_SITE_FAKE_OAUTH"));
+
+    let out = env.run(&["site", "list"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("signed in") && text.contains("2 tool(s)"),
+        "{text}"
+    );
+    assert!(!text.contains("AT-"), "list must never show tokens");
+
+    // The token expires within 3 minutes, so the call refreshes first.
+    let out = env.run(&[
+        "site",
+        "call",
+        "fake",
+        "create_song",
+        r#"{"prompt":"bolero"}"#,
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "made: bolero");
+
+    let log = site.log.lock().unwrap().clone();
+    assert!(
+        log.iter().any(|l| l == "grant authorization_code"),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|l| l == "grant refresh_token"), "{log:?}");
+    assert!(log.iter().any(|l| l == "token AT-2"), "{log:?}");
+    assert!(log.iter().any(|l| l == "POST /register"), "{log:?}");
+
+    let out = env.run(&["site", "tools", "fake", "--json"]);
+    let tools: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(tools[1]["name"], "get_credits");
+    assert_eq!(tools[1]["read_only"], true);
+
+    assert!(
+        env.run(&["site", "access", "fake", "auto"])
+            .status
+            .success()
+    );
+    assert!(
+        !env.run(&["site", "access", "fake", "maybe"])
+            .status
+            .success()
+    );
+    assert!(env.run(&["site", "logout", "fake"]).status.success());
+    let out = env.run(&["site", "call", "fake", "get_credits"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not signed in"));
+}
+
+#[test]
+fn site_rejects_plain_http_to_other_hosts() {
+    let env = TestEnv::new();
+    let out = env.run(&["site", "add", "bad", "http://example.com/mcp"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("https"));
+    let out = env.run(&["site", "add", "suno"]);
+    assert!(out.status.success());
+    let out = env.run(&["site", "list", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["url"], "https://api.suno.com/mcp");
+    assert_eq!(v[0]["status"], "not signed in");
+}

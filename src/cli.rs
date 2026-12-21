@@ -141,6 +141,7 @@ CORE
   play list | run <name>          List or run deterministic play graphs (custom: .harness/plays.json)
   providers [--json]              List built-in provider profiles (Ollama, OpenAI, Anthropic, ...)
   keys|secrets [list|set <provider>|remove <provider>]
+  site [list|presets|add|login|tools|call|access|logout|remove]  hosted MCP sites (OAuth sign-in once)
                                   Store provider API keys per-user (macOS Keychain or 0600 secrets file; grok/claude/chatgpt aliases)
   model [name] [--provider ID] [--reset] [--json]
                                   Show or persist user-level model/provider selection
@@ -6129,6 +6130,251 @@ fn cmd_models(args: &[String]) -> i32 {
     }
 }
 
+const SITE_HELP: &str = "USAGE: uh site <action> ...\n\nConnect UH to hosted MCP servers (Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok, or any MCP URL). Sign in once with OAuth; tokens are kept in the macOS Keychain (or the 0600 secrets file) and refreshed automatically. Every tool the site offers becomes callable by UH agents and Constructor workers, and by your own scripts through `uh site call`.\n\nActions:\n  list [--json]                      sites, sign-in status, tool counts\n  presets                            one-click sites\n  add <preset>                       e.g. uh site add suno\n  add <name> <mcp-url> [--auth oauth|token|none] [--token-env NAME]\n  login <name>                       open the browser, approve, done\n  tools <name> [--refresh] [--json]  list the site's tools\n  call <name> <tool> [JSON-args]     call a tool, print the result (args may also come on stdin)\n  access <name> off|ask|auto         what agents may do (ask: unattended runs get read-only tools only)\n  client-id <name> <id>              for sites without dynamic client registration\n  logout <name>                      forget the tokens\n  remove <name>                      remove the site and its tokens";
+
+fn cmd_site(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--json", ""),
+            ("--refresh", ""),
+            ("--no-browser", ""),
+        ],
+        &[("--auth", ""), ("--token-env", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!("{SITE_HELP}");
+        return 0;
+    }
+    let home = crate::util::harness_home();
+    let pos: Vec<&str> = p.positionals.iter().map(|s| s.as_str()).collect();
+    let action = pos.first().copied().unwrap_or("list");
+    let need = |i: usize, what: &str| -> Result<&str, i32> {
+        pos.get(i).copied().ok_or_else(|| {
+            ui::err(&format!("missing {what}; see `uh site --help`"));
+            2
+        })
+    };
+    let done = |r: Result<String, String>| -> i32 {
+        match r {
+            Ok(m) => {
+                println!("{m}");
+                0
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        }
+    };
+    match action {
+        "list" | "ls" | "status" => {
+            let sites = crate::sites::load_sites_at(&home);
+            if p.flag("--json") {
+                let rows: Vec<_> = sites
+                    .iter()
+                    .map(|s| {
+                        json!({"name": s.name, "url": s.url, "auth": s.auth, "access": s.access,
+                        "status": crate::sites::auth_status(s), "tools": s.tools.len()})
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).unwrap_or_default()
+                );
+                return 0;
+            }
+            if sites.is_empty() {
+                println!(
+                    "No sites yet. Try: uh site presets, then uh site add suno && uh site login suno"
+                );
+                return 0;
+            }
+            for s in &sites {
+                println!(
+                    "{:<12} {:<45} access={:<4} {} · {} tool(s)",
+                    s.name,
+                    s.url,
+                    s.access,
+                    crate::sites::auth_status(s),
+                    s.tools.len()
+                );
+            }
+            0
+        }
+        "presets" => {
+            for pr in crate::sites::PRESETS {
+                println!("{:<10} {:<34} {}", pr.id, pr.name, pr.url);
+            }
+            0
+        }
+        "add" => {
+            let Ok(first) = need(1, "preset or site name") else {
+                return 2;
+            };
+            let r = if let Some(url) = pos.get(2) {
+                crate::sites::add_site(
+                    &home,
+                    first,
+                    url,
+                    p.value("--auth").unwrap_or("oauth"),
+                    None,
+                )
+                .and_then(|s| match p.value("--token-env") {
+                    Some(t) => crate::sites::set_token_env(&home, &s.name, t),
+                    None => Ok(s),
+                })
+            } else {
+                crate::sites::add_preset(&home, first)
+            };
+            done(r.map(|s| {
+                if s.auth == "oauth" {
+                    format!("Added `{}`. Next: uh site login {}", s.name, s.name)
+                } else {
+                    format!(
+                        "Added `{}`. Next: uh site tools {} --refresh",
+                        s.name, s.name
+                    )
+                }
+            }))
+        }
+        "login" | "signin" | "sign-in" => {
+            let Ok(name) = need(1, "site name") else {
+                return 2;
+            };
+            match crate::sites::begin_login(&home, name) {
+                Ok((url, handle)) => {
+                    println!(
+                        "Open this to approve (opening your browser):\n{url}\n\nWaiting up to 5 minutes…"
+                    );
+                    if !p.flag("--no-browser") {
+                        crate::sites::open_browser(&url);
+                    }
+                    match handle.join() {
+                        Ok(r) => done(r),
+                        Err(_) => done(Err("sign-in thread crashed".into())),
+                    }
+                }
+                Err(e) => done(Err(e)),
+            }
+        }
+        "tools" => {
+            let Ok(name) = need(1, "site name") else {
+                return 2;
+            };
+            let site = match crate::sites::get_site(&home, name) {
+                Ok(s) => s,
+                Err(e) => return done(Err(e)),
+            };
+            if p.flag("--refresh") || site.tools.is_empty() {
+                if let Err(e) = crate::sites::refresh_tools(&home, name) {
+                    return done(Err(e));
+                }
+            }
+            let site = crate::sites::get_site(&home, name).unwrap_or(site);
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&site.tools).unwrap_or_default()
+                );
+                return 0;
+            }
+            for t in &site.tools {
+                println!(
+                    "{}{}  {}",
+                    t.name,
+                    if t.read_only { " (read-only)" } else { "" },
+                    crate::util::truncate_chars(t.description.lines().next().unwrap_or(""), 110)
+                );
+            }
+            println!("{} tool(s) on {}", site.tools.len(), site.name);
+            0
+        }
+        "call" => {
+            let Ok(name) = need(1, "site name") else {
+                return 2;
+            };
+            let Ok(tool) = need(2, "tool name") else {
+                return 2;
+            };
+            let raw = match pos.get(3) {
+                Some(a) => a.to_string(),
+                None if !std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+                    let mut buf = String::new();
+                    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+                    buf
+                }
+                None => "{}".to_string(),
+            };
+            let raw = if raw.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                raw
+            };
+            let args: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => return done(Err(format!("arguments must be a JSON object: {e}"))),
+            };
+            done(crate::sites::call_site_tool(&home, name, tool, &args))
+        }
+        "access" => {
+            let Ok(name) = need(1, "site name") else {
+                return 2;
+            };
+            let Ok(level) = need(2, "off|ask|auto") else {
+                return 2;
+            };
+            done(
+                crate::sites::set_access(&home, name, level)
+                    .map(|s| format!("{}: access={}", s.name, s.access)),
+            )
+        }
+        "client-id" => {
+            let Ok(name) = need(1, "site name") else {
+                return 2;
+            };
+            let Ok(id) = need(2, "client id") else {
+                return 2;
+            };
+            done(
+                crate::sites::set_client_id(&home, name, id)
+                    .map(|s| format!("{}: client id set", s.name)),
+            )
+        }
+        "logout" | "signout" | "sign-out" => {
+            let Ok(name) = need(1, "site name") else {
+                return 2;
+            };
+            done(crate::sites::sign_out(name).map(|had| {
+                if had {
+                    format!("Signed out of {name}.")
+                } else {
+                    format!("{name} had no stored sign-in.")
+                }
+            }))
+        }
+        "remove" | "rm" => {
+            let Ok(name) = need(1, "site name") else {
+                return 2;
+            };
+            done(crate::sites::remove_site(&home, name).map(|_| format!("Removed {name}.")))
+        }
+        other => {
+            ui::err(&format!(
+                "unknown site action `{other}`; see `uh site --help`"
+            ));
+            2
+        }
+    }
+}
+
 fn cmd_keys(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -7946,6 +8192,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "model" => cmd_model(rest),
         "models" => cmd_models(rest),
         "keys" | "key" | "auth" | "secrets" | "secret" => cmd_keys(rest),
+        "site" | "sites" | "connect" => cmd_site(rest),
         "hierarchy" | "team" => cmd_hierarchy(rest),
         "eval" => crate::eval::run_cli(rest),
         "memory" => cmd_memory(rest),

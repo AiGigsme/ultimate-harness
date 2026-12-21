@@ -13,6 +13,35 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub struct Response {
     pub status: u16,
     pub body: String,
+    /// Response headers of the final response (after redirects), names as
+    /// sent. Use [`Response::header`] for case-insensitive lookup.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Parse a raw header block (possibly several, after redirects) and return
+/// the headers of the last response.
+fn parse_header_block(raw: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("HTTP/") {
+            out.clear();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            out.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
 }
 
 struct Url {
@@ -91,9 +120,15 @@ fn http_via_tcp(
         .map_err(|e| format!("set write timeout: {e}"))?;
 
     let mut req = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nAccept: application/json\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
         url.path, url.host, url.port
     );
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+    {
+        req.push_str("Accept: application/json\r\n");
+    }
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -153,6 +188,7 @@ fn http_via_tcp(
     Ok(Response {
         status,
         body: String::from_utf8_lossy(&decoded).to_string(),
+        headers: parse_header_block(&head),
     })
 }
 
@@ -300,7 +336,14 @@ fn https_via_curl(
     } else {
         (None, None)
     };
-    let args = curl_args(url, method, &secs, header_path.as_deref(), body.is_some());
+    let mut args = curl_args(url, method, &secs, header_path.as_deref(), body.is_some());
+    // Response headers go to a private temp file (removed on every path).
+    let (dump_path, _dump_guard) = write_curl_headers(&[], None)?;
+    let _ = std::fs::write(&dump_path, b"");
+    let url_arg = args.pop().unwrap_or_default();
+    args.push("-D".into());
+    args.push(dump_path.display().to_string());
+    args.push(url_arg);
     let mut cmd = Command::new("curl");
     cmd.args(&args)
         .stdin(Stdio::piped())
@@ -331,9 +374,13 @@ fn https_via_curl(
     let status: u16 = code
         .parse()
         .map_err(|_| "curl output missing status code".to_string())?;
+    let headers = std::fs::read_to_string(&dump_path)
+        .map(|t| parse_header_block(&t))
+        .unwrap_or_default();
     Ok(Response {
         status,
         body: body_text,
+        headers,
     })
 }
 
@@ -486,6 +533,51 @@ mod tests {
         assert_eq!(u.port, 80);
         assert!(parse_http_url("https://api.x.ai/v1/models").is_err());
         assert!(parse_http_url("ftp://x").is_err());
+    }
+
+    #[test]
+    fn curl_path_returns_response_headers() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"x\"\r\nMcp-Session-Id: s-1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        });
+        let r = https_via_curl(
+            &format!("http://127.0.0.1:{port}/mcp"),
+            "POST",
+            &[(
+                "Accept".into(),
+                "application/json, text/event-stream".into(),
+            )],
+            Some("{}"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(r.status, 401);
+        assert_eq!(r.header("mcp-session-id"), Some("s-1"));
+        assert!(
+            r.header("www-authenticate")
+                .unwrap()
+                .contains("resource_metadata")
+        );
+    }
+
+    #[test]
+    fn header_block_keeps_last_response_after_redirects() {
+        let raw = "HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\nHTTP/2 200\r\nMcp-Session-Id: abc\r\ncontent-type: text/event-stream\r\n\r\n";
+        let h = parse_header_block(raw);
+        let r = Response {
+            status: 200,
+            body: String::new(),
+            headers: h,
+        };
+        assert_eq!(r.header("mcp-session-id"), Some("abc"));
+        assert_eq!(r.header("Content-Type"), Some("text/event-stream"));
+        assert_eq!(r.header("location"), None);
     }
 
     #[test]

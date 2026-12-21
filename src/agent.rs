@@ -1488,6 +1488,74 @@ impl AgentSession {
         }
     }
 
+    /// Hosted-site tool call. Site access: off = never; ask = prompt in
+    /// interactive sessions, and in unattended (auto) runs only tools the
+    /// site marks read-only; auto = allowed (still blocked in read-only mode
+    /// unless the tool is read-only).
+    fn run_site_tool(
+        &mut self,
+        exposed_name: &str,
+        site_name: &str,
+        tool_name: &str,
+        args: &Value,
+    ) -> tools::ToolResult {
+        let home = crate::util::harness_home();
+        let site = match crate::sites::get_site(&home, site_name) {
+            Ok(s) => s,
+            Err(e) => return tools::ToolResult::err(e),
+        };
+        let read_only = site
+            .tools
+            .iter()
+            .any(|t| t.name == tool_name && t.read_only);
+        if site.access == "off" {
+            return tools::ToolResult::err(format!(
+                "Agent access to site `{site_name}` is off (Sites card or `uh site access {site_name} auto`)"
+            ));
+        }
+        match self.approval {
+            ApprovalMode::ReadOnly if !read_only => {
+                return tools::ToolResult::err(
+                    "Site tools that change things are disabled in read-only mode",
+                );
+            }
+            ApprovalMode::Ask if site.access != "auto" && !read_only => {
+                ui::warn(&format!(
+                    "Approval required: site tool `{tool_name}` on `{site_name}`"
+                ));
+                println!(
+                    "{}",
+                    ui::dim(&format!(
+                        "arguments: {}",
+                        truncate_chars(&args.to_string(), 1200)
+                    ))
+                );
+                if !ui::confirm(&format!("Allow {site_name}:{tool_name}?")) {
+                    return tools::ToolResult::err(format!(
+                        "User denied site tool `{exposed_name}`"
+                    ));
+                }
+            }
+            ApprovalMode::Auto if site.access != "auto" && !read_only => {
+                return tools::ToolResult::err(format!(
+                    "Site `{site_name}` is set to ask before agents use tools that change things, and this run is unattended. Set it to Allow on the Sites card (or `uh site access {site_name} auto`) to let agents call `{tool_name}`."
+                ));
+            }
+            _ => {}
+        }
+        self.log_internal(json!({"type": "site_tool", "site": site_name, "tool": tool_name}));
+        match crate::sites::call_site_tool(&home, site_name, tool_name, args) {
+            Ok(text) => tools::ToolResult::ok(format!(
+                "[site {site_name}:{tool_name}]\n{}",
+                crate::mind::neutralize_for_prompt(&text)
+            )),
+            Err(e) => tools::ToolResult::err(format!(
+                "site `{site_name}` tool `{tool_name}` failed: {}",
+                crate::mind::neutralize_for_prompt(&e)
+            )),
+        }
+    }
+
     fn run_mcp_tool(&mut self, exposed_name: &str, args: &Value) -> tools::ToolResult {
         let Some(meta) = self
             .mcp
@@ -1498,6 +1566,9 @@ impl AgentSession {
         else {
             return tools::ToolResult::err(format!("Unknown MCP tool `{exposed_name}`"));
         };
+        if let Some(site_name) = &meta.site {
+            return self.run_site_tool(exposed_name, site_name, &meta.tool_name, args);
+        }
         if self.approval == ApprovalMode::ReadOnly {
             self.log_adopted_call(exposed_name, "denied");
             return tools::ToolResult::err("MCP tool execution is disabled in read-only mode");

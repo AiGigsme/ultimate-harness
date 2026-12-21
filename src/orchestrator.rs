@@ -112,7 +112,7 @@ pub struct ReuseTarget {
 /// goal: an unselected Mind Map project or a configured MCP server.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Capability {
-    pub kind: String, // "project" | "mcp"
+    pub kind: String, // "project" | "mcp" | "site"
     pub name: String,
     pub path: String,
     pub summary: String,
@@ -705,6 +705,43 @@ fn accepted_reuse(raw: &[RawReuse], capabilities: &[Capability]) -> Vec<ReuseTar
     reuse
 }
 
+/// Every signed-in hosted site with its tool names, as planner capabilities.
+/// Sites are few and the user connected them deliberately, so they are
+/// always shown (goal matches rank first).
+pub fn site_capabilities(home: &Path, goal: &str) -> Vec<Capability> {
+    let want = goal_tokens(goal);
+    let mut out: Vec<Capability> = crate::sites::load_sites_at(home)
+        .into_iter()
+        .filter(|s| crate::sites::signed_in(s) && !s.tools.is_empty())
+        .map(|s| {
+            let names: Vec<String> = s.tools.iter().take(25).map(|t| t.name.clone()).collect();
+            let have = goal_tokens(&format!("{} {} {}", s.name, s.url, names.join(" ")));
+            let matched: Vec<String> = want.intersection(&have).cloned().collect();
+            Capability {
+                kind: "site".into(),
+                name: s.name.clone(),
+                path: String::new(),
+                summary: format!(
+                    "signed in to {} — call from code: `uh site call {} <tool> '<json-args>'`; tools: {}",
+                    s.url,
+                    s.name,
+                    names.join(", ")
+                ),
+                score: 10.0 + matched.len() as f64 * 2.0,
+                matched,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.name.cmp(&b.name))
+    });
+    out.truncate(6);
+    out
+}
+
 fn capability_context(caps: &[Capability]) -> String {
     if caps.is_empty() {
         return "(nothing else on this machine matched the goal)".to_string();
@@ -720,7 +757,11 @@ fn capability_context(caps: &[Capability]) -> String {
                 } else {
                     format!(" ({})", c.path)
                 },
-                c.matched.join(", "),
+                if c.matched.is_empty() {
+                    "-".to_string()
+                } else {
+                    c.matched.join(", ")
+                },
                 if c.summary.is_empty() {
                     "(no README)".to_string()
                 } else {
@@ -775,6 +816,10 @@ Before designing, check \"Other capabilities on this machine\": if an existing p
 (for example it already integrates the service the goal needs), reuse or learn from it instead of re-inventing it, and never invent an API \
 an existing project already shows how to reach. List each one you rely on in \"use_existing\":[{\"path\":\"exact path from that list\",\"why\":\"one sentence\"}] \
 — those projects are mounted read-only for the workers; reference them in task descriptions by their folder name under .harness/sources/. \
+A [site] capability is a hosted service UH is already signed in to (OAuth handled by UH, token refreshed automatically): when the goal needs that service, \
+the program you design must NOT ask for its API key or implement its OAuth; it calls the site's tools by running \
+`uh site call <site> <tool> '<json-args>'` (prints the tool result; non-zero exit on error), and tests must stub that command rather than call the real service. \
+Name the exact tools from the capability line in the task descriptions. \
 Provide 2-6 concrete, independent tasks suitable for a local worker coding agent in a fresh git repo. \
 Tag each task with a kind (setup = project/config/dependency scaffolding, code = implementing features, analyze = reading sources and writing a report only, test = writing tests, docs = documentation); kinds route tasks to different worker models. \
 An analyze task must only write its report file, never new code or tests. \

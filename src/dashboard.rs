@@ -760,6 +760,26 @@ fn restart_self(token: &str, port: u16) -> String {
     }
 }
 
+fn sites_view() -> Value {
+    let home = harness_home();
+    let sites: Vec<Value> = crate::sites::load_sites_at(&home)
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name, "url": s.url, "auth": s.auth, "access": s.access,
+                "token_env": s.token_env, "has_client_id": !s.client_id.is_empty(),
+                "status": crate::sites::auth_status(s),
+                "signed_in": crate::sites::signed_in(s),
+                "docs_url": s.docs_url, "notes": s.notes,
+                "tools": s.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "read_only": t.read_only})).collect::<Vec<_>>(),
+                "tools_fetched_at": s.tools_fetched_at,
+                "login": crate::sites::login_state(&s.name),
+            })
+        })
+        .collect();
+    json!({"sites": sites, "presets": crate::sites::PRESETS})
+}
+
 fn json_ok(v: Value) -> (u16, Value) {
     (200, v)
 }
@@ -1279,8 +1299,10 @@ fn api(
                 .filter(|c| c.enabled)
                 .map(|c| (c.name, c.command))
                 .collect();
-            let capabilities =
-                crate::orchestrator::rank_capabilities(&goal, &selected, &projects, &mcp, 6);
+            let mut capabilities = crate::orchestrator::site_capabilities(&harness_home(), &goal);
+            capabilities.extend(crate::orchestrator::rank_capabilities(
+                &goal, &selected, &projects, &mcp, 6,
+            ));
             let (plan, route) = match crate::orchestrator::generate_plan_with_capabilities(
                 &ctx.paths.root,
                 &selected,
@@ -1543,6 +1565,109 @@ fn api(
                 return json_err(e);
             }
             json_ok(json!({"ok": true, "view": sandbox_view(ctx)}))
+        }
+        ("GET", "/api/sites") => json_ok(sites_view()),
+        ("POST", "/api/sites/add") => {
+            let home = harness_home();
+            let r = match parsed
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
+                Some(id) => crate::sites::add_preset(&home, id),
+                None => {
+                    let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    let auth = parsed
+                        .get("auth")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("oauth");
+                    crate::sites::add_site(&home, name, url, auth, None).and_then(|site| {
+                        match parsed
+                            .get("token_env")
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.is_empty())
+                        {
+                            Some(t) => crate::sites::set_token_env(&home, &site.name, t),
+                            None => Ok(site),
+                        }
+                    })
+                }
+            };
+            match r {
+                Ok(site) => json_ok(json!({"ok": true, "site": site.name, "auth": site.auth})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/sites/login") => {
+            let Some(name) = parsed.get("name").and_then(|v| v.as_str()) else {
+                return json_err("missing site name");
+            };
+            match crate::sites::begin_login(&harness_home(), name) {
+                Ok((url, _handle)) => {
+                    // The dashboard runs on this Mac: open the approval page in the
+                    // user's browser; the page also shows the link as a fallback.
+                    if parsed.get("open").and_then(|v| v.as_bool()).unwrap_or(true) {
+                        crate::sites::open_browser(&url);
+                    }
+                    json_ok(json!({"ok": true, "auth_url": url}))
+                }
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/sites/refresh") => {
+            let Some(name) = parsed.get("name").and_then(|v| v.as_str()) else {
+                return json_err("missing site name");
+            };
+            match crate::sites::refresh_tools(&harness_home(), name) {
+                Ok(n) => json_ok(json!({"ok": true, "tools": n})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/sites/access") => {
+            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let access = parsed.get("access").and_then(|v| v.as_str()).unwrap_or("");
+            match crate::sites::set_access(&harness_home(), name, access) {
+                Ok(s) => json_ok(json!({"ok": true, "access": s.access})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/sites/client-id") => {
+            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let id = parsed
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match crate::sites::set_client_id(&harness_home(), name, id) {
+                Ok(_) => json_ok(json!({"ok": true})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/sites/logout") => {
+            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match crate::sites::sign_out(name) {
+                Ok(_) => json_ok(json!({"ok": true})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/sites/remove") => {
+            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match crate::sites::remove_site(&harness_home(), name) {
+                Ok(_) => json_ok(json!({"ok": true})),
+                Err(e) => json_err(e),
+            }
+        }
+        ("POST", "/api/sites/call") => {
+            let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let tool = parsed.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            let args = parsed.get("args").cloned().unwrap_or_else(|| json!({}));
+            if !args.is_object() {
+                return json_err("args must be a JSON object");
+            }
+            match crate::sites::call_site_tool(&harness_home(), name, tool, &args) {
+                Ok(text) => json_ok(json!({"ok": true, "result": text})),
+                Err(e) => json_err(e),
+            }
         }
         ("GET", "/api/mcp") => {
             let path = mcp_client::servers_config_path(&ctx.paths);
@@ -3052,6 +3177,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="card"><h3>Project config (.harness/config.json)</h3><div class="grid2"><label>provider<input id="cProvider"></label><label>model<input id="cModel"></label><label>base_url<input id="cBaseUrl"></label><label>approval<select id="cApproval"><option>ask</option><option>auto</option><option>read-only</option></select></label><label>max_steps<input id="cMaxSteps" type="number"></label><label>max_context_chars<input id="cMaxCtx" type="number"></label><label>context_tokens<input id="cCtxTok" type="number"></label><label>max_output_tokens<input id="cMaxOut" type="number"></label><label>max_retries<input id="cRetries" type="number"></label><label>temperature<input id="cTemp" type="number" step="0.05"></label><label>timeout_secs<input id="cTimeout" type="number"></label><label>retention_days<input id="cRetention" type="number"></label><label>forced_final<select id="cForced"><option value="true">true</option><option value="false">false</option></select></label><label>auto_learn<select id="cLearn"><option value="true">true</option><option value="false">false</option></select></label><label>stream<select id="cStream"><option value="false">false</option><option value="true">true</option></select></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveConfig()">Save config</button><span class="muted">Untrusted/locked workspace ignores provider/model/roles/loop/sandbox config — use profile developer.</span></div></div>
 <div class="card"><h3>Sandbox policy</h3><div class="grid2"><label>mode<select id="sMode"><option>auto</option><option>none</option><option>sandbox-exec</option><option>bwrap</option><option>docker</option></select></label><label>network (run_command / custom)<select id="sNet"><option value="false">denied</option><option value="true">allowed</option></select></label><label>build_network (trusted build/test/lint)<select id="sBuildNet"><option value="true">allowed</option><option value="false">denied</option></select></label><label>writable (comma separated)<input id="sWritable"></label><label>docker image<input id="sImage"></label></div><p class="muted" id="sbAvail"></p></div></div>
 <div class="sp"></div><div class="card"><h3>Raw capabilities</h3><button class="btn" onclick="loadCaps()">Refresh</button><pre id="capsJson"></pre></div></section>
+<section id="sites"><h2>Sites — sign in once, every tool callable</h2><p class="muted">Hosted MCP servers (Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok, or any MCP URL). Sign in once with OAuth; UH keeps the token in your Keychain and refreshes it. Agents, Constructor workers and the programs they build (<code>uh site call &lt;site&gt; &lt;tool&gt; '&lt;json&gt;'</code>) can then use the site's tools.</p><div class="cards"><div class="card"><h3>One-click sites</h3><div id="sitePresets"></div><div class="sp"></div><h3>Any MCP URL</h3><div class="row"><input id="siteName" placeholder="name (e.g. mysite)" style="width:9em"><input id="siteUrl" placeholder="https://example.com/mcp" style="flex:1"><select id="siteAuth"><option value="oauth">OAuth sign-in</option><option value="token">API token</option><option value="none">no auth</option></select><input id="siteTokenEnv" placeholder="TOKEN_ENV (token only)" style="width:11em"><button class="btn" onclick="siteAddUrl()">Add</button></div></div></div><div class="sp"></div><div id="siteList"></div></section>
 <section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpList"></div><p class="muted" id="mcpNote"></p><p class="muted">Adopted tool sources (sandboxed, probation/adopted only):</p><div id="adoptedList"></div></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
 <section id="campaigns"><h2>Campaigns / Task Board</h2><div class="card"><div class="row"><button class="btn" onclick="loadTasks()">Refresh</button><span class="muted">Merge gate requires done task + clean parent outside .harness; conflicts abort and keep parent intact.</span></div><div class="sp"></div><table><thead><tr><th>id</th><th>status</th><th>title</th><th>role</th><th>worktree / note</th><th>actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
 <section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div><div class="sp"></div><div class="card"><h3>Mind</h3><div id="mindStats" class="muted">Loading…</div><div class="sp"></div><table><thead><tr><th>gap</th><th>key</th><th>demand</th><th>occurrences</th><th>project</th></tr></thead><tbody id="mindGapRows"></tbody></table><div class="sp"></div><div class="row" id="mindSwitches"><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswEnabled" onchange="saveMindSwitch()"> Mind on</label><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswInject" onchange="saveMindSwitch()"> Use mind in prompts</label><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswGaps" onchange="saveMindSwitch()"> Capture gaps</label><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswScout" onchange="saveMindSwitch()"> Scout live runs</label><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswAttractor" onchange="saveMindSwitch()"> Attractor live runs</label><span class="muted" id="mswNote"></span></div><div class="sp"></div><div class="row"><button class="btn" onclick="runScoutDryRun()">Run scout (dry run)</button><button class="btn pri" id="scoutLiveBtn" onclick="runScoutLive()">Run scout</button><span id="scoutRunStatus" class="muted">Scout idle</span></div><div class="sp"></div>
@@ -3073,7 +3199,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
 if(TOKEN){history.replaceState(null,'',location.pathname);}
-const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['bench','Workbench'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
+const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['bench','Workbench'],['sites','Sites'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
 async function restartUh(){if(!confirm('Restart UH on the installed binary? Running Workbench runs are cut off.'))return;const b=el('restartBtn');b.disabled=true;b.textContent='Restarting…';try{await api('/api/restart',{method:'POST'})}catch(e){toast('Restart refused: '+e.message);b.disabled=false;b.textContent='Restart UH';return}const t0=Date.now();await new Promise(r=>setTimeout(r,1200));while(Date.now()-t0<60000){try{const o=await api('/api/overview');toast('UH restarted · v'+o.version+' — reloading page');setTimeout(()=>{location.href=location.pathname+'?token='+encodeURIComponent(TOKEN)+location.hash},600);return}catch(_){await new Promise(r=>setTimeout(r,700))}}b.disabled=false;b.textContent='Restart UH';toast('UH did not come back within 60s — check the terminal')}
@@ -3083,7 +3209,7 @@ function kv(k,v,cls){return `<div class="kv"><span>${k}</span><span class="${cls
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button data-tab="${id}" class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
 function openTab(id){const b=document.querySelector('#nav button[data-tab="'+id+'"]');if(b)showTab(id,b);}
-function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='campaigns')loadTasks();if(id==='bench')loadBench();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
+function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='sites')loadSites();if(id==='campaigns')loadTasks();if(id==='bench')loadBench();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
 async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;const sbadge=el('staleBadge');if(sbadge){if(o.stale_warning){sbadge.textContent=o.stale_warning;sbadge.style.display='inline-block'}else{sbadge.style.display='none';sbadge.textContent=''}}el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
@@ -3217,6 +3343,22 @@ async function saveKey(){const provider=el('keyProvider').value;const key=el('ke
 async function removeKey(){const provider=el('keyProvider').value;try{const r=await api('/api/keys/remove',{method:'POST',body:{provider}});toast(r.removed?('Removed stored '+r.env_key):'No stored key for '+r.provider);await loadKeys();await probeProvider(provider,null,true);loadControlForms();loadOverview()}catch(e){toast(e.message)}}
 async function saveHierarchy(){try{const h={director:{provider:el('hDirProvider').value.trim(),model:el('hDirModel').value.trim()},worker:{provider:el('hWorkerProvider').value.trim(),model:el('hWorkerModel').value.trim()}};const r=await api('/api/config',{method:'POST',body:{hierarchy:h}});toast('Hierarchy saved');el('hierarchyNote').textContent='director='+(r.config.hierarchy.director.provider||'(inherit)')+':'+(r.config.hierarchy.director.model||'auto')+' · worker='+(r.config.hierarchy.worker.provider||'(inherit)')+':'+(r.config.hierarchy.worker.model||'auto');loadControlForms();loadOverview()}catch(e){toast(e.message)}}
 async function loadCaps(){try{const c=await api('/api/capabilities');el('capsJson').textContent=JSON.stringify(c,null,2)}catch(e){toast(e.message)}}
+let sitePoll=null;
+async function loadSites(){try{const d=await api('/api/sites');const have=new Set(d.sites.map(s=>s.name));el('sitePresets').innerHTML=d.presets.map(p=>`<div class="kv"><span><b>${esc(p.name)}</b> <span class="muted">${esc(p.notes)}</span></span>${have.has(p.id)?'<span class="badge ok">added</span>':`<button class="btn" onclick="siteAddPreset('${esc(p.id)}')">Connect</button>`}</div>`).join('');
+let waiting=false;el('siteList').innerHTML=d.sites.map(s=>{const lg=s.login||{};if(lg.status==='waiting')waiting=true;const tools=s.tools||[];const acc=['off','ask','auto'].map(a=>`<option value="${a}" ${s.access===a?'selected':''}>${a==='off'?'Agents: off':a==='ask'?'Agents: ask first':'Agents: allowed'}</option>`).join('');
+return `<div class="card"><h3>${esc(s.name)} <span class="badge ${s.signed_in?'ok':'warn'}">${esc(s.status)}</span></h3><div class="muted">${esc(s.url)}${s.docs_url?` · <a style="color:inherit;text-decoration:underline" href="${esc(s.docs_url)}" target="_blank" rel="noopener">docs</a>`:''}</div>
+${lg.status==='waiting'?`<p class="warn">Waiting for you to approve in the browser… <a href="${esc(lg.auth_url)}" target="_blank" rel="noopener">open the sign-in page</a></p>`:lg.status==='error'?`<p class="bad">${esc(lg.message)}</p>`:lg.status==='done'?`<p class="ok">${esc(lg.message)}</p>`:''}
+<div class="row">${s.auth==='oauth'?`<button class="btn" onclick="siteLogin('${esc(s.name)}')">${s.signed_in?'Sign in again':'Sign in'}</button>`:''}<button class="btn" onclick="siteRefresh('${esc(s.name)}')">Refresh tools</button><select onchange="siteAccess('${esc(s.name)}',this.value)">${acc}</select>${s.signed_in&&s.auth==='oauth'?`<button class="btn" onclick="siteLogout('${esc(s.name)}')">Sign out</button>`:''}<button class="btn" onclick="siteRemove('${esc(s.name)}')">Remove</button></div>
+<details ${tools.length&&tools.length<9?'open':''}><summary>${tools.length} tool(s)${s.tools_fetched_at?' · listed '+esc(s.tools_fetched_at):''}</summary>${tools.map(t=>`<div class="kv"><span><b>${esc(t.name)}</b>${t.read_only?' <span class="badge">read-only</span>':''} <span class="muted">${esc((t.description||'').split('\n')[0].slice(0,160))}</span></span><button class="btn" onclick="siteTry('${esc(s.name)}','${esc(t.name)}')">Try</button></div>`).join('')||'<span class="muted">No tools listed yet — sign in, then Refresh tools.</span>'}</details><pre id="siteOut_${esc(s.name)}" style="display:none;white-space:pre-wrap"></pre></div><div class="sp"></div>`}).join('')||'<div class="card muted">No sites yet. Click Connect on Suno (or any site) above, then Sign in.</div>';
+if(waiting&&!sitePoll){sitePoll=setInterval(loadSites,2000)}if(!waiting&&sitePoll){clearInterval(sitePoll);sitePoll=null}}catch(e){toast('Sites: '+e.message)}}
+async function siteAddPreset(id){try{await api('/api/sites/add',{method:'POST',body:{preset:id}});toast('Added '+id+'. Signing in…');await siteLogin(id)}catch(e){toast(e.message);loadSites()}}
+async function siteAddUrl(){try{const r=await api('/api/sites/add',{method:'POST',body:{name:el('siteName').value.trim().toLowerCase(),url:el('siteUrl').value.trim(),auth:el('siteAuth').value,token_env:el('siteTokenEnv').value.trim()}});toast('Added '+r.site);if(r.auth==='oauth')await siteLogin(r.site);else await siteRefresh(r.site)}catch(e){toast(e.message);loadSites()}}
+async function siteLogin(n){try{await api('/api/sites/login',{method:'POST',body:{name:n}});toast('Approve '+n+' in the browser window that opened');}catch(e){toast('Sign-in: '+e.message)}loadSites()}
+async function siteRefresh(n){toast('Listing '+n+' tools…');try{const r=await api('/api/sites/refresh',{method:'POST',body:{name:n}});toast(n+': '+r.tools+' tool(s)')}catch(e){toast(n+': '+e.message)}loadSites()}
+async function siteAccess(n,a){try{await api('/api/sites/access',{method:'POST',body:{name:n,access:a}});toast(n+' agents: '+a)}catch(e){toast(e.message)}loadSites()}
+async function siteLogout(n){if(!confirm('Sign out of '+n+'? Agents lose access until you sign in again.'))return;try{await api('/api/sites/logout',{method:'POST',body:{name:n}})}catch(e){toast(e.message)}loadSites()}
+async function siteRemove(n){if(!confirm('Remove '+n+' and its stored sign-in?'))return;try{await api('/api/sites/remove',{method:'POST',body:{name:n}})}catch(e){toast(e.message)}loadSites()}
+async function siteTry(n,t){const raw=prompt('Arguments for '+n+':'+t+' (JSON object). This really runs the tool — it may spend credits or post things.','{}');if(raw===null)return;let args;try{args=JSON.parse(raw||'{}')}catch(e){toast('Not valid JSON');return}const out=el('siteOut_'+n);out.style.display='block';out.textContent='Running '+t+'…';try{const r=await api('/api/sites/call',{method:'POST',body:{name:n,tool:t,args}});out.textContent=r.result}catch(e){out.textContent='Error: '+e.message}}
 async function loadConnections(){try{const m=await api('/api/mcp');el('mcpList').innerHTML=(m.raw.servers||[]).map((s,i)=>`<div class="kv"><span>${esc(s.name)} <span class="muted">${esc(s.command)} ${esc((s.args||[]).join(' '))}</span></span><button class="btn" onclick="toggleMcp('${esc(s.name)}',${s.enabled===false})">${s.enabled===false?'enable':'disable'}</button></div>`).join('')||'<span class="muted">No MCP client servers configured. Add .harness/mcp_servers.json; loaded only in developer/trusted workspaces.</span>';el('mcpNote').textContent=m.error?('Manifest error: '+m.error):'';if(el('adoptedList'))el('adoptedList').innerHTML=(m.adopted||[]).map(a=>`<div class="kv"><span><span class="badge">${esc(a.source||'adopted')}</span> <b>${esc(a.server)}</b> <span class="muted">${esc((a.tools||[]).join(', '))} · ${esc(a.kind)}</span></span><span class="badge ${a.status==='adopted'?'ok':'warn'}">${esc(a.status)}</span></div>`).join('')||'<span class="muted">No adopted tools active. Start a built tool with \`uh adopted start <candidate-id>\`.</span>';const h=await api('/api/hooks');el('hooksList').innerHTML=(h.hooks||[]).map((x,i)=>`<div class="kv"><span>${esc(x.event)} · <span class="muted">${esc(x.command)}</span></span><button class="btn" onclick="toggleHook(${i},${!x.enabled})">${x.enabled?'disable':'enable'}</button></div>`).join('')||'<span class="muted">No hooks configured.</span>';el('hookNote').textContent=h.trusted?'Workspace trusted — enabled hooks run.':'Workspace locked/untrusted — hooks are skipped until `uh trust`.';el('surfaces').textContent=JSON.stringify(m.server_surfaces,null,2);const c=await api('/api/capabilities');el('skillsPlays').innerHTML='<b>Skills</b><br>'+c.skills.map(s=>`${esc(s.name)} <span class="muted">[${esc(s.source)}]</span>`).join(' · ')+'<br><br><b>Built-in plays</b>: '+esc(c.plays.builtin.join(', '))+'<br><b>Custom plays</b>: '+esc(c.plays.custom.join(', ')||'(none)')+'<br><b>Roles</b>: '+esc(c.roles.join(', ')||'(none)')}catch(e){toast('Connections: '+e.message)}}
 async function toggleMcp(name,enabled){try{await api('/api/mcp/toggle',{method:'POST',body:{name,enabled}});toast('MCP server '+name+' '+(enabled?'enabled':'disabled'));loadConnections();loadOverview()}catch(e){toast(e.message)}}
 async function toggleHook(i,enabled){try{await api('/api/hooks/toggle',{method:'POST',body:{index:i,enabled}});toast('Hook updated');loadConnections()}catch(e){toast(e.message)}}

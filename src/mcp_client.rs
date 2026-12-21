@@ -48,6 +48,9 @@ pub struct McpTool {
     /// persistent MCP server process).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted_cli: Option<String>,
+    /// Hosted site (sites.json) this tool belongs to; called over HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 fn sanitize(s: &str) -> String {
@@ -206,6 +209,7 @@ impl McpClient {
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                 adopted_cli: None,
+                site: None,
             });
         }
         Ok((client, tools))
@@ -343,6 +347,7 @@ pub fn start_registry(paths: &HarnessPaths) -> Result<McpRegistry, String> {
                             "properties": {"args": {"type": "array", "items": {"type": "string"}}}
                         }),
                         adopted_cli: Some(entry.slug.clone()),
+                        site: None,
                     });
                     continue;
                 }
@@ -395,6 +400,10 @@ pub fn start_registry(paths: &HarnessPaths) -> Result<McpRegistry, String> {
             }
         }
     }
+    // v0.20: signed-in hosted sites (user-level sites.json, cached tool lists).
+    if trusted || crate::config::is_trusted_harness_worktree(&paths.root) {
+        tools.extend(crate::sites::agent_tools(&crate::util::harness_home()));
+    }
     let mut defs = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for t in &tools {
@@ -418,7 +427,11 @@ pub fn start_registry(paths: &HarnessPaths) -> Result<McpRegistry, String> {
                 } else {
                     t.description.clone()
                 },
-                " (external MCP tool; approval-gated)"
+                if t.site.is_some() {
+                    " (hosted site tool)"
+                } else {
+                    " (external MCP tool; approval-gated)"
+                }
             ),
             input_schema: t.input_schema.clone(),
         });
