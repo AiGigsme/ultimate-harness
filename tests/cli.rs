@@ -7848,17 +7848,6 @@ fn constructor_no_changes_with_passing_checks_counts_as_done() {
     )
     .unwrap();
     fs::write(mind_dir.join("edges.jsonl"), "").unwrap();
-    let manifest = serde_json::json!({
-        "manifest_version": 1,
-        "name": "resume-tool",
-        "kind": "mcp_stdio",
-        "command": "python3",
-        "args": [],
-        "needs": {"network": false},
-        "test_command": "true",
-        "description": "resume fixture"
-    })
-    .to_string();
     let (planner_base, _planner_rx) = scripted_server(vec![
         final_msg(r#"{"instruction":"Create fix.txt"}"#),
         final_msg(r#"{"instruction":"Create fix.txt"}"#),
