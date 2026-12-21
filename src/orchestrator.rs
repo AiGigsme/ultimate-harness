@@ -3024,8 +3024,18 @@ fn run_constructor_job(
                         } else {
                             Vec::new()
                         };
+                        // ...unless the task itself asks for those files
+                        // ("Create package.json", "add dependencies").
+                        let task_text =
+                            format!("{} {}", task.title, task.description).to_ascii_lowercase();
+                        let asks_for_manifests = task_text.contains("dependenc")
+                            || changed.iter().any(|f| {
+                                let n = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
+                                task_text.contains(&n)
+                            });
                         let plumbing_only = ahead > 0
                             && matches!(kind.as_str(), "code" | "test")
+                            && !asks_for_manifests
                             && !changed.is_empty()
                             && changed.iter().all(|f| is_plumbing_file(f));
                         if ahead == 0 || plumbing_only {
