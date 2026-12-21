@@ -456,6 +456,23 @@ fn check_json_one(chk: &BenchJsonCheck, root: Option<&Value>) -> ExpectationResu
 }
 
 /// Evaluate all expectations in code and return `(results, failed_reasons)`.
+/// PYTHONPATH for bench steps: `<root>/src` (when it exists) and `<root>`,
+/// ahead of any inherited value.
+pub fn python_path_for(root: &Path) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let src = root.join("src");
+    if src.is_dir() {
+        parts.push(src.to_string_lossy().to_string());
+    }
+    parts.push(root.to_string_lossy().to_string());
+    if let Ok(old) = std::env::var("PYTHONPATH") {
+        if !old.is_empty() {
+            parts.push(old);
+        }
+    }
+    Some(parts.join(":"))
+}
+
 /// Project-local executable dirs under `root` that exist (`.venv/bin`,
 /// `node_modules/.bin`), in PATH priority order.
 pub fn project_local_bin_dirs(root: &Path) -> Vec<String> {
@@ -1091,6 +1108,12 @@ fn run_one_item(
                 exec_env.push(("HARNESS_HOME", home_env.as_str()));
                 // Keep test runs from littering the tree with __pycache__.
                 exec_env.push(("PYTHONDONTWRITEBYTECODE", "1"));
+                // src/ layout: let `python3 -c "import pkg"` and tests import
+                // the project's packages without an editable install.
+                let py_path = python_path_for(&root);
+                if let Some(pp) = py_path.as_deref() {
+                    exec_env.push(("PYTHONPATH", pp));
+                }
                 // `uh adopted smoke` launches the adopted tool inside its own
                 // sandbox (bwrap/sandbox-exec). Nested sandbox-exec is denied
                 // by macOS (sandbox_apply EPERM) and nested bwrap can fail, so
@@ -1320,6 +1343,19 @@ fn run_one_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_path_puts_src_layout_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pp = python_path_for(tmp.path()).unwrap();
+        assert!(pp.starts_with(&tmp.path().to_string_lossy().to_string()));
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        let pp = python_path_for(tmp.path()).unwrap();
+        assert!(
+            pp.starts_with(&tmp.path().join("src").to_string_lossy().to_string()),
+            "{pp}"
+        );
+    }
 
     #[test]
     fn project_local_bin_dirs_lists_existing_venv_and_node_bins() {

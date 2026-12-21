@@ -4394,6 +4394,33 @@ mod verify_chain_tests {
     }
 
     #[test]
+    fn verify_step_imports_src_layout_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(wt.join("src/uh_core_demo")).unwrap();
+        fs::write(wt.join("src/uh_core_demo/__init__.py"), "X = 1\n").unwrap();
+        let plan = verify_plan(vec![(
+            "import-verify",
+            "python3 -c \"from uh_core_demo import X; print('imports ok')\"",
+        )]);
+        let outcome = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-src",
+            1,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        if let VerifyOutcome::Failed { detail, tail, .. } = outcome {
+            panic!("src/ package should import: {detail}\n{tail}");
+        }
+    }
+
+    #[test]
     fn plan_verify_steps_gate_only_the_final_task() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");

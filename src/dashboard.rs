@@ -3229,8 +3229,10 @@ async function startConstructor(){
   const ws=el('constructWorkerMaxSteps');
   const body={path};if(sandbox)body.sandbox=sandbox;if(req)body.require_tests=req.checked;if(ws&&ws.value)body.worker_max_steps=Number(ws.value);if(constructSourceList.length)body.sources=constructSourceList.map(s=>({path:s.path,as:s.as}));
   const btn=el('constructStartBtn');if(btn)btn.disabled=true;el('constructStatus').textContent='Creating project and starting workers…';
-  try{const r=await api('/api/constructor/start',{method:'POST',body});toast('Constructor started: '+r.job.project_dir);await loadOrchestrator()}
-  catch(e){toast('Constructor failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}
+  const live=setInterval(()=>{loadOrchestrator().catch(()=>{})},3000);
+  try{const r=await api('/api/constructor/start',{method:'POST',body});toast('Constructor started: '+r.job.project_dir)}
+  catch(e){toast('Constructor failed: '+e.message);el('constructStatus').textContent=e.message}
+  finally{clearInterval(live);if(btn)btn.disabled=false;await loadOrchestrator()}
 }
 async function resumeConstructor(){
   const job=orchData&&orchData.state&&orchData.state.constructor;
@@ -3238,8 +3240,11 @@ async function resumeConstructor(){
   if(!confirm('Resume stopped Constructor job '+job.id+' on its failed/no_changes/skipped tasks?'))return;
   const btn=el('constructResumeBtn');if(btn)btn.disabled=true;
   el('constructStatus').textContent='Resuming job '+job.id+' on current destination HEAD…';
-  try{const r=await api('/api/constructor/resume',{method:'POST',body:{job_id:job.id}});toast('Resume finished: '+((r.job||{}).status||''));await loadOrchestrator()}
-  catch(e){toast('Resume failed: '+e.message);el('constructStatus').textContent=e.message;if(btn)btn.disabled=false}
+  // The resume call blocks until the run ends; refresh so the job shows "running" now, not its stale status.
+  const live=setInterval(()=>{loadOrchestrator().catch(()=>{})},3000);setTimeout(()=>{loadOrchestrator().catch(()=>{})},800);
+  try{const r=await api('/api/constructor/resume',{method:'POST',body:{job_id:job.id}});toast('Resume finished: '+((r.job||{}).status||''))}
+  catch(e){toast('Resume failed: '+e.message);el('constructStatus').textContent=e.message}
+  finally{clearInterval(live);if(btn)btn.disabled=false;await loadOrchestrator()}
 }
 async function verifyPromotionFromDashboard(){
   const plan=orchData&&orchData.state&&orchData.state.plan;
