@@ -7,6 +7,7 @@
 pub mod adopted;
 pub mod agent;
 pub mod bench;
+pub mod builds;
 pub mod campaign;
 pub mod cli;
 pub mod config;

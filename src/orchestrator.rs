@@ -2332,7 +2332,7 @@ fn sources_from_targets(plan: &Plan, dest: &Path, harness_home: &Path) -> Vec<Co
         .collect();
     for t in &all {
         let p = Path::new(t.trim());
-        if !p.is_dir() || out.iter().any(|s| s.path == t.trim()) {
+        if !p.is_dir() || out.iter().any(|s| s.path == t.trim()) || p == dest {
             continue;
         }
         let base: String = p
@@ -3762,6 +3762,46 @@ fn run_constructor_job(
             dest.display()
         ),
     );
+    // v0.20.2: every finished job lands on the Builds page (usable, editable).
+    if merged > 0 || merged_unverified > 0 {
+        let job_id = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.constructor
+                .as_ref()
+                .map(|j| j.id.clone())
+                .unwrap_or_default()
+        };
+        let titles: Vec<String> = plan.tasks.iter().map(|t| t.title.clone()).collect();
+        match crate::builds::record_at(
+            &harness_home(),
+            &dest,
+            &plan.project_name,
+            &plan.summary,
+            &plan.goal,
+            &plan.stack,
+            &titles,
+            status,
+            &job_id,
+        ) {
+            Ok(b) => {
+                log_job(
+                    &state,
+                    format!(
+                        "Build ready: `{}` is on the Builds page (run it, schedule it, update or delete it there)",
+                        b.name
+                    ),
+                );
+                // Compile the release artifact now so Run now / the schedule work at once.
+                if crate::builds::detect_runner(&dest)
+                    .and_then(|r| r.build)
+                    .is_some()
+                {
+                    let _ = crate::builds::start_build(&b);
+                }
+            }
+            Err(e) => log_job(&state, format!("Could not record the build: {e}")),
+        }
+    }
     let mut built_candidate: Option<String> = None;
     if let Some(origin) = &plan.origin {
         let promo_status = if failed == 0
@@ -3951,7 +3991,11 @@ pub fn start_constructor_with_options(
             name: s.name.clone(),
         })
         .collect();
-    if dest.exists() {
+    // Updating a build in place: allowed only for projects UH built and lists.
+    let updating = dest.exists()
+        && crate::builds::is_registered(&harness_home(), &dest)
+        && crate::builds::is_uh_build(&dest);
+    if dest.exists() && !updating {
         let non_empty = fs::read_dir(&dest)
             .map(|mut rd| rd.next().is_some())
             .unwrap_or(true);
@@ -4013,7 +4057,11 @@ pub fn start_constructor_with_options(
         model: route.info.label.clone(),
         started_at: now.clone(),
         updated_at: now,
-        log: vec![format!("Created project at {}", dest.display())],
+        log: vec![if updating {
+            format!("Updating existing build at {}", dest.display())
+        } else {
+            format!("Created project at {}", dest.display())
+        }],
         merged: 0,
         failed: 0,
         empty: 0,

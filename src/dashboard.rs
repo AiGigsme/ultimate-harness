@@ -1566,6 +1566,94 @@ fn api(
             }
             json_ok(json!({"ok": true, "view": sandbox_view(ctx)}))
         }
+        ("GET", "/api/builds") => json_ok(crate::builds::list_view()),
+        (
+            "POST",
+            "/api/builds/run"
+            | "/api/builds/build"
+            | "/api/builds/schedule"
+            | "/api/builds/open"
+            | "/api/builds/log"
+            | "/api/builds/run-command"
+            | "/api/builds/delete"
+            | "/api/builds/update",
+        ) => {
+            let home = harness_home();
+            let id = parsed.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let b = match crate::builds::get_at(&home, id) {
+                Ok(b) => b,
+                Err(e) => return json_err(e),
+            };
+            let dest = std::path::PathBuf::from(&b.dest);
+            let r: Result<Value, String> = match path {
+                "/api/builds/run" => {
+                    crate::builds::start_run(&b).map(|run| json!({"ok": true, "run": run}))
+                }
+                "/api/builds/build" => {
+                    crate::builds::start_build(&b).map(|run| json!({"ok": true, "run": run}))
+                }
+                "/api/builds/schedule" => {
+                    if parsed.get("on").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        crate::builds::schedule_on(&b)
+                    } else {
+                        crate::builds::schedule_off(&b)
+                    }
+                    .map(|m| json!({"ok": true, "message": m}))
+                }
+                "/api/builds/open" => crate::builds::open_folder(&b).map(|_| json!({"ok": true})),
+                "/api/builds/log" => {
+                    let run = parsed.get("run").and_then(|v| v.as_str()).unwrap_or("");
+                    crate::builds::run_log(&dest, run).map(|log| json!({"ok": true, "log": log}))
+                }
+                "/api/builds/run-command" => {
+                    let cmd = parsed.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    crate::builds::set_run_command_at(&home, id, cmd).map(|_| json!({"ok": true}))
+                }
+                "/api/builds/delete" => {
+                    let trash = parsed
+                        .get("trash")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    crate::builds::delete_at(&home, id, trash)
+                        .map(|m| json!({"ok": true, "message": m}))
+                }
+                _ => {
+                    // update: point the Orchestrator at this folder with the change.
+                    let change = parsed
+                        .get("change")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if change.is_empty() {
+                        return json_err("describe the change");
+                    }
+                    let mut st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                    if st
+                        .constructor
+                        .as_ref()
+                        .map(|j| j.status == "running")
+                        .unwrap_or(false)
+                    {
+                        return json_err("a constructor job is running; wait for it to finish");
+                    }
+                    let goal = format!(
+                        "Update the existing project `{}` at {} (already built by UH and working; keep what works). Change requested: {}. Tasks must edit the project's existing files in place — do not re-scaffold or create a new project; keep its tests passing and add a test for the change.",
+                        b.name, b.dest, change
+                    );
+                    if !st.selected.iter().any(|s| s == &b.dest) {
+                        st.selected.insert(0, b.dest.clone());
+                    }
+                    st.goal = goal.clone();
+                    crate::orchestrator::persist_locked(&st);
+                    Ok(json!({"ok": true, "goal": goal, "dest": b.dest}))
+                }
+            };
+            match r {
+                Ok(v) => json_ok(v),
+                Err(e) => json_err(e),
+            }
+        }
         ("GET", "/api/sites") => json_ok(sites_view()),
         ("POST", "/api/sites/add") => {
             let home = harness_home();
@@ -3177,6 +3265,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="card"><h3>Project config (.harness/config.json)</h3><div class="grid2"><label>provider<input id="cProvider"></label><label>model<input id="cModel"></label><label>base_url<input id="cBaseUrl"></label><label>approval<select id="cApproval"><option>ask</option><option>auto</option><option>read-only</option></select></label><label>max_steps<input id="cMaxSteps" type="number"></label><label>max_context_chars<input id="cMaxCtx" type="number"></label><label>context_tokens<input id="cCtxTok" type="number"></label><label>max_output_tokens<input id="cMaxOut" type="number"></label><label>max_retries<input id="cRetries" type="number"></label><label>temperature<input id="cTemp" type="number" step="0.05"></label><label>timeout_secs<input id="cTimeout" type="number"></label><label>retention_days<input id="cRetention" type="number"></label><label>forced_final<select id="cForced"><option value="true">true</option><option value="false">false</option></select></label><label>auto_learn<select id="cLearn"><option value="true">true</option><option value="false">false</option></select></label><label>stream<select id="cStream"><option value="false">false</option><option value="true">true</option></select></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="saveConfig()">Save config</button><span class="muted">Untrusted/locked workspace ignores provider/model/roles/loop/sandbox config — use profile developer.</span></div></div>
 <div class="card"><h3>Sandbox policy</h3><div class="grid2"><label>mode<select id="sMode"><option>auto</option><option>none</option><option>sandbox-exec</option><option>bwrap</option><option>docker</option></select></label><label>network (run_command / custom)<select id="sNet"><option value="false">denied</option><option value="true">allowed</option></select></label><label>build_network (trusted build/test/lint)<select id="sBuildNet"><option value="true">allowed</option><option value="false">denied</option></select></label><label>writable (comma separated)<input id="sWritable"></label><label>docker image<input id="sImage"></label></div><p class="muted" id="sbAvail"></p></div></div>
 <div class="sp"></div><div class="card"><h3>Raw capabilities</h3><button class="btn" onclick="loadCaps()">Refresh</button><pre id="capsJson"></pre></div></section>
+<section id="builds"><h2>Builds — everything UH made, ready to use</h2><p class="muted">Every project the Constructor finishes lands here: what it does, when it runs, and buttons to run it now, turn its schedule on or off, update it or delete it. Projects UH built earlier in ~/uh-constructs are listed too.</p><div class="row"><button class="btn" onclick="loadBuilds()">Refresh</button><span id="buildsStatus" class="muted"></span></div><div class="sp"></div><div id="buildList"></div></section>
 <section id="sites"><h2>Sites — sign in once, every tool callable</h2><p class="muted">Hosted MCP servers (Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok, or any MCP URL). Sign in once with OAuth; UH keeps the token in your Keychain and refreshes it. Agents, Constructor workers and the programs they build (<code>uh site call &lt;site&gt; &lt;tool&gt; '&lt;json&gt;'</code>) can then use the site's tools.</p><div class="cards"><div class="card"><h3>One-click sites</h3><div id="sitePresets"></div><div class="sp"></div><h3>Any MCP URL</h3><div class="row"><input id="siteName" placeholder="name (e.g. mysite)" style="width:9em"><input id="siteUrl" placeholder="https://example.com/mcp" style="flex:1"><select id="siteAuth"><option value="oauth">OAuth sign-in</option><option value="token">API token</option><option value="none">no auth</option></select><input id="siteTokenEnv" placeholder="TOKEN_ENV (token only)" style="width:11em"><button class="btn" onclick="siteAddUrl()">Add</button></div></div></div><div class="sp"></div><div id="siteList"></div></section>
 <section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpList"></div><p class="muted" id="mcpNote"></p><p class="muted">Adopted tool sources (sandboxed, probation/adopted only):</p><div id="adoptedList"></div></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
 <section id="campaigns"><h2>Campaigns / Task Board</h2><div class="card"><div class="row"><button class="btn" onclick="loadTasks()">Refresh</button><span class="muted">Merge gate requires done task + clean parent outside .harness; conflicts abort and keep parent intact.</span></div><div class="sp"></div><table><thead><tr><th>id</th><th>status</th><th>title</th><th>role</th><th>worktree / note</th><th>actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
@@ -3199,7 +3288,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
 if(TOKEN){history.replaceState(null,'',location.pathname);}
-const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['bench','Workbench'],['sites','Sites'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
+const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['builds','Builds'],['bench','Workbench'],['sites','Sites'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
 async function restartUh(){if(!confirm('Restart UH on the installed binary? Running Workbench runs are cut off.'))return;const b=el('restartBtn');b.disabled=true;b.textContent='Restarting…';try{await api('/api/restart',{method:'POST'})}catch(e){toast('Restart refused: '+e.message);b.disabled=false;b.textContent='Restart UH';return}const t0=Date.now();await new Promise(r=>setTimeout(r,1200));while(Date.now()-t0<60000){try{const o=await api('/api/overview');toast('UH restarted · v'+o.version+' — reloading page');setTimeout(()=>{location.href=location.pathname+'?token='+encodeURIComponent(TOKEN)+location.hash},600);return}catch(_){await new Promise(r=>setTimeout(r,700))}}b.disabled=false;b.textContent='Restart UH';toast('UH did not come back within 60s — check the terminal')}
@@ -3209,7 +3298,7 @@ function kv(k,v,cls){return `<div class="kv"><span>${k}</span><span class="${cls
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button data-tab="${id}" class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
 function openTab(id){const b=document.querySelector('#nav button[data-tab="'+id+'"]');if(b)showTab(id,b);}
-function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='sites')loadSites();if(id==='campaigns')loadTasks();if(id==='bench')loadBench();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
+function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='sites')loadSites();if(id==='builds')loadBuilds();if(id==='campaigns')loadTasks();if(id==='bench')loadBench();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
 async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;const sbadge=el('staleBadge');if(sbadge){if(o.stale_warning){sbadge.textContent=o.stale_warning;sbadge.style.display='inline-block'}else{sbadge.style.display='none';sbadge.textContent=''}}el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
@@ -3344,6 +3433,30 @@ async function removeKey(){const provider=el('keyProvider').value;try{const r=aw
 async function saveHierarchy(){try{const h={director:{provider:el('hDirProvider').value.trim(),model:el('hDirModel').value.trim()},worker:{provider:el('hWorkerProvider').value.trim(),model:el('hWorkerModel').value.trim()}};const r=await api('/api/config',{method:'POST',body:{hierarchy:h}});toast('Hierarchy saved');el('hierarchyNote').textContent='director='+(r.config.hierarchy.director.provider||'(inherit)')+':'+(r.config.hierarchy.director.model||'auto')+' · worker='+(r.config.hierarchy.worker.provider||'(inherit)')+':'+(r.config.hierarchy.worker.model||'auto');loadControlForms();loadOverview()}catch(e){toast(e.message)}}
 async function loadCaps(){try{const c=await api('/api/capabilities');el('capsJson').textContent=JSON.stringify(c,null,2)}catch(e){toast(e.message)}}
 let sitePoll=null;
+let buildsPoll=null,buildsCache=[];
+function buildCard(b){const sch=b.schedule;const runs=b.runs||[];const running=runs.some(r=>r.status==='running');
+const schLine=sch?`<div class="kv"><span><b>When it runs:</b> ${esc(sch.when)} <span class="muted">(${esc(sch.label)})</span></span><span>${sch.loaded?'<span class="badge ok">schedule on</span>':sch.installed?'<span class="badge warn">installed, not loaded</span>':'<span class="badge">schedule off</span>'} <button class="btn" onclick="buildSchedule('${esc(b.id)}',${!sch.loaded})">${sch.loaded?'Turn schedule off':'Turn schedule on'}</button></span></div>`:'<div class="kv"><span><b>When it runs:</b> <span class="muted">no schedule file — runs when you click Run now</span></span></div>';
+const runRows=runs.map(r=>`<div class="kv"><span><span class="badge ${r.status==='ok'?'ok':r.status==='running'?'warn':'bad'}">${esc(r.status)}</span> ${esc(r.label||r.kind)} · ${esc(r.started_at||'')}${r.exit_code!=null?' · exit '+esc(String(r.exit_code)):''}</span><button class="btn" onclick="buildLog('${esc(b.id)}','${esc(r.id)}')">Log</button></div>`).join('')||'<span class="muted">No runs from UH yet.</span>';
+return `<div class="card"><h3>${esc(b.name)} <span class="badge ${b.status==='done'?'ok':b.status==='failed'?'bad':'warn'}">${esc(b.status||'')}</span>${b.exists?'':' <span class="badge bad">folder missing</span>'}</h3>
+<div>${esc(b.summary||'(no description yet)')}</div><div class="sp"></div>
+<div class="muted">${esc(b.dest)}${(b.stack||[]).length?' · '+(b.stack||[]).map(esc).join(', '):''}${b.finished_at?' · finished '+esc(b.finished_at):''}</div><div class="sp"></div>
+${schLine}
+<div class="kv"><span><b>Run command:</b> <input id="runcmd_${esc(b.id)}" value="${escAttr(b.run_command||'')}" placeholder="${escAttr(b.run_display||'set a command')}" style="width:28em"></span><button class="btn" onclick="buildSetCmd('${esc(b.id)}')">Save</button></div>
+<div class="sp"></div><div class="row"><button class="btn pri" ${running?'disabled':''} onclick="buildRun('${esc(b.id)}')">${running?'Running…':'Run now'}</button>${b.runner&&b.runner.build?`<button class="btn" onclick="buildBuild('${esc(b.id)}')">Build</button>`:''}<button class="btn" onclick="buildOpen('${esc(b.id)}')">Open folder</button><button class="btn" onclick="buildUpdate('${esc(b.id)}')">Update / modify</button><button class="btn" onclick="buildDelete('${esc(b.id)}')">Delete</button></div>
+<div class="sp"></div><details ${runs.length?'open':''}><summary>Runs (${runs.length})</summary>${runRows}</details>
+${b.scheduled_output?`<details><summary>Last scheduled output</summary><pre style="white-space:pre-wrap">${esc(b.scheduled_output)}</pre></details>`:''}
+${b.readme?`<details><summary>README</summary><pre style="white-space:pre-wrap">${esc(b.readme)}</pre></details>`:''}
+${(b.history||[]).length?`<details><summary>History</summary>${(b.history||[]).map(h=>`<div class="muted">${esc(h)}</div>`).join('')}</details>`:''}
+<pre id="buildOut_${esc(b.id)}" style="display:none;white-space:pre-wrap;max-height:420px;overflow:auto"></pre></div><div class="sp"></div>`}
+async function loadBuilds(){try{const d=await api('/api/builds');buildsCache=d.builds||[];el('buildList').innerHTML=buildsCache.map(buildCard).join('')||'<div class="card muted">No builds yet. Finish a Constructor job and it appears here.</div>';el('buildsStatus').textContent=buildsCache.length+' build(s)';const running=buildsCache.some(b=>(b.runs||[]).some(r=>r.status==='running'));if(running&&!buildsPoll)buildsPoll=setInterval(loadBuilds,2500);if(!running&&buildsPoll){clearInterval(buildsPoll);buildsPoll=null}}catch(e){toast('Builds: '+e.message)}}
+async function buildRun(id){const b=buildsCache.find(x=>x.id===id);if(!confirm('Run '+(b?b.name:id)+' now on this Mac?\n\n'+(b&&(b.run_command||b.run_display)||'')+'\n\nBots may spend credits (e.g. Suno) or post things.'))return;try{const r=await api('/api/builds/run',{method:'POST',body:{id}});toast('Started');await loadBuilds();buildLog(id,r.run)}catch(e){toast(e.message)}}
+async function buildBuild(id){try{const r=await api('/api/builds/build',{method:'POST',body:{id}});toast('Building…');await loadBuilds();buildLog(id,r.run)}catch(e){toast(e.message)}}
+async function buildLog(id,run){const out=el('buildOut_'+id);if(!out)return;out.style.display='block';try{const r=await api('/api/builds/log',{method:'POST',body:{id,run}});out.textContent=r.log||'(no output yet)';out.scrollTop=out.scrollHeight;const b=buildsCache.find(x=>x.id===id);const rr=b&&(b.runs||[]).find(x=>x.id===run);if(!rr||rr.status==='running')setTimeout(()=>{if(out.style.display==='block')buildLog(id,run)},2000)}catch(e){out.textContent='Error: '+e.message}}
+async function buildSchedule(id,on){try{const r=await api('/api/builds/schedule',{method:'POST',body:{id,on}});toast(r.message)}catch(e){toast(e.message)}loadBuilds()}
+async function buildSetCmd(id){try{await api('/api/builds/run-command',{method:'POST',body:{id,command:el('runcmd_'+id).value}});toast('Run command saved')}catch(e){toast(e.message)}loadBuilds()}
+async function buildOpen(id){try{await api('/api/builds/open',{method:'POST',body:{id}})}catch(e){toast(e.message)}}
+async function buildUpdate(id){const b=buildsCache.find(x=>x.id===id);const change=prompt('What should change in '+(b?b.name:id)+'?\n(UH designs a plan for this folder; you review it, then Start Construction updates the same project.)','');if(!change||!change.trim())return;try{const r=await api('/api/builds/update',{method:'POST',body:{id,change}});const btn=document.querySelector('#nav button[data-tab=orchestrator]');showTab('orchestrator',btn);el('orchInput').value=r.goal;el('constructPath').value=r.dest;await generateOrchPlan();toast('Plan ready — open Constructor and click Start Construction to update '+(b?b.name:id))}catch(e){toast(e.message)}}
+async function buildDelete(id){const b=buildsCache.find(x=>x.id===id);const trash=confirm('Delete '+(b?b.name:id)+'?\n\nOK = turn off its schedule and move the folder to the Trash (you can restore it from there).\nCancel = keep it.');if(!trash){if(confirm('Remove it from the Builds list only (files stay on disk)?'))try{await api('/api/builds/delete',{method:'POST',body:{id,trash:false}});toast('Removed from list')}catch(e){toast(e.message)}loadBuilds();return}try{const r=await api('/api/builds/delete',{method:'POST',body:{id,trash:true}});toast(r.message)}catch(e){toast(e.message)}loadBuilds()}
 async function loadSites(){try{const d=await api('/api/sites');const have=new Set(d.sites.map(s=>s.name));el('sitePresets').innerHTML=d.presets.map(p=>`<div class="kv"><span><b>${esc(p.name)}</b> <span class="muted">${esc(p.notes)}</span></span>${have.has(p.id)?'<span class="badge ok">added</span>':`<button class="btn" onclick="siteAddPreset('${esc(p.id)}')">Connect</button>`}</div>`).join('');
 let waiting=false;el('siteList').innerHTML=d.sites.map(s=>{const lg=s.login||{};if(lg.status==='waiting')waiting=true;const tools=s.tools||[];const acc=['off','ask','auto'].map(a=>`<option value="${a}" ${s.access===a?'selected':''}>${a==='off'?'Agents: off':a==='ask'?'Agents: ask first':'Agents: allowed'}</option>`).join('');
 return `<div class="card"><h3>${esc(s.name)} <span class="badge ${s.signed_in?'ok':'warn'}">${esc(s.status)}</span></h3><div class="muted">${esc(s.url)}${s.docs_url?` · <a style="color:inherit;text-decoration:underline" href="${esc(s.docs_url)}" target="_blank" rel="noopener">docs</a>`:''}</div>
@@ -3460,6 +3573,7 @@ function renderOrchState(d){
     if(!job){status.innerHTML=st.plan?'<span class="muted">Ready to start.</span>':'<span class="muted">No constructor job yet.</span>'}
     else{const cls=job.status==='running'?'warn':(job.status==='done'?'ok':(job.status==='partial'||job.status==='needs_tests'?'warn':'bad'));status.innerHTML=`<span class="dot ${job.status==='done'?'ok':job.status==='running'?'warn':'bad'}"></span> Job <b>${esc(job.id)}</b> <span class="badge ${cls}">${esc(job.status)}</span> · model ${esc(job.model||'')} · ${job.total_tasks?('step '+(job.step||0)+'/'+job.total_tasks+(job.current_task?' ('+esc(job.current_task)+')':'')+' · '):''}require_tests ${job.require_tests?'on':'off'} · worker_max_steps ${job.worker_max_steps||30}${(job.sources&&job.sources.length)?' · sources '+(job.sources||[]).map(s=>esc(s.as||s.name)).join(','):''} · merged ${job.merged||0} · unverified ${job.merged_unverified||0} · verified ${job.verified||0} · test-fail ${job.verify_failed||0} · failed ${job.failed||0} · empty ${job.empty||0} · project <code class="path">${esc(job.project_dir||'')}</code>${job.note?' · '+esc(job.note):''}`}
   }
+  if(status&&job&&(job.status==='done'||job.status==='partial')&&(job.merged||job.merged_unverified))status.innerHTML+=` <button class="btn pri" onclick="showTab('builds',document.querySelector('#nav button[data-tab=builds]'))">Build ready — open in Builds</button>`;
   if(log&&job)log.textContent=(job.log||[]).join('\n')||'(no log yet)';
   if(btn)btn.disabled=!st.plan||(job&&job.status==='running');
   if(st.plan&&el('constructDestNote'))el('constructDestNote').textContent='Default destination: '+(d.suggested_destination||'');
