@@ -1913,6 +1913,50 @@ fn manifest_snapshot(root: &Path) -> std::collections::BTreeMap<String, Option<V
     out
 }
 
+/// Build output a worker committed before it was excluded (e.g. `target/`
+/// from a Rust task) makes the project dirty after every build, so every
+/// merge is refused. Stop tracking it (files stay on disk). Returns what was
+/// untracked.
+fn untrack_build_output(dest: &Path) -> Vec<String> {
+    let mut done = Vec::new();
+    let candidates: [(&str, bool); 4] = [
+        ("target", dest.join("Cargo.toml").is_file()),
+        ("node_modules", true),
+        (".pytest_cache", true),
+        (".venv", true),
+    ];
+    for (dir, applies) in candidates {
+        if !applies {
+            continue;
+        }
+        let tracked = tasks::git(dest, &["ls-files", "--", dir]).unwrap_or_default();
+        if tracked.trim().is_empty() {
+            continue;
+        }
+        if tasks::git(dest, &["rm", "-r", "--cached", "--quiet", "--", dir]).is_ok() {
+            done.push(format!("{dir}/"));
+        }
+    }
+    let pyc = tasks::git(dest, &["ls-files", "--", "*__pycache__*"]).unwrap_or_default();
+    if !pyc.trim().is_empty() {
+        let files: Vec<&str> = pyc
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut args = vec!["rm", "--cached", "--quiet", "--"];
+        args.extend(files.iter().copied());
+        if tasks::git(dest, &args).is_ok() {
+            done.push("__pycache__/".to_string());
+        }
+    }
+    if !done.is_empty() {
+        let msg = format!("uh: stop tracking build output ({})", done.join(", "));
+        let _ = tasks::git(dest, &["commit", "--quiet", "-m", &msg]);
+    }
+    done
+}
+
 fn ensure_dependency_git_exclude(root: &Path) {
     let info = root.join(".git").join("info");
     let _ = fs::create_dir_all(&info);
@@ -1929,6 +1973,8 @@ fn ensure_dependency_git_exclude(root: &Path) {
         "__pycache__/",
         "*.pyc",
         ".pytest_cache/",
+        // Rust build output (rewritten by every cargo build/test).
+        "/target/",
     ] {
         if !text.lines().any(|l| l.trim() == entry) {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -2699,6 +2745,16 @@ fn run_constructor_job(
     let paths = HarnessPaths::new(&dest);
     let cfg = Config::default();
     ensure_dependency_git_exclude(&dest);
+    let untracked = untrack_build_output(&dest);
+    if !untracked.is_empty() {
+        log_job(
+            &state,
+            format!(
+                "Stopped tracking build output committed by an earlier task ({}); it kept the project dirty and blocked merges",
+                untracked.join(", ")
+            ),
+        );
+    }
     let mut manifest_snap = manifest_snapshot(&dest);
     let mut pending_install_feedback =
         run_dependency_install(&state, &dest, &root_cfg, sandbox_mode);
@@ -4843,6 +4899,34 @@ mod constructor_path_tests {
             sources_from_targets(&plan, &tmp.path().join("out/dest"), &tmp.path().join("hh"));
         let names: Vec<&str> = srcs.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["c0fi", "mcprs"], "{srcs:?}");
+    }
+
+    #[test]
+    fn committed_rust_target_is_untracked_and_tree_stays_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let g = |args: &[&str]| tasks::git(d, args).unwrap();
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@t"]);
+        g(&["config", "user.name", "t"]);
+        fs::write(d.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        fs::create_dir_all(d.join("target/debug")).unwrap();
+        fs::write(d.join("target/debug/a.d"), "1").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "worker committed target"]);
+        ensure_dependency_git_exclude(d);
+        assert_eq!(untrack_build_output(d), vec!["target/".to_string()]);
+        assert!(g(&["ls-files", "--", "target"]).trim().is_empty());
+        assert!(d.join("target/debug/a.d").is_file(), "files stay on disk");
+        // A later build rewriting target/ no longer dirties the project.
+        fs::write(d.join("target/debug/a.d"), "2").unwrap();
+        fs::write(d.join("target/debug/new.o"), "x").unwrap();
+        assert!(
+            g(&["status", "--porcelain"]).trim().is_empty(),
+            "{}",
+            g(&["status", "--porcelain"])
+        );
+        assert!(untrack_build_output(d).is_empty(), "idempotent");
     }
 
     #[test]
