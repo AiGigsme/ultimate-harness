@@ -597,7 +597,8 @@ network for **trusted** `build`/`test`/`lint` and built-in repair plays so depen
   sources, configured writable paths, and selected toolchain/cache paths are readable), denies
   network (`deny network*`) and all writes by default, then allows writes only under the workspace,
   configured writable paths, and standard `/dev` devices. Each command gets a private per-run
-  `HOME`/`TMPDIR` inside the workspace; blanket `/private/tmp` + `/tmp` writes are denied.
+  `HOME`/`TMPDIR` in the system temp dir (outside the workspace git tree); blanket
+  `/private/tmp` + `/tmp` writes are denied.
   Verified locally: workspace writes and offline `cargo build` succeed; reads of HOME secrets and
   writes outside the workspace fail with `Operation not permitted`; a loopback TCP connection is blocked.
 - **Linux `bwrap`:** `--unshare-all` (plus `--share-net` only when network is allowed), read-only

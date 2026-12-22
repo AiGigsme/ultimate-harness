@@ -155,8 +155,9 @@ Sandbox details:
 - macOS profile: `allow default`, `deny network*` unless network allowed, `deny file-read*` for HOME,
   harness home and `/root`, then `allow file-read*` only for the workspace, read-only sources,
   configured writable paths and selected toolchain/cache paths; a private per-run `HOME`/`TMPDIR`
-  lives under the workspace. `deny file-write*` then `allow file-write*` for workspace + writable
-  paths + standard `/dev` devices (no blanket `/private/tmp` + `/tmp` writes).
+  lives in the system temp dir (outside the workspace git tree). `deny file-write*` then
+  `allow file-write*` for workspace + writable paths + standard `/dev` devices (no blanket
+  `/private/tmp` + `/tmp` writes).
 - `bwrap`: `--unshare-all` (+ `--share-net` only when network allowed), read-only `/`, `--tmpfs`
   over HOME + harness home with only toolchain/cache paths re-bound read-only, writable bind of
   workspace + extra writable paths, `--dev /dev`, `--proc /proc`, private per-run `HOME`/`TMPDIR`,

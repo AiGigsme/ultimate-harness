@@ -10,7 +10,8 @@
   `git diff` fail with `cannot run : No such file or directory`); internal review diffs pass
   `--no-ext-diff` explicitly.
 - **Sandbox secrets hardening:** build/test/bench commands get a private per-run `HOME`/`TMPDIR`
-  inside the workspace, HOME and harness home are hidden from reads (only workspace, sources,
+  in the system temp dir (outside the workspace git tree), HOME and harness home are hidden from
+  reads (only workspace, sources,
   selected toolchain/cache paths remain readable), blanket `/private/tmp` + `/tmp` writes are
   removed, and `sandbox.build_network` now defaults to **false** (trusted build networking is opt-in).
 - **Secret env stripping:** `exec::strip_secret_env` also strips `MODEL_API_KEY`,
