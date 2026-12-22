@@ -2,3 +2,6 @@
 .DS_Store
 *.tmp
 *.swp
+
+# UH runtime data (sessions, config, worktrees) — private, never committed
+/.harness/

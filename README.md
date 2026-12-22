@@ -213,7 +213,10 @@ or output.
 | `uh learn [latest\|SESSION] [--json]` | Distill a session into `.harness/skills/learned-<id>.md` + a deduplicated memory fact (also automatic on finish with `auto_learn`) |
 | `uh campaign <task>... [--concurrency N] [--background] [--json]` | Run isolated worktree child agents concurrently (developer/`--yes`); parent merge gate via `uh tasks merge` |
 | `uh capabilities [--json]` | Inventory all wired tools, MCP surfaces, skills, hooks, plays, roles, profile, and sandbox policy |
-| `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — Overview, **Orchestrator**, **Constructor**, **PC Mind Map**, **Sandbox**, Live Trace, Controls, Connections, Campaigns, Memory & Skills, Diagnostics |
+| `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — Overview, **Orchestrator**, **Constructor**, **Builds**, **Self-improve**, Workbench, **Sites**, **PC Mind Map**, **Sandbox**, Live Trace, Controls, Connections, Campaigns, Memory & Skills, Diagnostics. Reloading the tab reconnects |
+| `uh dashboard url` | Print the running dashboard's address (with its session token) again |
+| `uh site [list\|presets\|add\|login\|tools\|call\|access\|client-id\|logout\|remove]` | **Sites:** sign in once (OAuth 2.1 + PKCE, or a token) to hosted MCP servers — Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok or any MCP URL — then list and call their tools; `uh site call <site> <tool> '<json>'` is how programs UH builds use a site |
+| `uh self [status\|init\|research\|sync\|verify\|install\|rollback\|push\|unschedule]` | **Self-improve:** UH researches harnesses and AI tools, records them in its Mind, proposes and builds improvements on a copy of its own source, verifies (tests + clippy + release build), installs with roll back, and pushes review branches to GitHub |
 | PC Mind Map + Orchestrator/Constructor | Scan PC projects into an interactive constellation; select/deselect targets, chat/plan with the director model, then build the plan into a fresh git project with the worker model via worktrees + merge gate; header green dot shows map↔Orchestrator connection |
 | Sandbox panel | Resource/connection cards with green dots + switches: safe-testing vs real-work presets, profile, sandbox mode/writable/network/build-network, MCP servers, hooks, model routes |
 | `uh hooks list` / `uh hooks test <event>` | Inspect hooks or explicitly test one event |
@@ -1000,6 +1003,73 @@ uh mind lifecycle [--json]
   destination HEAD later moves (`destination changed since it was verified`) unless re-verified.
   Workbench Copy reports are available with `uh bench report <run-id>`.
 
+## Model team (v0.18–v0.19)
+
+The Control Room's **Team** card shows every connected model (local Ollama models, Grok, Meta Muse,
+Claude, ChatGPT, Gemini, …). Click a model to make it the **Orchestrator** (designs plans),
+**Manager** (directs each Constructor task) or **Worker** (writes the code) — one model can fill all
+three roles. The roster can route task kinds to different workers (e.g. setup tasks to a small
+local model, code tasks to a stronger one) and escalate a failing task to another role. Keys for
+any provider are stored with `uh keys set <PROVIDER or NAME_API_KEY>` (macOS Keychain or a 0600
+file, never in the project). Before planning, the Orchestrator weighs projects and MCP servers
+already on the machine and lists what it is reusing; those Mind Map targets become the
+Constructor's read-only source folders automatically.
+
+## Sites — hosted MCP servers with one sign-in (v0.20)
+
+Many services now run hosted MCP servers. UH signs in to them once and makes every tool they offer
+callable:
+
+```bash
+uh site presets                 # suno, github, notion, replit, figma, meta-ads, tiktok
+uh site add suno && uh site login suno      # opens the browser; approve once
+uh site tools suno              # e.g. audio-create, audio-wait, library-list …
+uh site call suno audio-create '{"idempotency_key":"…","lyrics":"…","style":"…","title":"…"}'
+uh site add mysite https://example.com/mcp  # any MCP URL (OAuth, --auth token, or none)
+```
+
+- **OAuth 2.1:** protected-resource metadata discovery, dynamic client registration, PKCE S256, a
+  loopback callback on `127.0.0.1`, automatic refresh. Tokens live in the Keychain / 0600 secrets
+  file — never in `~/.ultimate-harness/sites.json`, never printed.
+- **Agents** see signed-in site tools as `site_<site>__<tool>`. Per-site access: *off*, *ask first*
+  (unattended runs get read-only tools only) or *allowed*.
+- **Built programs** call sites with `uh site call`, so they never handle tokens. The Orchestrator
+  plans with signed-in sites, the Constructor gives workers the exact argument schema of the tools a
+  task names, and a contract check rejects code that promised a site call but did not make one.
+
+## Builds — everything UH made, ready to use (v0.21–v0.22)
+
+Every finished Constructor job lands on the **Builds** tab (earlier projects in `~/uh-constructs`
+are picked up too): what it does, when it runs (read from its launchd plist), **Run now** (builds
+first when needed; dry runs are flagged), **Build**, run logs, **Open folder**, **Update / modify**
+(the Orchestrator re-plans for that folder and the Constructor edits it in place), **Fix with UH**
+on a failed run (the error output becomes the fix plan) and **Delete** (to the Trash). The schedule
+editor sets *every day / every other day / every 3 days / once a week / once a month* at an AM/PM
+time, writes or edits the plist and reloads it.
+
+## Self-improve — UH researches and upgrades itself (v0.23–v0.26)
+
+A daily launchd job (`uh self research`, time set on the tab) runs one research pass:
+
+1. **Gather:** GitHub (agent harnesses, coding agents, frameworks, MCP clients, CLI agents),
+   Hacker News, the official MCP registry (hosted servers can be added to Sites), and — when their
+   keys are set — **Perplexity Sonar** and **Grok** web + X search. Only links a service actually
+   cited become findings.
+2. **Gaps and proposals:** the director compares the findings with what UH can do (and what it built
+   recently) and writes gaps and up to five small, testable proposals.
+3. **Research mind map:** the worker groups findings and gaps into themes, each a Mind node rated
+   *strong / partial / gap* for UH; "Where UH is already strong" lists trends UH already matches.
+4. **UH's pick today:** the Orchestrator chooses the single best proposal, with why, risk and
+   confidence. The Attractor then scores the new links.
+
+**Build this** plans a proposal on UH's **self copy** (`~/uh-constructs/uh-self`, never the running
+copy). **Verify** runs the full test suite, clippy and a release build; **Install into UH** only
+accepts the exact commit that verified and keeps the previous binary for **Roll back**. **Send to
+GitHub** pushes a clean review branch (`uh-self/<date>-<sha>`, code paths only) for review and
+merge. UH's own agents may never change its safety files (`src/sandbox.rs`, `src/credentials.rs`,
+`src/sites.rs`, `src/bench/risk.rs`, `src/bench/run.rs`, `src/self_improve.rs`, `src/builds.rs`).
+The DESIGN.md summary in `uh understand` (v0.24.0) was UH's first self-built improvement.
+
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
@@ -1191,21 +1261,18 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.17.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.17.1)
-  — **Lifecycle security & usability fixes:** adopted-tool reads confined away from HOME/`/root`/
-  harness secrets (snapshot/workspace/scratch/runtime-prefix only; runtime-prefix drift refusal),
-  Constructor no-cascade red-base checks with automatic revert/retry and `base_failing` stop,
-  `uh constructor resume <job-id>` for stopped/partial jobs, and source-independent promotion
-  verification (`uh mind promotion verify`, Workbench `promotion-verify-<slug>`) requiring the
-  verified destination HEAD before probation. Includes all v0.17.0 Lifecycle features: strict
-  manifests, frozen snapshots/tamper lockout, sandboxed adoption, evidence, Adopt/Retire/Extend,
-  CLI/Mind/dashboard/doctor surfaces and four lifecycle evals. Builds on v0.16.1 Workbench
-  classifier hardening, v0.16.0 Workbench, v0.15.0 Attractor, and v0.14.x Scout/Constructor
-  hardening.
+- **Latest release:** [`v0.26.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.26.0)
+  — **Sites, Builds and Self-improve:** sign in once to hosted MCP servers (OAuth 2.1) and call
+  their tools from agents and built programs; every finished build lands ready to run, schedule,
+  update, fix or delete; UH researches harnesses and AI tools daily (GitHub, Hacker News, MCP
+  registry, Perplexity, Grok), builds a research mind map, picks its best improvement, and builds,
+  verifies, installs and rolls back improvements on a copy of its own source. Also the model team
+  (Orchestrator / Manager / Worker), planning that reuses what is on the machine, and many
+  Constructor reliability fixes. See [`CHANGELOG.md`](CHANGELOG.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 212 unit + 66 end-to-end CLI + 6 property tests (**284 total**); offline `uh eval` =
+- **Tests:** 256 unit + 73 end-to-end CLI + 1 integration + 6 property tests (**336 total**); offline `uh eval` =
   **26 scenarios / 132 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
@@ -1229,7 +1296,7 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   self-update and deterministic offline evals.
 - **Honest limits / roadmap:** see [`docs/CAPABILITY_REVIEW.md`](docs/CAPABILITY_REVIEW.md) and
   [`AIB.md`](AIB.md). Still open: external benchmark dataset runs (Terminal-Bench/τ²-bench in their
-  containers), full-screen TUI/native editor, hosted HTTP/OAuth MCP transports, remote/cloud sandbox
+  containers), full-screen TUI/native editor, parallel Constructor tasks, remote/cloud sandbox
   backends, persistent peer agent teams, semantic/vector memory, Windows, multimodal/computer-use
   tools, live hosted-provider matrix, and hard token/cost caps.
 

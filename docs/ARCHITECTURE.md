@@ -1332,3 +1332,23 @@ cascaded failures through all later tasks. Principle: gates check evidence, not 
   1 adopted.
 - **Verification:** **212 unit + 66 CLI + 6 property = 284 tests**; `uh eval --json` 26/26
   scenarios, 132/132 checks; macOS + Linux no-bwrap token set/unset green; version 0.17.1.
+
+## 32. v0.18–v0.26 Sites, Builds, Self-improve
+
+New modules and where they plug in:
+
+| Module | Role |
+|---|---|
+| `src/sites.rs` | Hosted MCP sites: `sites.json` registry (user-level, never in a project), presets, OAuth 2.1 (resource-metadata discovery, dynamic registration, PKCE S256, loopback callback, refresh), tokens in the secret store (`UH_SITE_<NAME>_OAUTH`), Streamable HTTP MCP session (`Mcp-Session-Id`, JSON or SSE). `agent_tools()` feeds `mcp_client::start_registry` (`site_<site>__<tool>`; unattended runs only get sites set to *auto*). |
+| `src/http.rs` | Now returns response headers (`Response::header`), parsed from the curl `-D` dump (last block after redirects) or the TCP head. |
+| `src/builds.rs` | Builds registry (`builds.json`), backfill of `~/uh-constructs`, runner detection (Cargo/npm/Python/user command), launchd plist parsing and editing (`ScheduleSpec` → `StartCalendarInterval`), install/remove LaunchAgents, background runs with logs in `<project>/.harness/runs/`, delete to Trash. Recorded by the Constructor at job end. |
+| `src/self_improve.rs` | Self copy (`~/uh-constructs/uh-self`), sync (live repo wins conflicts; dangling worktree repair), verify (tests + clippy + release build) → install (hash-checked, `uh.prev` backup) → roll back, review branches for GitHub (code paths only), daily research (GitHub, HN, MCP registry, Perplexity Sonar, xAI Responses `web_search`/`x_search`), grounded findings (cited links only), director gaps/proposals, worker theme map, director pick, Mind writes (gap/candidate/theme nodes; `addresses` and `belongs_to` edges) and an Attractor pass. `PROTECTED` lists files self-improvement tasks may not change. |
+
+Constructor additions (`src/orchestrator.rs`): model roster routing per task kind and retry
+escalation; capability scan (Mind Map projects, MCP servers, signed-in sites) in the plan prompt;
+contract check for promised `uh site call`s; site-tool schemas in worker briefs; protected-file
+check for the self copy (formatting-only diffs ignored); updates in place for registered builds;
+`/.harness/worktrees/` and `/target/` in every project's git exclude; package caches writable during
+dependency installs; bench lock staleness (dead pid or pre-restart process image) and waiting
+(`RunOptions.lock_wait_secs`). Agent loop (`src/agent.rs`): empty-reply nudge, 3-steps-left
+warning, and one write nudge for Constructor workers that announce a write without making one.

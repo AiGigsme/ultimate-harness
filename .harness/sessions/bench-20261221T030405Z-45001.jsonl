@@ -1,8 +1,0 @@
-{"model":"bench","resumed":false,"ts":"2026-12-21T03:04:05Z","type":"session_start","workspace":"/home/claude/ultimate-harness"}
-{"approvals":{},"items":["fetch","merge","build-release","test"],"pack_id":"uh-restart-loopback","phase":"start","run_id":"bench-20261221T030405Z-45001","ts":"2026-12-21T03:04:05Z","type":"bench_run"}
-{"class":"network","duration_ms":0,"exit_code":null,"item_id":"fetch","reasons":["refused: network item requires explicit approval (approve network)"],"status":"refused","ts":"2026-12-21T03:04:05Z","type":"bench_item"}
-{"class":"writes","duration_ms":0,"exit_code":null,"item_id":"merge","reasons":["refused: writes item requires explicit approval (approve writes)"],"status":"refused","ts":"2026-12-21T03:04:05Z","type":"bench_item"}
-{"class":"build","duration_ms":0,"exit_code":null,"item_id":"build-release","reasons":["refused: build item requires explicit approval (approve build)"],"status":"refused","ts":"2026-12-21T03:04:05Z","type":"bench_item"}
-{"class":"build","duration_ms":0,"exit_code":null,"item_id":"test","reasons":["refused: build item requires explicit approval (approve build)"],"status":"refused","ts":"2026-12-21T03:04:05Z","type":"bench_item"}
-{"duration_ms":4,"phase":"end","run_id":"bench-20261221T030405Z-45001","status":"failed","ts":"2026-12-21T03:04:05Z","type":"bench_run"}
-{"reason":"failed","ts":"2026-12-21T03:04:05Z","type":"session_end"}

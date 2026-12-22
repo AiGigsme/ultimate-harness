@@ -1,5 +1,94 @@
 # Changelog
 
+## v0.26.0 — 2026-12-22 (Self-improve: research mind map, UH's daily pick, strengths)
+
+- **Research mind map:** after each research pass the worker model groups findings and gaps into
+  3–6 themes; each theme is a Mind node (`uh-theme:<key>`, tag `research-theme`) linked
+  (`belongs_to`) to its candidates and gaps, and rated against UH (`uh_fit` strong/partial/gap +
+  `uh_note`).
+- **UH's pick today:** the Orchestrator (director) weighs every proposal against the themes and the
+  Perplexity/Grok briefs and returns one pick with why, risk, confidence and a runner-up; shown at
+  the top of the Self-improve tab with **Build this**.
+- **Where UH is already strong:** rising trends UH already matches get their own card.
+- Self-improve tab reorganized (pick → strengths → mind map → proposals; details folded).
+- **Workbench:** Delete on every suggested pack and **Clear old job packs (keep the newest)**.
+- `.harness/` runtime data is git-ignored; a stray session log was untracked.
+
+## v0.25.0 — 2026-12-22 (Grounded web research: Perplexity + Grok)
+
+- Self-improve research asks **Perplexity Sonar** (`sonar-pro`, `PERPLEXITY_API_KEY`) and **Grok**
+  (xAI Responses API with `web_search` + `x_search`, the director's Grok model) what is new in
+  agent harnesses and AI developer tools. Only links the service actually cited become findings;
+  the briefs feed the director and appear on the tab.
+
+## v0.24.0 – v0.24.2 — 2026-12-22 (UH's first self-improvement)
+
+- **DESIGN.md summary** in `uh understand` and the HARNESS.md snapshot (`ProjectInfo::design_md_summary`,
+  "Design System" section) — built and verified by UH's own self-improvement loop.
+- **Send to GitHub** pushes a clean one-commit review branch (`uh-self/<date>-<sha>`) holding only
+  `src/`, `tests/`, `Cargo.toml`, `Cargo.lock`, `README.md`, `docs/`, and shows the last push.
+- Self copy repair: dangling task-worktree gitlinks are cleared, task worktrees are never committed
+  (`/.harness/worktrees/` in every project's git exclude), sync failures are reported, sync
+  conflicts resolve to the live UH, local times, true install status, no re-proposing recent work.
+
+## v0.23.0 – v0.23.4 — 2026-12-21 (Self-improve)
+
+- **Self-improve tab + `uh self`:** a self copy of UH at `~/uh-constructs/uh-self`; daily research
+  (GitHub, Hacker News, official MCP registry) recorded in the Mind (gaps + candidates, `addresses`
+  edges, Attractor pass) with director gaps/proposals; **Build this** plans on the self copy;
+  **Verify** (tests + clippy + release build) gates **Install into UH** (old binary kept for **Roll
+  back**); launchd daily schedule; hosted MCP servers from the registry can be added to Sites.
+- **Protected files:** self-improvement tasks may not change `src/sandbox.rs`,
+  `src/credentials.rs`, `src/sites.rs`, `src/bench/risk.rs`, `src/bench/run.rs`,
+  `src/self_improve.rs`, `src/builds.rs` (formatting-only edits are ignored).
+- Dashboard: reloading the tab reconnects (token kept in the browser); `uh dashboard url` reprints
+  the address.
+- Constructor: stale bench locks are cleared (dead pid or pre-restart image), verify waits up to 10
+  minutes for a busy runner, dependency installs may write package caches (`~/.cargo/registry`,
+  npm, pip), updates mount only the build being updated.
+
+## v0.22.0 — 2026-12-21 (Schedules you can edit)
+
+- Builds schedule editor: every day / every other day / every 3 days / once a week / once a month at
+  an AM/PM time; writes or edits the build's launchd plist and reloads it; creates a schedule for
+  builds that have none.
+- **Fix with UH** on failed or dry-run runs: the error output becomes an update plan for that build.
+
+## v0.21.0 – v0.21.5 — 2026-12-21 (Builds)
+
+- **Builds tab:** every finished Constructor job (and earlier UH projects in `~/uh-constructs`) is
+  listed with what it does, when it runs, Run now (builds first when needed), Build, schedule
+  on/off, run logs, Open folder, **Update / modify** (re-plans and edits the same folder in place)
+  and Delete (to Trash).
+- Contract check: a code task that promises `uh site call <site> <tool>` must contain that call;
+  runs that only print a dry run are marked "dry run — nothing sent".
+- Workers that announce a write and end without one are sent back once to write it.
+
+## v0.20.0 – v0.20.1 — 2026-12-21 (Sites: sign in once to hosted MCP servers)
+
+- **Sites tab + `uh site`:** hosted MCP servers (Suno, GitHub, Notion, Replit, Figma, Meta Ads,
+  TikTok, or any MCP URL) with OAuth 2.1 (resource metadata discovery, dynamic client registration,
+  PKCE S256, loopback callback, refresh) or token auth; tokens in the macOS Keychain / 0600 secrets
+  file, never in `sites.json`; Streamable HTTP MCP client (session id, SSE).
+- Site tools are callable by agents (`site_<site>__<tool>`, per-site access off/ask/auto) and by
+  programs UH builds (`uh site call <site> <tool> '<json>'`); the Orchestrator plans with signed-in
+  sites; workers get the exact argument schema of the site tools their task names.
+- HTTP layer returns response headers (curl `-D`, TCP path).
+
+## v0.18.0 – v0.19.3 — 2026-12-20 (Model team, planning, Constructor fixes)
+
+- Model roster with per-task-kind worker routing and retry escalation; **Team** card: click a
+  connected model to make it Orchestrator, Manager or Worker (one model can be all three).
+- Meta (Muse) built-in provider; `uh keys set NAME_API_KEY` for any roster key.
+- The Orchestrator weighs projects and MCP servers already on the machine before planning
+  ("Reusing from this machine"); Mind Map targets become Constructor source folders automatically.
+- Restart UH button (keeps the session token), Constructor Stop job, interrupted-job recovery,
+  Mind on/off switches, live Scout, Confirm all/Reject all, everyday commands kept out of gaps.
+- Constructor: no changes + passing checks = done; manifest-only "code" tasks are not done; Rust
+  `target/` is never committed; plan verify steps gate only the final task; Python dev requirements
+  and `tests/` discovery; localhost allowed for build/test steps; empty-reply nudge for reasoning
+  models.
+
 ## v0.17.1 — 2026-12-20 (Lifecycle security & usability: confined adopted reads, base-health guard, resume, promotion verify)
 
 - **X-1 — confine adopted-tool reads (`src/sandbox.rs`, `src/adopted/mod.rs`, `src/bench/run.rs`,
