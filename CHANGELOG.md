@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.27.4 — Keychain closed to sandboxed commands
+
+- Sandboxed commands can no longer reach the macOS Keychain service
+  (securityd), so code an agent is tricked into running cannot read stored
+  keys with `security find-generic-password`. Completes the private-home rule:
+  home folder hidden, network off, Keychain closed.
+
 ## v0.27.3 — 2026-12-22 (Self-improve already-added proposal markers)
 
 - **No duplicate builds:** Self-improve's research report annotation now checks whether a

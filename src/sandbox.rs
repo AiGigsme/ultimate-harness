@@ -869,6 +869,11 @@ pub fn sandbox_exec_profile_with_reads(
             ));
         }
         profile.push_str(")\n");
+        // The Keychain is reached through securityd, not files: block it too,
+        // or `security find-generic-password -w` could read stored keys.
+        profile.push_str(
+            "(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\"))\n",
+        );
         // Path traversal/getcwd/rustc canonicalize need metadata lookups on
         // ancestors, but reading data or listing HOME/harness home stays denied.
         profile.push_str("(allow file-read-metadata\n");
@@ -1051,6 +1056,13 @@ mod tests {
             writable: Vec::new(),
             read_only_binds: Vec::new(),
         }
+    }
+
+    #[test]
+    fn sandbox_exec_profile_blocks_keychain_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = sandbox_exec_profile_with_reads(dir.path(), &[], false, false, &[]);
+        assert!(p.contains("com.apple.SecurityServer"));
     }
 
     #[test]
