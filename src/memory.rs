@@ -684,8 +684,7 @@ pub struct HubExport {
 fn write_json_atomic(path: &std::path::Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
@@ -738,8 +737,11 @@ pub fn export_hub_with_mind(
         sessions: sessions.clone(),
     };
     if !hub_out_is_dir(out) {
-        return write_json_atomic(out, &serde_json::to_value(&bundle).map_err(|e| e.to_string())?)
-            .map(|()| bundle);
+        return write_json_atomic(
+            out,
+            &serde_json::to_value(&bundle).map_err(|e| e.to_string())?,
+        )
+        .map(|()| bundle);
     }
     fs::create_dir_all(out).map_err(|e| format!("create {}: {e}", out.display()))?;
     // chat.json — session summaries as chat entries.
@@ -804,19 +806,38 @@ pub fn import_hub(paths: &HarnessPaths, src: &std::path::Path) -> Result<(usize,
     let mut seen_ids: HashSet<String> = existing.iter().map(|f| f.id.clone()).collect();
     let mut seen_text: HashSet<String> = existing
         .iter()
-        .map(|f| f.text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
+        .map(|f| {
+            f.text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        })
         .collect();
     let (mut added, mut skipped) = (0usize, 0usize);
     for mut fact in bundle.facts {
-        let key = fact.text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-        if fact.text.trim().is_empty() || looks_like_secret(&fact.text) || seen_ids.contains(&fact.id) || !seen_text.insert(key) {
+        let key = fact
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if fact.text.trim().is_empty()
+            || looks_like_secret(&fact.text)
+            || seen_ids.contains(&fact.id)
+            || !seen_text.insert(key)
+        {
             skipped += 1;
             continue;
         }
         fact.text = redact_secrets(fact.text.trim());
         fact.tags = normalize_tags(&fact.tags);
-        if fact.id.trim().is_empty() { fact.id = next_id("fact"); }
-        if fact.created_at.trim().is_empty() { fact.created_at = utc_now_iso(); }
+        if fact.id.trim().is_empty() {
+            fact.id = next_id("fact");
+        }
+        if fact.created_at.trim().is_empty() {
+            fact.created_at = utc_now_iso();
+        }
         seen_ids.insert(fact.id.clone());
         add_fact(paths, &fact.text, &fact.tags, "hub-import")?;
         added += 1;
