@@ -670,6 +670,173 @@ pub fn format_session_summaries(sessions: &[SessionSummary]) -> String {
     out.trim_end().to_string()
 }
 
+/// Portable bundle exported by [`export_hub`] for sharing/importing memory
+/// between workspaces (a "hub" snapshot). Facts are secret-redacted on export.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubExport {
+    pub version: u32,
+    pub exported_at: String,
+    pub workspace: String,
+    pub facts: Vec<Fact>,
+    pub sessions: Vec<SessionSummary>,
+}
+
+fn write_json_atomic(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    write_atomic(path, format!("{text}\n").as_bytes())
+}
+
+/// True when `out` should be treated as a hub directory (anything that is not
+/// a `.json` file path), e.g. `.harness/memory-hub`.
+fn hub_out_is_dir(out: &std::path::Path) -> bool {
+    if out.is_dir() {
+        return true;
+    }
+    match out.extension().and_then(|e| e.to_str()) {
+        Some(ext) => !ext.eq_ignore_ascii_case("json"),
+        None => true,
+    }
+}
+
+/// Export all facts and session summaries to `out` as pretty JSON (atomic write).
+/// Returns the bundle that was written. Parent directories are created.
+///
+/// When `out` is a directory path (e.g. `.harness/memory-hub`), writes the
+/// 4-file hub bundle instead: `chat.json` (`entries`), `skills.json`
+/// (`skills`), `wiki.json` (`wiki`) and `code_graph.json` (`nodes`), all
+/// secret-redacted. A `.json` file path keeps the legacy single-file bundle
+/// understood by [`import_hub`].
+pub fn export_hub(paths: &HarnessPaths, out: &std::path::Path) -> Result<HubExport, String> {
+    let mind_dir = crate::util::harness_home().join("mind");
+    let mind = crate::mind::Mind::load_at(&mind_dir).ok();
+    export_hub_with_mind(paths, out, mind.as_ref())
+}
+
+/// Like [`export_hub`] but takes an explicit (possibly mock) Mind graph,
+/// so tests and callers with an isolated Mind dir stay deterministic.
+pub fn export_hub_with_mind(
+    paths: &HarnessPaths,
+    out: &std::path::Path,
+    mind: Option<&crate::mind::Mind>,
+) -> Result<HubExport, String> {
+    let mut facts = load_facts(paths);
+    for f in &mut facts {
+        f.text = redact_secrets(&f.text);
+    }
+    let sessions = list_sessions(paths);
+    let bundle = HubExport {
+        version: 1,
+        exported_at: utc_now_iso(),
+        workspace: paths.root.to_string_lossy().to_string(),
+        facts: facts.clone(),
+        sessions: sessions.clone(),
+    };
+    if !hub_out_is_dir(out) {
+        return write_json_atomic(out, &serde_json::to_value(&bundle).map_err(|e| e.to_string())?)
+            .map(|()| bundle);
+    }
+    fs::create_dir_all(out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    // chat.json — session summaries as chat entries.
+    let entries: Vec<Value> = sessions
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            s.preview = redact_secrets(&s.preview);
+            serde_json::to_value(&s).unwrap_or(Value::Null)
+        })
+        .collect();
+    write_json_atomic(&out.join("chat.json"), &json!({ "entries": entries }))?;
+    // skills.json — builtin + project skills.
+    let skills: Vec<Value> = crate::skills::list_skills(paths)
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            s.description = redact_secrets(&s.description);
+            s.body = redact_secrets(&s.body);
+            serde_json::to_value(&s).unwrap_or(Value::Null)
+        })
+        .collect();
+    write_json_atomic(&out.join("skills.json"), &json!({ "skills": skills }))?;
+    // wiki.json — facts as wiki entries.
+    let wiki: Vec<Value> = facts
+        .iter()
+        .map(|f| serde_json::to_value(f).unwrap_or(Value::Null))
+        .collect();
+    write_json_atomic(&out.join("wiki.json"), &json!({ "wiki": wiki }))?;
+    // code_graph.json — Mind nodes (falling back to fact-derived nodes).
+    let mut nodes: Vec<Value> = Vec::new();
+    if let Some(mind) = mind {
+        for n in mind.all_nodes() {
+            let mut n = n.clone();
+            n.title = redact_secrets(&n.title);
+            n.body = redact_secrets(&n.body);
+            nodes.push(serde_json::to_value(&n).unwrap_or(Value::Null));
+        }
+    }
+    if nodes.is_empty() {
+        for f in &facts {
+            nodes.push(json!({
+                "id": f.id, "kind": "fact", "title": f.text, "body": f.text,
+                "tags": f.tags, "created": f.created_at, "updated": f.created_at,
+            }));
+        }
+    }
+    write_json_atomic(&out.join("code_graph.json"), &json!({ "nodes": nodes }))?;
+    Ok(bundle)
+}
+
+/// Import facts from a hub bundle file, skipping ids/texts already present.
+/// Returns `(added, skipped)`.
+pub fn import_hub(paths: &HarnessPaths, src: &std::path::Path) -> Result<(usize, usize), String> {
+    let text = fs::read_to_string(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let bundle: HubExport = serde_json::from_str(&text)
+        .map_err(|e| format!("parse hub export {}: {e}", src.display()))?;
+    if bundle.version != 1 {
+        return Err(format!("unsupported hub export version {}", bundle.version));
+    }
+    let existing = load_facts(paths);
+    let mut seen_ids: HashSet<String> = existing.iter().map(|f| f.id.clone()).collect();
+    let mut seen_text: HashSet<String> = existing
+        .iter()
+        .map(|f| f.text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
+        .collect();
+    let (mut added, mut skipped) = (0usize, 0usize);
+    for mut fact in bundle.facts {
+        let key = fact.text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        if fact.text.trim().is_empty() || looks_like_secret(&fact.text) || seen_ids.contains(&fact.id) || !seen_text.insert(key) {
+            skipped += 1;
+            continue;
+        }
+        fact.text = redact_secrets(fact.text.trim());
+        fact.tags = normalize_tags(&fact.tags);
+        if fact.id.trim().is_empty() { fact.id = next_id("fact"); }
+        if fact.created_at.trim().is_empty() { fact.created_at = utc_now_iso(); }
+        seen_ids.insert(fact.id.clone());
+        add_fact(paths, &fact.text, &fact.tags, "hub-import")?;
+        added += 1;
+    }
+    Ok((added, skipped))
+}
+
+/// Load a knowledge-image JSON file, returning the parsed value only if it
+/// is an object containing an `image` key.
+pub fn load_knowledge_image(path: &str) -> Result<serde_json::Value, String> {
+    let content = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&content).map_err(|e| format!("parse {path}: {e}"))?;
+    if val.as_object().is_some_and(|obj| obj.contains_key("image")) {
+        Ok(val)
+    } else {
+        Err("missing image key".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,5 +987,130 @@ mod tests {
         assert!(session_path(&paths, "../evil").is_none());
         assert!(session_path(&paths, "a/b").is_none());
         assert!(session_path(&paths, "ok-id_1").is_some());
+    }
+    #[test]
+    fn test_export_hub_mock() {
+        use crate::mind::{Mind, Node, NodeKind, NodeStatus, Origin, Source};
+
+        let (_tmp, paths) = setup();
+        // Mock memory data: a fact (wiki/code_graph fallback) and a session
+        // (chat entries), mirroring the tempdir style of the tests above.
+        add_fact(
+            &paths,
+            "Build uses cargo and tests run with cargo test",
+            &["rust".into(), "build".into()],
+            "mock",
+        )
+        .unwrap();
+        let session_id = new_session_id(&paths);
+        log_session_start(&paths, &session_id, "mock-model", false).unwrap();
+        log_event(
+            &paths,
+            &session_id,
+            json!({"type":"message","role":"user","content":"mock chat entry"}),
+        )
+        .unwrap();
+
+        // Mock Mind graph in its own tempdir so export_hub_with_mind stays
+        // deterministic and never touches the real harness home.
+        let mind_tmp = tempfile::tempdir().unwrap();
+        let mut mind = Mind::load_at(mind_tmp.path()).unwrap();
+        mind.upsert_node(Node {
+            id: "mock-node-1".into(),
+            kind: NodeKind::Fact,
+            key: Some("mock:export".into()),
+            title: "Mock export node".into(),
+            body: "Mock Mind node for export_hub".into(),
+            tags: vec!["mock".into()],
+            source: Source {
+                origin: Origin::Memory,
+                reference: None,
+            },
+            status: NodeStatus::Active,
+            demand: 0.0,
+            pull: 0.0,
+            license: None,
+            url: None,
+            occurrences: 1,
+            sessions: vec![],
+            created: String::new(),
+            updated: String::new(),
+            last_reinforced: String::new(),
+            meta: serde_json::Map::new(),
+        })
+        .unwrap();
+
+        let out = paths.dir.join("memory-hub");
+        let bundle = export_hub_with_mind(&paths, &out, Some(&mind)).unwrap();
+        assert_eq!(bundle.facts.len(), 1);
+        assert_eq!(bundle.sessions.len(), 1);
+
+        // Exactly the 4 hub files, nothing more.
+        let mut names: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "chat.json".to_string(),
+                "code_graph.json".to_string(),
+                "skills.json".to_string(),
+                "wiki.json".to_string(),
+            ],
+            "hub dir must contain exactly the 4 export files: {names:?}"
+        );
+
+        // Each file is a JSON object with its expected top-level key.
+        let read = |name: &str| -> Value {
+            let text = fs::read_to_string(out.join(name)).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let chat = read("chat.json");
+        assert!(chat.is_object(), "chat.json: {chat}");
+        assert!(chat.get("entries").is_some_and(Value::is_array), "{chat}");
+        assert_eq!(chat["entries"].as_array().unwrap().len(), 1);
+
+        let skills = read("skills.json");
+        assert!(skills.is_object(), "skills.json: {skills}");
+        assert!(
+            skills.get("skills").is_some_and(Value::is_array),
+            "{skills}"
+        );
+        assert!(!skills["skills"].as_array().unwrap().is_empty());
+
+        let wiki = read("wiki.json");
+        assert!(wiki.is_object(), "wiki.json: {wiki}");
+        // export_hub writes facts under "wiki"; accept "pages" as the
+        // documented alias so the test tracks the hub contract, not a typo.
+        let wiki_entries = wiki
+            .get("wiki")
+            .or_else(|| wiki.get("pages"))
+            .expect("wiki.json must have top-level 'wiki' (or 'pages') key");
+        assert!(wiki_entries.is_array(), "{wiki}");
+        assert_eq!(wiki_entries.as_array().unwrap().len(), 1);
+
+        let code_graph = read("code_graph.json");
+        assert!(code_graph.is_object(), "code_graph.json: {code_graph}");
+        let nodes = code_graph
+            .get("nodes")
+            .expect("code_graph.json must have top-level 'nodes' key");
+        assert!(nodes.is_array(), "{code_graph}");
+        let nodes = nodes.as_array().unwrap();
+        assert_eq!(nodes.len(), 1, "mock Mind node must be exported: {nodes:?}");
+        assert_eq!(nodes[0]["id"], "mock-node-1");
+    }
+
+    #[test]
+    fn test_knowledge_image_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sample.json");
+        fs::write(&path, r#"{"image":"test.png"}"#).unwrap();
+        let result = load_knowledge_image(path.to_str().unwrap());
+        assert!(result.is_ok());
+        let val = result.unwrap();
+        assert!(val["image"].is_string());
     }
 }

@@ -156,7 +156,8 @@ CORE
 MEMORY & SKILLS
   remember <text> [--tags a,b]    Save a durable project fact
   recall [query]                  Search saved facts
-  memory list|add|edit|forget|search|compact|sessions
+  memory list|add|edit|forget|search|compact|sessions|export [path]
+                                  Export memory hub (default: .harness/memory-hub/ with chat/skills/wiki/code_graph JSON)
   gap <text...> [--json]          Record a user gap in the persistent user-level Mind graph
   codemap index|sync|status|find|explore|callers|impact|tests|drop [--json]
                                   Local code map: symbols, references, callers, impact and affected tests
@@ -1741,7 +1742,7 @@ fn cmd_memory(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh memory list | add <text> [--tags a,b] | search <query> | compact | sessions | recall [query]\n\nAliases: `uh remember <text>` = memory add; `uh recall [query]` = memory search.\nFacts live in .harness/memory/facts.jsonl; sessions live in .harness/sessions/*.jsonl. Credential-looking text is refused."
+            "USAGE: uh memory list | add <text> [--tags a,b] | search <query> | compact | sessions | recall [query] | export [path]\n\nAliases: `uh remember <text>` = memory add; `uh recall [query]` = memory search.\nFacts live in .harness/memory/facts.jsonl; sessions live in .harness/sessions/*.jsonl. Credential-looking text is refused.\n`uh memory export [path]` writes a portable hub bundle (facts + session summaries, secret-redacted) to [path] (default: .harness/memory-hub/ directory with chat.json, skills.json, wiki.json and code_graph.json; a `.json` file path writes the legacy single-file bundle)."
         );
         return 0;
     }
@@ -1882,6 +1883,31 @@ fn cmd_memory(args: &[String]) -> i32 {
             let sessions = memory::list_sessions(&paths);
             println!("{}", memory::format_session_summaries(&sessions));
             0
+        }
+        "export" => {
+            let out = match p.positionals.get(1) {
+                Some(path) => std::path::PathBuf::from(path),
+                None => paths.dir.join("memory-hub"),
+            };
+            match memory::export_hub(&paths, &out) {
+                Ok(bundle) => {
+                    if p.flag("--quiet") {
+                        println!("{}", out.display());
+                    } else {
+                        println!(
+                            "Exported memory hub to {} ({} fact(s), {} session(s)).",
+                            out.display(),
+                            bundle.facts.len(),
+                            bundle.sessions.len()
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
         }
         other => {
             ui::err(&format!("unknown memory subcommand `{other}`"));
