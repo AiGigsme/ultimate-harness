@@ -480,6 +480,20 @@ struct Completion {
     text: String,
 }
 
+/// One call to a role's model (`worker`, `director`, …), falling back to the
+/// director when the role is not configured.
+pub fn role_complete(
+    root: &Path,
+    role: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<(String, String), String> {
+    let route = resolve_route(root, Some(role), &["director"])?;
+    let label = route.info.label.clone();
+    simple_complete(&route, system, &[], user, max_tokens).map(|c| (c.text, label))
+}
+
 /// One director-model call (system + user) returning the reply text.
 pub fn director_complete(
     root: &Path,
