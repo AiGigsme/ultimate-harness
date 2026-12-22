@@ -1078,6 +1078,8 @@ The DESIGN.md summary in `uh understand` (v0.24.0) was UH's first self-built imp
 The Self-improve card labels the post-build order **Sync with live UH → Verify → Install into UH
 → Restart UH**, and each action has an ⓘ info tip explaining when it is enabled; **Send to
 GitHub** is optional review and **Roll back** only restores the previous live binary.
+Research proposals and **UH's pick today** whose requested symbols already exist in the self copy
+(or live source) are marked **already added** with a note and cannot be built a second time.
 
 ## Code Map — local, sovereign code graph (v0.27.0)
 
@@ -1321,7 +1323,7 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 - **E2E operation check:** `scripts/uh-e2e-verify.sh` runs six isolated end-to-end suites against
   the built binary (`eval`, `project`, `workbench`, `dashboard`, `codemap`, `self`); CI runs it after the release build.
-- **Latest release:** [`v0.27.2`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.27.2)
+- **Latest release:** [`v0.27.3`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.27.3)
   — **Code Map:** local code graph (Lite + SCIP verified edges), `uh codemap` CLI, `code_*` agent &
   MCP tools, Constructor context packs + post-merge syncs, affected-tests verification with
   full-suite fallback, Orchestrator blast radius, dashboard/Builds/Mind Map/Self-improve surfaces,
@@ -1335,7 +1337,7 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 273 unit + 75 end-to-end CLI + 1 integration + 6 property tests (**355 total**); offline `uh eval` =
+- **Tests:** 274 unit + 75 end-to-end CLI + 1 integration + 6 property tests (**356 total**); offline `uh eval` =
   **27 scenarios / 143 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.

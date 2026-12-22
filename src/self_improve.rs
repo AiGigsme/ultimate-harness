@@ -703,6 +703,11 @@ pub struct Proposal {
     pub blast_radius: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemap_note: Option<String>,
+    /// True when the symbols a proposal asks to add already exist in UH source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_added: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_note: Option<String>,
 }
 
 /// Proposals marked "small effort" with at least this many dependent symbols
@@ -1813,6 +1818,229 @@ fn effective_install(st: &SelfState) -> Option<InstallInfo> {
     }
 }
 
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Extract Rust symbols a proposal explicitly asks to declare (`fn`, `enum`, ...).
+fn declared_symbol_proposals(text: &str) -> Vec<String> {
+    let parts: Vec<&str> = text
+        .split(|c: char| !is_ident_char(c))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    const SKIP: &[&str] = &[
+        "test", "tests", "main", "self", "path", "input", "expected", "result", "value", "name",
+        "file", "args", "item", "items", "code", "data", "json", "true", "false", "none", "some",
+        "ok", "err", "existing", "using", "from", "with", "that", "this", "into",
+    ];
+    for i in 0..parts.len().saturating_sub(1) {
+        if matches!(
+            parts[i],
+            "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod"
+        ) {
+            let name = parts[i + 1];
+            if name.len() >= 4 && !SKIP.contains(&name) && !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn strip_rust_noise(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < b.len() && depth > 0 {
+                if b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == b'"' {
+            i += 1;
+            out.push(b' ');
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == b'r' && (i == 0 || !is_ident_char(b[i - 1] as char)) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                let mut closing = vec![b'"'];
+                closing.extend(std::iter::repeat_n(b'#', hashes));
+                let mut k = j + 1;
+                while k < b.len() {
+                    if k + closing.len() <= b.len()
+                        && &b[k..k + closing.len()] == closing.as_slice()
+                    {
+                        k += closing.len();
+                        break;
+                    }
+                    if b[k] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    k += 1;
+                }
+                out.push(b' ');
+                i = k;
+                continue;
+            }
+        }
+        if c == b'\'' {
+            let mut j = i + 1;
+            if j < b.len() && b[j] == b'\\' {
+                j += 2;
+            } else {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'\'' {
+                out.push(b' ');
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn rust_source_text(root: &Path) -> String {
+    fn walk(dir: &Path, out: &mut String) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist")
+            {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&p, out);
+            } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
+                if let Ok(t) = fs::read_to_string(&p) {
+                    out.push_str(&strip_rust_noise(&t));
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    let src = root.join("src");
+    if src.is_dir() {
+        walk(&src, &mut out);
+    } else {
+        walk(root, &mut out);
+    }
+    out
+}
+
+fn source_has_symbol(text: &str, symbol: &str) -> bool {
+    if symbol.is_empty() || text.is_empty() {
+        return false;
+    }
+    let hay = text.as_bytes();
+    let needle = symbol.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || !is_ident_char(hay[i - 1] as char);
+            let after = i + needle.len();
+            let after_ok = after == hay.len() || !is_ident_char(hay[after] as char);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Mark proposals whose requested symbols are already present in the self copy
+/// (or the live source), so the dashboard can show "already added" and avoid
+/// rebuilding the same change.
+fn annotate_added_proposals(report: &mut ResearchReport, self_dir: &Path, live_root: &Path) {
+    if report.proposals.is_empty() {
+        return;
+    }
+    let self_text = rust_source_text(self_dir);
+    let live_text = rust_source_text(live_root);
+    if self_text.is_empty() && live_text.is_empty() {
+        return;
+    }
+    for p in report.proposals.iter_mut() {
+        let symbols = declared_symbol_proposals(&format!("{} {}", p.title, p.change));
+        if symbols.is_empty() {
+            continue;
+        }
+        let in_self =
+            !self_text.is_empty() && symbols.iter().all(|s| source_has_symbol(&self_text, s));
+        let in_live =
+            !live_text.is_empty() && symbols.iter().all(|s| source_has_symbol(&live_text, s));
+        if !in_self && !in_live {
+            continue;
+        }
+        let where_ = if in_self && in_live {
+            "in UH (self copy and live source)"
+        } else if in_self {
+            "in the self copy (not yet in live source)"
+        } else {
+            "in the live source"
+        };
+        p.already_added = true;
+        p.added_note = Some(format!(
+            "Already added {where_} — found {}. No need to build this again.",
+            symbols.join(", ")
+        ));
+    }
+}
+
 pub fn status_view() -> Value {
     let st = load_state();
     let schedule = fs::read_to_string(plist_path())
@@ -1899,6 +2127,10 @@ pub fn status_view() -> Value {
                 && live_binary(&st).with_file_name("uh.prev").is_file(),
             "last_push": st.last_push,
         });
+        if let Some(mut report) = latest_report() {
+            annotate_added_proposals(&mut report, &dir, Path::new(&st.repo));
+            v["report"] = json!(report);
+        }
         v["self_build_id"] = json!(build_id);
     }
     v
@@ -2183,5 +2415,50 @@ mod tests {
                 .unwrap_or("")
                 .contains("downgraded")
         );
+    }
+
+    #[test]
+    fn proposals_already_added_in_self_copy_are_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let self_dir = tmp.path().join("self");
+        let live_dir = tmp.path().join("live");
+        fs::create_dir_all(self_dir.join("src")).unwrap();
+        fs::create_dir_all(live_dir.join("src")).unwrap();
+        fs::write(
+            self_dir.join("src/memory.rs"),
+            "pub fn load_knowledge_image(path: &str) -> Result<String, String> { let _ = path; Ok(String::new()) }\n#[test]\nfn test_knowledge_image_load() {}\n",
+        )
+        .unwrap();
+        fs::write(live_dir.join("src/memory.rs"), "pub fn add_fact() {}\n").unwrap();
+        let mut report = ResearchReport {
+            proposals: vec![
+                Proposal {
+                    title: "Add knowledge-image JSON loader with test".into(),
+                    change: "Extend memory.rs with pub fn load_knowledge_image(path: &str) -> Result<String, String>. Add #[test] fn test_knowledge_image_load() that checks it.".into(),
+                    ..Default::default()
+                },
+                Proposal {
+                    title: "Add mock TUI test helper with unit test".into(),
+                    change: "Add pub fn test_tui_interaction(input: &str, expected: &str) -> bool and #[test] fn verifies_tui_echo().".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        annotate_added_proposals(&mut report, &self_dir, &live_dir);
+        assert!(
+            report.proposals[0].already_added,
+            "{:?}",
+            report.proposals[0]
+        );
+        let note = report.proposals[0].added_note.as_deref().unwrap_or("");
+        assert!(note.contains("load_knowledge_image"), "{note}");
+        assert!(note.contains("not yet in live source"), "{note}");
+        assert!(
+            !report.proposals[1].already_added,
+            "{:?}",
+            report.proposals[1]
+        );
+        assert!(report.proposals[1].added_note.is_none());
     }
 }

@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.27.3 — 2026-12-22 (Self-improve already-added proposal markers)
+
+- **No duplicate builds:** Self-improve's research report annotation now checks whether a
+  proposal's requested Rust symbols (`fn`/`enum`/`struct`/etc. declarations) already exist in
+  the self copy or live source, after stripping Rust comments/strings so code snippets in
+  source cannot cause false positives. Matching proposals (including **UH's pick today**) get
+  `already_added` + an `added_note`; the dashboard shows an **already added** badge/note and
+  disables/replaces **Build this** with **Already added** (with an ⓘ tip and a `selfBuild`
+  guard). Example: the knowledge-image loader proposal is already present in the self copy
+  (`load_knowledge_image`, `test_knowledge_image_load`) and is no longer offered for rebuild.
+- **Tests/docs:** unit test for proposal annotation (including non-added TUI proposal and
+  live-vs-self-copy note); dashboard HTML test asserts the added markers/guard; README and
+  EVALS updated.
+
 ## v0.27.2 — 2026-12-22 (Self-improve button info icons + post-build order)
 
 - **Self-improve clarity:** every action in the Self-improve card now has an ⓘ info

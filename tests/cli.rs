@@ -2706,6 +2706,9 @@ fn p7_dashboard_control_room_api_and_ui() {
         "Step 3: copies the verified self-copy build over your live UH binary",
         "Restores the previous live UH binary saved by Install into UH",
         "pushes the self-copy changes to a new GitHub branch",
+        "p.already_added",
+        "Already added",
+        "No need to build it again",
     ] {
         assert!(
             html.contains(needle),
