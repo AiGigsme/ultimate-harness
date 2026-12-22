@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.27.2 — 2026-12-22 (Self-improve button info icons + post-build order)
+
+- **Self-improve clarity:** every action in the Self-improve card now has an ⓘ info
+  icon with a hover/focus tooltip explaining when it is enabled and what it does:
+  **Sync with live UH**, **Verify (tests + clippy + build)**, **Install into UH**,
+  **Roll back**, and **Send to GitHub**. A workflow line spells out the order after
+  a build or research change: **Sync → Verify → Install → Restart UH** (top right);
+  Send to GitHub is optional review and Roll back only undoes an Install. The two
+  **Build this** buttons also explain the post-build sequence.
+- **Docs/tests:** dashboard HTML test asserts the info-tip helper/markup and step
+  text are present; README Self-improve section updated.
+
 ## v0.27.1 — 2026-12-22 (CI/workflow repair, self-verify run-wait race, cross-platform tests/E2E)
 
 - **Self-verify run wait race:** `builds::wait_run` now polls the raw run metadata

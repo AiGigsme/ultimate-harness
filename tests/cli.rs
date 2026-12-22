@@ -2696,6 +2696,22 @@ fn p7_dashboard_control_room_api_and_ui() {
     assert_eq!(status, 200);
     assert!(html.contains("Ultimate Harness — Control Room"));
     assert!(html.contains("MCP client servers") && html.contains("Autonomy profile"));
+    // Self-improve buttons explain their order/availability with info icons.
+    for needle in [
+        "function infoTip(",
+        "class=\"tipbox\"",
+        "Use these in order after a build or research change:",
+        "Step 1 (when live UH is ahead)",
+        "Step 2: runs the full test suite, clippy and a release build",
+        "Step 3: copies the verified self-copy build over your live UH binary",
+        "Restores the previous live UH binary saved by Install into UH",
+        "pushes the self-copy changes to a new GitHub branch",
+    ] {
+        assert!(
+            html.contains(needle),
+            "dashboard HTML missing info tip text: {needle}"
+        );
+    }
 
     // Overview + profile switch.
     let (status, body) = http_request(port, "GET", "/api/overview", Some(token), None);
