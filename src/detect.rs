@@ -96,6 +96,45 @@ impl ProjectInfo {
         let kind = self.primary_stack.as_deref()?;
         self.stacks.iter().find(|s| s.kind == kind)
     }
+
+    /// Summary of the project's `DESIGN.md`, if present at the project root.
+    ///
+    /// Reads `DESIGN.md` via `std::fs`, extracts the first 5 paragraphs or
+    /// `#` heading lines (in document order), and joins them with `\n`.
+    /// Returns an empty string when the file is absent or unreadable.
+    pub fn design_md_summary(&self) -> String {
+        let path = Path::new(&self.root).join("DESIGN.md");
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => return String::new(),
+        };
+        let mut items: Vec<String> = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if !current.is_empty() {
+                    items.push(current.join("\n"));
+                    current.clear();
+                }
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                if !current.is_empty() {
+                    items.push(current.join("\n"));
+                    current.clear();
+                }
+                items.push(trimmed.to_string());
+                continue;
+            }
+            current.push(trimmed.to_string());
+        }
+        if !current.is_empty() {
+            items.push(current.join("\n"));
+        }
+        items.truncate(5);
+        items.join("\n")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1515,6 +1554,30 @@ mod tests {
         assert!(text.contains("Never delete me."));
         assert!(!text.contains("\nold\n"));
         assert!(text.contains(SNAPSHOT_START));
+    }
+
+    #[test]
+    fn design_md_summary_extracts_headings_and_paragraphs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        // Absent DESIGN.md -> empty summary.
+        let info = scan_project(&root).unwrap();
+        assert_eq!(info.design_md_summary(), "");
+        write(
+            &root,
+            "DESIGN.md",
+            "# Brand Colors\n\nPrimary palette is deep teal.\n\n## Typography\n\nHeadings use a serif face.\n\nBody copy uses a sans face.\n\nExtra paragraph six.\n\nExtra paragraph seven.\n",
+        );
+        let info = scan_project(&root).unwrap();
+        let summary = info.design_md_summary();
+        assert!(summary.contains("# Brand Colors"), "summary: {summary}");
+        assert!(summary.contains("Primary palette is deep teal."));
+        assert!(summary.contains("## Typography"));
+        assert!(summary.contains("Headings use a serif face."));
+        assert!(summary.contains("Body copy uses a sans face."));
+        // Only the first 5 paragraphs/headings are included.
+        assert!(!summary.contains("Extra paragraph six."));
+        assert!(!summary.contains("Extra paragraph seven."));
     }
 
     #[test]
