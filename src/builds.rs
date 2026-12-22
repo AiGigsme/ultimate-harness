@@ -1072,32 +1072,22 @@ fn spawn_run_inner(
     let err = log.try_clone().map_err(|e| e.to_string())?;
 
     let sandboxed = sandbox.filter(|s| s.backend != SandboxMode::None);
-    let mut scratch_cleanup: Option<(PathBuf, PathBuf, bool)> = None;
+    let mut scratch_cleanup: Option<PathBuf> = None;
     let mut cmd = if let Some(sb) = sandboxed {
         let root = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
-        let harness = root.join(".harness");
-        let harness_created = !harness.exists();
-        let tmp_parent = harness.join("tmp");
-        let scratch = tmp_parent.join(format!(
-            "run-{}-{}",
+        let scratch = std::env::temp_dir().join(format!(
+            "uh-run-{}-{}",
             std::process::id(),
             crate::util::unix_millis()
         ));
         fs::create_dir_all(&scratch)
             .map_err(|e| format!("create sandbox scratch {}: {e}", scratch.display()))?;
-        scratch_cleanup = Some((scratch.clone(), tmp_parent, harness_created));
+        let scratch = fs::canonicalize(&scratch).unwrap_or(scratch);
+        scratch_cleanup = Some(scratch.clone());
         let shell_cmd = shell_join(argv);
         let mut env_pairs: Vec<(String, String)> = Vec::new();
         if let Some(real_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            let real_home = PathBuf::from(real_home);
-            for (var, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
-                if std::env::var_os(var).is_none() {
-                    let cand = real_home.join(dir);
-                    if cand.exists() {
-                        env_pairs.push((var.to_string(), cand.to_string_lossy().to_string()));
-                    }
-                }
-            }
+            env_pairs = crate::sandbox::child_toolchain_env(&PathBuf::from(real_home));
         }
         let (program, args, extra_env) =
             match sb.wrap_command(&root, &shell_cmd, false, &env_pairs, Some(&scratch)) {
@@ -1134,14 +1124,8 @@ fn spawn_run_inner(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            if let Some((dir, tmp_parent, harness_created)) = scratch_cleanup.take() {
+            if let Some(dir) = scratch_cleanup.take() {
                 let _ = fs::remove_dir_all(&dir);
-                let _ = fs::remove_dir(&tmp_parent);
-                if harness_created {
-                    if let Some(h) = tmp_parent.parent() {
-                        let _ = fs::remove_dir(h);
-                    }
-                }
             }
             return Err(format!("could not start `{}`: {e}", argv[0]));
         }
@@ -1167,14 +1151,8 @@ fn spawn_run_inner(
                 Err(_) => break ("failed", None),
             }
         };
-        if let Some((dir, tmp_parent, harness_created)) = scratch_cleanup {
+        if let Some(dir) = scratch_cleanup {
             let _ = fs::remove_dir_all(&dir);
-            let _ = fs::remove_dir(&tmp_parent);
-            if harness_created {
-                if let Some(h) = tmp_parent.parent() {
-                    let _ = fs::remove_dir(h);
-                }
-            }
         }
         // A clean exit that only printed "dry run" did not do the job.
         let status = if status == "ok" && log_says_dry_run(&log_path2) {

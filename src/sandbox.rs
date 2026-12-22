@@ -94,11 +94,54 @@ fn toolchain_read_paths(home: &Path) -> Vec<PathBuf> {
         ".gitconfig",
         ".config/git",
         "Library/Caches",
+        "Library/Python",
     ]
     .iter()
     .map(|rel| home.join(rel))
     .filter(|p| p.exists())
     .collect()
+}
+
+/// Toolchain environment variables to preserve in a sandboxed child whose
+/// HOME has been replaced by a private scratch directory. Only fills variables
+/// that are not already set in the parent environment.
+pub fn child_toolchain_env(real_home: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (var, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+        if std::env::var_os(var).is_none() {
+            let cand = real_home.join(dir);
+            if cand.exists() {
+                out.push((var.to_string(), cand.to_string_lossy().to_string()));
+            }
+        }
+    }
+    if std::env::var_os("PYTHONUSERBASE").is_none() {
+        let lib_py = real_home.join("Library/Python");
+        let mut versions: Vec<PathBuf> = fs::read_dir(&lib_py)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir() && p.join("lib").is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
+        versions.sort();
+        if let Some(v) = versions.pop() {
+            out.push((
+                "PYTHONUSERBASE".to_string(),
+                v.to_string_lossy().to_string(),
+            ));
+        } else {
+            let local = real_home.join(".local");
+            if local.exists() {
+                out.push((
+                    "PYTHONUSERBASE".to_string(),
+                    local.to_string_lossy().to_string(),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Sensitive read roots hidden from build/test/bench commands. HOME is hidden
@@ -360,10 +403,22 @@ impl ResolvedSandbox {
     ) -> Result<WrappedCommand, String> {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let root_s = root.to_string_lossy().to_string();
-        let scratch_path = scratch
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| root.clone());
-        let scratch_s = scratch_path.to_string_lossy().to_string();
+        let (scratch_home, scratch_tmp) = match scratch {
+            Some(s) => {
+                let h = s.join("home");
+                let t = s.join("tmp");
+                let _ = fs::create_dir_all(&h);
+                let _ = fs::create_dir_all(&t);
+                (h, t)
+            }
+            None => (root.clone(), root.clone()),
+        };
+        let scratch_s = scratch_home.to_string_lossy().to_string();
+        let scratch_tmp_s = scratch_tmp.to_string_lossy().to_string();
+        let mut effective_writable = self.writable.clone();
+        if let Some(s) = scratch {
+            effective_writable.push(s.to_path_buf());
+        }
         let home = env_home();
         match self.backend {
             SandboxMode::None => Ok(("sh".into(), vec!["-c".into(), command.into()], Vec::new())),
@@ -379,11 +434,14 @@ impl ResolvedSandbox {
                     .collect();
                 let profile = sandbox_exec_profile_with_reads(
                     &root,
-                    &self.writable,
+                    &effective_writable,
                     self.network,
                     self.loopback,
                     &read_paths,
                 );
+                let mut extra_env = envs.to_vec();
+                extra_env.push(("HOME".into(), scratch_s.clone()));
+                extra_env.push(("TMPDIR".into(), scratch_tmp_s.clone()));
                 Ok((
                     "/usr/bin/sandbox-exec".into(),
                     vec![
@@ -393,10 +451,7 @@ impl ResolvedSandbox {
                         "-c".into(),
                         command.into(),
                     ],
-                    vec![
-                        ("HOME".into(), scratch_s.clone()),
-                        ("TMPDIR".into(), scratch_s.clone()),
-                    ],
+                    extra_env,
                 ))
             }
             SandboxMode::Bwrap => {
@@ -430,6 +485,10 @@ impl ResolvedSandbox {
                     }
                     args.extend(["--tmpfs".into(), hh.to_string_lossy().to_string()]);
                 }
+                if let Some(s) = scratch {
+                    let ss = s.to_string_lossy().to_string();
+                    args.extend(["--bind".into(), ss.clone(), ss]);
+                }
                 args.extend(["--bind".into(), root_s.clone(), root_s.clone()]);
                 for (src, dest) in &self.read_only_binds {
                     args.extend([
@@ -454,7 +513,7 @@ impl ResolvedSandbox {
                     scratch_s.clone(),
                     "--setenv".into(),
                     "TMPDIR".into(),
-                    scratch_s.clone(),
+                    scratch_tmp_s.clone(),
                     "--setenv".into(),
                     "HARNESS_WORKSPACE".into(),
                     root_s,
@@ -485,13 +544,17 @@ impl ResolvedSandbox {
                         args.extend(["-v".into(), format!("{ps}:{ps}")]);
                     }
                 }
+                if let Some(s) = scratch {
+                    let ss = s.to_string_lossy().to_string();
+                    args.extend(["-v".into(), format!("{ss}:{ss}")]);
+                }
                 args.extend([
                     "-e".into(),
                     format!("HARNESS_WORKSPACE={root_s}"),
                     "-e".into(),
                     format!("HOME={scratch_s}"),
                     "-e".into(),
-                    format!("TMPDIR={scratch_s}"),
+                    format!("TMPDIR={scratch_tmp_s}"),
                 ]);
                 for (k, v) in envs {
                     args.extend(["-e".into(), format!("{k}={v}")]);
@@ -799,6 +862,16 @@ pub fn sandbox_exec_profile_with_reads(
     let hidden = hidden_read_roots(&root);
     if !hidden.is_empty() {
         profile.push_str("(deny file-read*\n");
+        for p in &hidden {
+            profile.push_str(&format!(
+                "  (subpath \"{}\")\n",
+                escape_profile_path(&p.to_string_lossy())
+            ));
+        }
+        profile.push_str(")\n");
+        // Path traversal/getcwd/rustc canonicalize need metadata lookups on
+        // ancestors, but reading data or listing HOME/harness home stays denied.
+        profile.push_str("(allow file-read-metadata\n");
         for p in &hidden {
             profile.push_str(&format!(
                 "  (subpath \"{}\")\n",

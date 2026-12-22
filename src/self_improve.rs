@@ -325,7 +325,11 @@ fn blocking_dirty_lines(dirty: &str) -> Vec<&str> {
         .lines()
         .filter(|l| {
             let path = l.get(3..).unwrap_or(l).trim();
-            !path.is_empty() && !path.starts_with(".harness/") && path != ".harness"
+            !path.is_empty()
+                && !path.starts_with(".harness/")
+                && path != ".harness"
+                && path != "HARNESS.md"
+                && path != "AGENTS.md"
         })
         .collect()
 }
@@ -401,7 +405,9 @@ pub fn verify() -> Result<String, String> {
     let (cfg, _) = crate::config::HarnessPaths::new(&cfg_root)
         .load_config()
         .effective_for_trust(crate::config::is_trusted(&cfg_root));
-    let mut sandbox = crate::sandbox::ResolvedSandbox::resolve(&cfg.sandbox, None, None, &dir)?;
+    let trusted = crate::config::is_trusted(&cfg_root);
+    let mut sandbox = crate::sandbox::ResolvedSandbox::resolve(&cfg.sandbox, None, None, &dir)?
+        .for_build(trusted);
     sandbox
         .writable
         .extend(crate::orchestrator::package_cache_dirs());
@@ -1887,7 +1893,12 @@ mod tests {
 
     #[test]
     fn runtime_harness_dirt_is_ignored_but_source_dirt_blocks() {
-        assert!(blocking_dirty_lines(" M .harness/tasks.jsonl\n?? .harness/tmp/x\n").is_empty());
+        assert!(
+            blocking_dirty_lines(
+                " M .harness/tasks.jsonl\n?? .harness/tmp/x\n M HARNESS.md\n M AGENTS.md\n"
+            )
+            .is_empty()
+        );
         let d = blocking_dirty_lines(" M .harness/tasks.jsonl\n M src/lib.rs\n");
         assert_eq!(d, vec![" M src/lib.rs"]);
         assert!(valid_sha256(&"a".repeat(64)));

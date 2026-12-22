@@ -64,42 +64,28 @@ pub fn strip_secret_env(cmd: &mut Command) {
     }
 }
 
-/// Private per-run HOME/TMPDIR inside the workspace; removed on drop.
+/// Private per-run HOME/TMPDIR outside the workspace (so temp projects cannot
+/// inherit the workspace git repo); removed on drop.
 struct ScratchGuard {
     dir: PathBuf,
-    tmp_parent: PathBuf,
-    harness_created: bool,
 }
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
-        let _ = fs::remove_dir(&self.tmp_parent);
-        if self.harness_created {
-            if let Some(harness) = self.tmp_parent.parent() {
-                let _ = fs::remove_dir(harness);
-            }
-        }
     }
 }
 
-fn make_scratch(root: &Path) -> Result<ScratchGuard, String> {
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let harness = root.join(".harness");
-    let harness_created = !harness.exists();
-    let tmp_parent = harness.join("tmp");
-    let dir = tmp_parent.join(format!(
-        "run-{}-{}",
+fn make_scratch() -> Result<ScratchGuard, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "uh-run-{}-{}",
         std::process::id(),
         crate::util::unix_millis()
     ));
     fs::create_dir_all(&dir)
         .map_err(|e| format!("create sandbox scratch {}: {e}", dir.display()))?;
-    Ok(ScratchGuard {
-        dir,
-        tmp_parent,
-        harness_created,
-    })
+    let dir = fs::canonicalize(&dir).unwrap_or(dir);
+    Ok(ScratchGuard { dir })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -275,13 +261,9 @@ pub fn run_shell_sandboxed_streaming(
         // Child HOME is a private scratch dir; keep the real Rust toolchain
         // locations visible/readable without exposing the rest of HOME.
         if let Some(real_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            let real_home = PathBuf::from(real_home);
-            for (var, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
-                if std::env::var_os(var).is_none() && !env_pairs.iter().any(|(k, _)| k == var) {
-                    let cand = real_home.join(dir);
-                    if cand.exists() {
-                        env_pairs.push((var.to_string(), cand.to_string_lossy().to_string()));
-                    }
+            for (k, v) in crate::sandbox::child_toolchain_env(&PathBuf::from(real_home)) {
+                if !env_pairs.iter().any(|(existing, _)| existing == &k) {
+                    env_pairs.push((k, v));
                 }
             }
         }
@@ -289,7 +271,7 @@ pub fn run_shell_sandboxed_streaming(
     let scratch_guard = if sandbox.backend == crate::sandbox::SandboxMode::None {
         None
     } else {
-        match make_scratch(root) {
+        match make_scratch() {
             Ok(g) => Some(g),
             Err(e) => {
                 return CmdOutput {
