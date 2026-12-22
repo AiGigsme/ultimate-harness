@@ -330,7 +330,17 @@ pub fn sync() -> Result<String, String> {
     }
     match git(
         &dir,
-        &["pull", "-q", "--no-rebase", "--no-edit", &st.repo, "HEAD"],
+        &[
+            "pull",
+            "-q",
+            "--no-rebase",
+            "--no-edit",
+            // On a conflict the live UH wins: it is where reviewed improvements land.
+            "-X",
+            "theirs",
+            &st.repo,
+            "HEAD",
+        ],
     ) {
         Ok(_) => Ok(format!(
             "Self copy is up to date with {} ({})",
@@ -1288,6 +1298,16 @@ mod tests {
         git(&repo, &["commit", "-qm", "new"]).unwrap();
         sync().unwrap();
         assert!(self_dir.join("NEW.md").exists());
+        // Same file changed on both sides: the live UH's version wins.
+        fs::write(self_dir.join("NEW.md"), "self version\n").unwrap();
+        git(&self_dir, &["commit", "-qam", "self edit"]).unwrap();
+        fs::write(repo.join("NEW.md"), "live version\n").unwrap();
+        git(&repo, &["commit", "-qam", "live edit"]).unwrap();
+        sync().unwrap();
+        assert_eq!(
+            fs::read_to_string(self_dir.join("NEW.md")).unwrap(),
+            "live version\n"
+        );
         // A committed task worktree (dangling gitlink) is repaired by sync.
         let wt = tmp.path().join("wt-gone");
         git(
