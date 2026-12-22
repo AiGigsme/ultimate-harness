@@ -577,29 +577,32 @@ uh dashboard
 ## Sandboxed command execution
 
 ```json
-"sandbox": { "mode": "auto", "network": false, "writable": ["."], "image": "ubuntu:24.04" }
+"sandbox": { "mode": "auto", "network": false, "build_network": false, "writable": ["."], "image": "ubuntu:24.04" }
 ```
 
 Modes: `auto` (default) picks a usable native backend — `sandbox-exec` on macOS, `bwrap` on Linux —
 and falls back to `none` only when neither is usable; `none`, `sandbox-exec`, `bwrap`, and `docker`
 are explicit. Explicitly requested backends fail closed when unavailable. `--sandbox MODE` overrides
 the policy per invocation (`launch`, `build`, `test`, `verify`, `play run`), and `--sandbox-network`
-opts into network access for that run. `sandbox.build_network` (default `true`) allows network for
-**trusted** `build`/`test`/`lint` and built-in repair plays so dependency fetching works out of the
-box; `run_command`, custom plays, custom tools, and locked workspaces keep network denied unless
+opts into network access for that run. `sandbox.build_network` (default `false`) optionally allows
+network for **trusted** `build`/`test`/`lint` and built-in repair plays so dependency fetching works;
+`run_command`, custom plays, custom tools, and locked workspaces keep network denied unless
 `sandbox.network: true` or `--sandbox-network` explicitly authorizes it.
 
 - **Wrapped surfaces:** `run_command` tool, `run_build`/`run_test`/`run_lint`, play command steps
   (including repair verification), and trusted lifecycle hooks (`session_start/end`, `pre/post_tool`,
   `post_edit`, `pre/post_build`). File reads/searches, edits, MCP, and model HTTP calls are not
   wrapped.
-- **macOS `sandbox-exec`:** denies network (`deny network*`) and all writes by default, then allows
-  writes only under the workspace, configured writable paths, `/private/tmp` + `/tmp`, and standard
-  `/dev` devices; sets `TMPDIR=/private/tmp`. Verified locally: workspace writes and offline
-  `cargo build` succeed; writes outside the workspace fail with `Operation not permitted`; a
-  loopback TCP connection is blocked.
+- **macOS `sandbox-exec`:** hides HOME and harness home from reads (only the workspace, read-only
+  sources, configured writable paths, and selected toolchain/cache paths are readable), denies
+  network (`deny network*`) and all writes by default, then allows writes only under the workspace,
+  configured writable paths, and standard `/dev` devices. Each command gets a private per-run
+  `HOME`/`TMPDIR` inside the workspace; blanket `/private/tmp` + `/tmp` writes are denied.
+  Verified locally: workspace writes and offline `cargo build` succeed; reads of HOME secrets and
+  writes outside the workspace fail with `Operation not permitted`; a loopback TCP connection is blocked.
 - **Linux `bwrap`:** `--unshare-all` (plus `--share-net` only when network is allowed), read-only
-  root, writable bind of the workspace and configured writable paths, tmpfs `/tmp`, `TMPDIR=/tmp`.
+  root, tmpfs over HOME/harness home with only toolchain/cache paths re-bound read-only, writable
+  bind of the workspace and configured writable paths, private per-run `HOME`/`TMPDIR`.
 - **Docker:** `docker run --rm` with `--network none` default, bind mount of the workspace at the
   same path, `-w` workspace, `-i` for stdin payloads, configured `image` (default `ubuntu:24.04`).
   This backend is for hosts with a working Docker daemon; it requires an image with the toolchain
@@ -1092,7 +1095,7 @@ Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
 | Profile | Set with | Trusted project config / hooks / plays / custom tools / roles | Workspace edits / builds / tests / custom tools | Network |
 |---|---|---|---|---|
 | `plan` | `uh profile plan` | yes (trusted) | **denied** (read-only) | denied |
-| `developer` | `uh trust` / `uh profile developer` | yes | **auto-approved inside sandbox**, no per-tool prompts | trusted build/test/lint allowed via `build_network`; `run_command`/custom tools denied unless `sandbox.network`/`--sandbox-network` |
+| `developer` | `uh trust` / `uh profile developer` | yes | **auto-approved inside sandbox**, no per-tool prompts | trusted build/test/lint network only when `build_network=true` (default `false`); `run_command`/custom tools denied unless `sandbox.network`/`--sandbox-network` |
 | `locked` | `uh profile locked` / `uh trust --revoke` | ignored/skipped | ask prompts (untrusted); `--yes` explicit override | denied |
 
 Profiles are per-user/per-workspace in `~/.ultimate-harness/trust.json`, never repo-controlled.
@@ -1189,7 +1192,7 @@ containment, destructive-command blocks, read-before-edit base hashes, and read-
   "stream": false,
   "auto_learn": true,
   "prices": {},
-  "sandbox": { "mode": "auto", "network": false, "build_network": true, "writable": ["."], "image": "ubuntu:24.04" },
+  "sandbox": { "mode": "auto", "network": false, "build_network": false, "writable": ["."], "image": "ubuntu:24.04" },
   "forced_final": true,
   "temperature": 0.2,
   "timeout_secs": 180,
@@ -1261,7 +1264,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **Latest release:** [`v0.26.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.26.0)
+- **E2E operation check:** `scripts/uh-e2e-verify.sh` runs five isolated end-to-end suites against
+  the built binary (`eval`, `project`, `workbench`, `dashboard`, `self`); CI runs it after the release build.
+- **Latest release:** [`v0.26.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.26.1)
   — **Sites, Builds and Self-improve:** sign in once to hosted MCP servers (OAuth 2.1) and call
   their tools from agents and built programs; every finished build lands ready to run, schedule,
   update, fix or delete; UH researches harnesses and AI tools daily (GitHub, Hacker News, MCP

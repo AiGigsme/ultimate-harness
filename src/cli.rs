@@ -3918,6 +3918,15 @@ fn cmd_constructor(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let _state_lock = match crate::orchestrator::acquire_state_lock() {
+        Ok(l) => l,
+        Err(e) => {
+            ui::err(&format!(
+                "{e}. Stop the running dashboard (or use its Resume failed tasks button) and retry."
+            ));
+            return 1;
+        }
+    };
     let state = std::sync::Arc::new(std::sync::Mutex::new(crate::orchestrator::load_state()));
     match crate::orchestrator::resume_constructor_job_sync(&root, state, job_id, None) {
         Ok(job) => {
@@ -6416,13 +6425,29 @@ fn cmd_self(args: &[String]) -> i32 {
             if p.flag("--json") {
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             } else if v["exists"] != true {
-                println!("No self copy yet. Run `uh self init` inside the ultimate-harness repo (or use the Self-improve tab).");
+                println!(
+                    "No self copy yet. Run `uh self init` inside the ultimate-harness repo (or use the Self-improve tab)."
+                );
             } else {
                 let st = &v["state"];
-                println!("Self copy: {} (HEAD {}, {} change(s) ahead of the live repo)", st["self_dir"].as_str().unwrap_or(""), st["head"].as_str().unwrap_or(""), st["ahead"]);
-                println!("Verify: {}", st["verify"]["status"].as_str().unwrap_or("not run"));
-                println!("Daily research: {}", v["schedule"]["when"].as_str().unwrap_or("off"));
-                println!("Last research: {}", st["last_research"].as_str().unwrap_or("never"));
+                println!(
+                    "Self copy: {} (HEAD {}, {} change(s) ahead of the live repo)",
+                    st["self_dir"].as_str().unwrap_or(""),
+                    st["head"].as_str().unwrap_or(""),
+                    st["ahead"]
+                );
+                println!(
+                    "Verify: {}",
+                    st["verify"]["status"].as_str().unwrap_or("not run")
+                );
+                println!(
+                    "Daily research: {}",
+                    v["schedule"]["when"].as_str().unwrap_or("off")
+                );
+                println!(
+                    "Last research: {}",
+                    st["last_research"].as_str().unwrap_or("never")
+                );
             }
             0
         }
@@ -6431,8 +6456,13 @@ fn cmd_self(args: &[String]) -> i32 {
             let Some(home) = std::env::var_os("HOME") else {
                 return done(Err("HOME is not set".into()));
             };
-            let self_dir = std::path::PathBuf::from(home).join("uh-constructs").join(si::SELF_NAME);
-            done(si::init(&cwd, &cwd, &self_dir).map(|s| format!("Self copy ready at {}", s.self_dir)))
+            let self_dir = std::path::PathBuf::from(home)
+                .join("uh-constructs")
+                .join(si::SELF_NAME);
+            done(
+                si::init(&cwd, &cwd, &self_dir)
+                    .map(|s| format!("Self copy ready at {}", s.self_dir)),
+            )
         }
         "research" => match si::research() {
             Ok(r) => {
@@ -6448,10 +6478,20 @@ fn cmd_self(args: &[String]) -> i32 {
                         r.proposals.len(),
                         r.candidates_added,
                         r.edges_added,
-                        if r.errors.is_empty() { String::new() } else { format!("; {} error(s): {}", r.errors.len(), r.errors.join(" | ")) }
+                        if r.errors.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {} error(s): {}", r.errors.len(), r.errors.join(" | "))
+                        }
                     );
                     for (i, pr) in r.proposals.iter().enumerate() {
-                        println!("  {}. {} [{} value, {} effort]", i + 1, pr.title, pr.value, pr.effort);
+                        println!(
+                            "  {}. {} [{} value, {} effort]",
+                            i + 1,
+                            pr.title,
+                            pr.value,
+                            pr.effort
+                        );
                     }
                 }
                 0
@@ -6459,12 +6499,38 @@ fn cmd_self(args: &[String]) -> i32 {
             Err(e) => done(Err(e)),
         },
         "sync" => done(si::sync()),
-        "verify" => done(si::verify().map(|id| format!("Verification started ({id}); watch it on the Self-improve tab or run `uh self status`."))),
+        "verify" => match si::verify() {
+            Ok(id) => {
+                // This CLI process owns the background monitor thread, so wait
+                // here for the verification run to finish (dashboard calls
+                // si::verify directly and polls instead).
+                let dir = si::load_state()
+                    .map(|s| std::path::PathBuf::from(s.self_dir))
+                    .unwrap_or_default();
+                let status =
+                    crate::builds::wait_run(&dir, &id, std::time::Duration::from_secs(1500));
+                if status == "ok" {
+                    println!(
+                        "Verification passed ({id}); run `uh self install` to install it (or use the Self-improve tab)."
+                    );
+                    0
+                } else {
+                    ui::err(&format!(
+                        "Verification did not pass: status={status} (run {id}); see {}/.harness/runs/{id}.log",
+                        dir.display()
+                    ));
+                    1
+                }
+            }
+            Err(e) => done(Err(e)),
+        },
         "install" => done(si::install()),
         "rollback" => done(si::rollback()),
         "push" => done(si::push_to_github()),
         "unschedule" => done(si::unschedule()),
-        other => done(Err(format!("unknown self action `{other}`; see `uh self --help`"))),
+        other => done(Err(format!(
+            "unknown self action `{other}`; see `uh self --help`"
+        ))),
     }
 }
 

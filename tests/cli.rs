@@ -1584,8 +1584,8 @@ fn sandbox_enforces_workspace_and_network_and_doctor_reports_it() {
         "ok"
     );
 
-    // Write outside workspace (and outside allowed temp dirs) is blocked.
-    // Use $HOME so the path is not under /tmp, which is intentionally writable temp.
+    // Write outside workspace (and outside allowed temp dirs) is blocked,
+    // including paths under HOME now that HOME is hidden from build/play commands.
     let outside_base = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -2170,7 +2170,7 @@ fn p4_developer_profile_one_boundary_and_trusted_build_network() {
     assert_eq!(prof["capabilities"]["hooks"], true);
     assert_eq!(prof["capabilities"]["custom_tools"], true);
     assert_eq!(prof["capabilities"]["role_routing"], true);
-    assert_eq!(prof["capabilities"]["trusted_build_network"], true);
+    assert_eq!(prof["capabilities"]["trusted_build_network"], false);
     assert_eq!(prof["capabilities"]["run_command_network"], false);
 
     // No --yes or prompt: a write tool executes automatically in developer profile.
@@ -5620,7 +5620,39 @@ fn scout_github_token_present_but_never_sent_to_fixture_server() {
     }
 }
 
-fn spawn_test_dashboard(env: &TestEnv) -> (std::process::Child, u16, String) {
+/// A test dashboard process that is killed/reaped even if an assertion panics
+/// or a test returns early; preventing orphan `uh dashboard --port 0` servers.
+#[cfg(unix)]
+struct TestChild {
+    inner: std::process::Child,
+}
+
+#[cfg(unix)]
+impl TestChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.inner.kill()
+    }
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.inner.wait()
+    }
+    fn id(&self) -> u32 {
+        self.inner.id()
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.inner.try_wait()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        let _ = self.inner.kill();
+        let _ = self.inner.wait();
+    }
+}
+
+#[cfg(unix)]
+fn spawn_test_dashboard(env: &TestEnv) -> (TestChild, u16, String) {
     use std::io::{BufRead, BufReader};
     let mut child = env
         .cmd(&["dashboard", "--port", "0"])
@@ -5657,7 +5689,7 @@ fn spawn_test_dashboard(env: &TestEnv) -> (std::process::Child, u16, String) {
         let mut sink = String::new();
         let _ = reader.read_to_string(&mut sink);
     });
-    (child, port, token.to_string())
+    (TestChild { inner: child }, port, token.to_string())
 }
 
 fn wait_constructor_done(port: u16, token: &str) -> Value {
@@ -6165,7 +6197,7 @@ fn c4_sources_are_listed_in_brief_and_never_committed() {
 fn spawn_test_dashboard_with_env(
     env: &TestEnv,
     extra_env: &[(&str, &str)],
-) -> (std::process::Child, u16, String) {
+) -> (TestChild, u16, String) {
     use std::io::{BufRead, BufReader};
     let mut cmd = env.cmd(&["dashboard", "--port", "0"]);
     for (k, v) in extra_env {
@@ -6203,7 +6235,7 @@ fn spawn_test_dashboard_with_env(
         let mut sink = String::new();
         let _ = reader.read_to_string(&mut sink);
     });
-    (child, port, token.to_string())
+    (TestChild { inner: child }, port, token.to_string())
 }
 
 #[cfg(unix)]
@@ -6270,7 +6302,8 @@ fn c5_dependency_install_runs_once_with_network_and_reruns_after_manifest_change
         "hierarchy": {
             "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
             "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
-        }
+        },
+        "sandbox": {"build_network": true}
     });
     env.write(
         ".harness/config.json",

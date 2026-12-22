@@ -8,6 +8,7 @@
 //! on/off, open, update (re-plan on the same folder) and delete (to Trash).
 //! Runs are logged under `<project>/.harness/runs/`.
 
+use crate::sandbox::{ResolvedSandbox, SandboxMode};
 use crate::util::{harness_home, truncate_chars, unix_millis, utc_now_iso, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1037,6 +1038,28 @@ pub fn run_env_path() -> String {
 /// Start `argv` in the project in the background; returns the run id.
 /// Output goes to `.harness/runs/<id>.log`, status to `<id>.json`.
 pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Result<String, String> {
+    spawn_run_inner(dest, kind, argv, label, None)
+}
+
+/// Like [`spawn_run`], but executes inside `sandbox` (used for self-improve
+/// verification so unreviewed build/test code cannot read credentials or HOME).
+pub fn spawn_run_sandboxed(
+    dest: &Path,
+    kind: &str,
+    argv: &[String],
+    label: &str,
+    sandbox: &ResolvedSandbox,
+) -> Result<String, String> {
+    spawn_run_inner(dest, kind, argv, label, Some(sandbox))
+}
+
+fn spawn_run_inner(
+    dest: &Path,
+    kind: &str,
+    argv: &[String],
+    label: &str,
+    sandbox: Option<&ResolvedSandbox>,
+) -> Result<String, String> {
     if argv.is_empty() {
         return Err("nothing to run".into());
     }
@@ -1047,22 +1070,82 @@ pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Resul
     let meta_path = dir.join(format!("{id}.json"));
     let log = fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .current_dir(dest)
+
+    let sandboxed = sandbox.filter(|s| s.backend != SandboxMode::None);
+    let mut scratch_cleanup: Option<(PathBuf, PathBuf, bool)> = None;
+    let mut cmd = if let Some(sb) = sandboxed {
+        let root = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+        let harness = root.join(".harness");
+        let harness_created = !harness.exists();
+        let tmp_parent = harness.join("tmp");
+        let scratch = tmp_parent.join(format!(
+            "run-{}-{}",
+            std::process::id(),
+            crate::util::unix_millis()
+        ));
+        fs::create_dir_all(&scratch)
+            .map_err(|e| format!("create sandbox scratch {}: {e}", scratch.display()))?;
+        scratch_cleanup = Some((scratch.clone(), tmp_parent, harness_created));
+        let shell_cmd = shell_join(argv);
+        let mut env_pairs: Vec<(String, String)> = Vec::new();
+        if let Some(real_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let real_home = PathBuf::from(real_home);
+            for (var, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+                if std::env::var_os(var).is_none() {
+                    let cand = real_home.join(dir);
+                    if cand.exists() {
+                        env_pairs.push((var.to_string(), cand.to_string_lossy().to_string()));
+                    }
+                }
+            }
+        }
+        let (program, args, extra_env) =
+            match sb.wrap_command(&root, &shell_cmd, false, &env_pairs, Some(&scratch)) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&scratch);
+                    return Err(e);
+                }
+            };
+        let mut c = Command::new(program);
+        c.args(args);
+        for (k, v) in extra_env {
+            c.env(k, v);
+        }
+        c
+    } else {
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..]);
+        c
+    };
+    cmd.current_dir(dest)
         .env("PATH", run_env_path())
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err);
-    // Never hand the dashboard's session secrets to built programs.
+    // Never hand the dashboard's session secrets or provider credentials to
+    // built programs or self-verify commands.
+    crate::exec::strip_secret_env(&mut cmd);
     for (k, _) in std::env::vars() {
         if k.starts_with("UH_DASHBOARD") {
             cmd.env_remove(k);
         }
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not start `{}`: {e}", argv[0]))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some((dir, tmp_parent, harness_created)) = scratch_cleanup.take() {
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir(&tmp_parent);
+                if harness_created {
+                    if let Some(h) = tmp_parent.parent() {
+                        let _ = fs::remove_dir(h);
+                    }
+                }
+            }
+            return Err(format!("could not start `{}`: {e}", argv[0]));
+        }
+    };
     let m = json!({"id": id, "kind": kind, "label": label, "command": argv.join(" "),
         "status": "running", "pid": child.id(), "exit_code": Value::Null,
         "started_at": utc_now_iso(), "finished_at": ""});
@@ -1084,6 +1167,15 @@ pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Resul
                 Err(_) => break ("failed", None),
             }
         };
+        if let Some((dir, tmp_parent, harness_created)) = scratch_cleanup {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir(&tmp_parent);
+            if harness_created {
+                if let Some(h) = tmp_parent.parent() {
+                    let _ = fs::remove_dir(h);
+                }
+            }
+        }
         // A clean exit that only printed "dry run" did not do the job.
         let status = if status == "ok" && log_says_dry_run(&log_path2) {
             "dry-run"
@@ -1098,6 +1190,25 @@ pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Resul
         let _ = write_atomic(&meta_path2, m2.to_string().as_bytes());
     });
     Ok(id)
+}
+
+/// Poll a background run until it leaves `running`/`unknown` (or timeout).
+pub fn wait_run(dest: &Path, run_id: &str, timeout: std::time::Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = list_runs(dest, 50)
+            .into_iter()
+            .find(|r| r["id"] == run_id)
+            .and_then(|r| r["status"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        if status != "running" && status != "unknown" {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn log_says_dry_run(log: &Path) -> bool {

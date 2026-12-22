@@ -37,6 +37,8 @@ pub const PROTECTED: &[&str] = &[
     "src/bench/run.rs",
     "src/self_improve.rs",
     "src/builds.rs",
+    "build.rs",
+    ".cargo/config.toml",
 ];
 
 static RESEARCHING: AtomicBool = AtomicBool::new(false);
@@ -318,12 +320,23 @@ fn repair(dir: &Path) {
     }
 }
 
+fn blocking_dirty_lines(dirty: &str) -> Vec<&str> {
+    dirty
+        .lines()
+        .filter(|l| {
+            let path = l.get(3..).unwrap_or(l).trim();
+            !path.is_empty() && !path.starts_with(".harness/") && path != ".harness"
+        })
+        .collect()
+}
+
 pub fn sync() -> Result<String, String> {
     let st = require_state()?;
     let dir = PathBuf::from(&st.self_dir);
     repair(&dir);
     let dirty = git(&dir, &["status", "--porcelain"])?;
-    if !dirty.trim().is_empty() {
+    let blocking = blocking_dirty_lines(&dirty);
+    if !blocking.is_empty() {
         return Err(
             "the self copy has uncommitted changes; finish or stop the running job first".into(),
         );
@@ -360,19 +373,44 @@ fn short(c: &str) -> String {
     c.chars().take(8).collect()
 }
 
-const VERIFY_SCRIPT: &str =
-    "cargo test -q && cargo clippy -q --all-targets -- -D warnings && cargo build --release";
+const VERIFY_SCRIPT: &str = "cargo test -q && cargo clippy -q --all-targets -- -D warnings && cargo build --release && (h=$(shasum -a 256 target/release/uh 2>/dev/null | awk '{print $1}'); [ -n \"$h\" ] || h=$(sha256sum target/release/uh | awk '{print $1}'); printf '%s\\n' \"$h\" > target/release/uh.verified.sha256)";
+
+fn verified_hash_path(dir: &Path) -> PathBuf {
+    dir.join("target/release/uh.verified.sha256")
+}
+
+fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
 
 /// Full gate on the self copy's current commit (tests, clippy, release build).
 pub fn verify() -> Result<String, String> {
     let mut st = require_state()?;
     let dir = PathBuf::from(&st.self_dir);
+    let dirty = git(&dir, &["status", "--porcelain"])?;
+    if !blocking_dirty_lines(&dirty).is_empty() {
+        return Err("the self copy has uncommitted changes; commit or revert before verify".into());
+    }
     let commit = git(&dir, &["rev-parse", "HEAD"])?;
-    let run = builds::spawn_run(
+    let _ = fs::remove_file(verified_hash_path(&dir));
+    let cfg_root = PathBuf::from(if st.config_root.is_empty() {
+        &st.repo
+    } else {
+        &st.config_root
+    });
+    let (cfg, _) = crate::config::HarnessPaths::new(&cfg_root)
+        .load_config()
+        .effective_for_trust(crate::config::is_trusted(&cfg_root));
+    let mut sandbox = crate::sandbox::ResolvedSandbox::resolve(&cfg.sandbox, None, None, &dir)?;
+    sandbox
+        .writable
+        .extend(crate::orchestrator::package_cache_dirs());
+    let run = builds::spawn_run_sandboxed(
         &dir,
         "verify",
         &["/bin/sh".into(), "-c".into(), VERIFY_SCRIPT.into()],
         "Verify UH candidate (tests + clippy + release build)",
+        &sandbox,
     )?;
     st.last_verify = Some(VerifyInfo {
         commit,
@@ -413,6 +451,20 @@ pub fn install() -> Result<String, String> {
     let candidate = dir.join("target/release/uh");
     if !candidate.is_file() {
         return Err("no release binary in the self copy; verify again".into());
+    }
+    let expected = fs::read_to_string(verified_hash_path(&dir))
+        .map_err(|_| "no verified binary hash for this candidate; verify again".to_string())?;
+    let expected = expected.trim().to_ascii_lowercase();
+    if !valid_sha256(&expected) {
+        return Err("verified binary hash is malformed; verify again".into());
+    }
+    let bytes = fs::read(&candidate).map_err(|e| format!("read candidate binary: {e}"))?;
+    let actual = crate::util::sha256_hex(&bytes);
+    if actual != expected {
+        return Err(
+            "the release binary changed after verification; run Verify again before installing"
+                .into(),
+        );
     }
     let live = live_binary(&st);
     let prev = live.with_file_name("uh.prev");
@@ -1708,27 +1760,55 @@ pub fn status_view() -> Value {
         let dir = PathBuf::from(&st.self_dir);
         let head = git(&dir, &["rev-parse", "HEAD"]).unwrap_or_default();
         let live_head = git(Path::new(&st.repo), &["rev-parse", "HEAD"]).unwrap_or_default();
-        // Real improvements only: no merges, not the copy's setup marker.
-        let ahead = git(
+        let mut changed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for line in git(
+            &dir,
+            &["diff", "--name-only", live_head.as_str(), "HEAD", "--"],
+        )
+        .unwrap_or_default()
+        .lines()
+        {
+            let f = line.trim();
+            if !f.is_empty() && !f.starts_with(".harness/") {
+                changed_files.insert(f.to_string());
+            }
+        }
+        // Surviving task titles only: non-merge commits after live HEAD whose
+        // touched files still differ from live, skipping reverts and deduping.
+        let log = git(
             &dir,
             &[
                 "log",
                 "--no-merges",
-                "--format=%s",
+                "--format=%x1e%s",
+                "--name-only",
                 &format!("{live_head}..HEAD"),
+                "--",
             ],
         )
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| l.trim() != builds::UH_INIT_COMMIT && !l.trim().is_empty())
-        .count()
-        .to_string();
-        let changes = git(&dir, &["log", "--format=%s", "-n", "15", "--no-merges"])
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| l.contains(": Task: "))
-            .map(|l| l.split(": Task: ").nth(1).unwrap_or(l).to_string())
-            .collect::<Vec<_>>();
+        .unwrap_or_default();
+        let mut changes: Vec<String> = Vec::new();
+        for rec in log.split('\x1e').skip(1) {
+            let mut lines = rec.lines();
+            let subject = lines.next().unwrap_or("").trim();
+            if subject.starts_with("Revert ") || subject.trim() == builds::UH_INIT_COMMIT {
+                continue;
+            }
+            let Some(title) = subject.split(": Task: ").nth(1).map(str::trim) else {
+                continue;
+            };
+            if title.is_empty() || changes.iter().any(|c| c == title) {
+                continue;
+            }
+            let touches_net_diff = lines
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .any(|f| changed_files.contains(f));
+            if touches_net_diff {
+                changes.push(title.to_string());
+            }
+        }
+        let ahead = changes.len().to_string();
         let verify = st.last_verify.as_ref().map(|vi| {
             json!({"commit": short(&vi.commit), "run_id": vi.run_id, "at": vi.at,
                    "status": run_status(&dir, &vi.run_id), "current": vi.commit == head})
@@ -1794,11 +1874,25 @@ mod tests {
 
     #[test]
     fn protected_files_are_flagged() {
-        let changed = vec!["src/sandbox.rs".to_string(), "src/dashboard.rs".to_string()];
+        let changed = vec![
+            "src/sandbox.rs".to_string(),
+            "src/dashboard.rs".to_string(),
+            "build.rs".to_string(),
+        ];
         assert_eq!(
             protected_changes(&changed),
-            vec!["src/sandbox.rs".to_string()]
+            vec!["src/sandbox.rs".to_string(), "build.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn runtime_harness_dirt_is_ignored_but_source_dirt_blocks() {
+        assert!(blocking_dirty_lines(" M .harness/tasks.jsonl\n?? .harness/tmp/x\n").is_empty());
+        let d = blocking_dirty_lines(" M .harness/tasks.jsonl\n M src/lib.rs\n");
+        assert_eq!(d, vec![" M src/lib.rs"]);
+        assert!(valid_sha256(&"a".repeat(64)));
+        assert!(!valid_sha256("abc"));
+        assert!(!valid_sha256(&format!("{}z", "a".repeat(63))));
     }
 
     #[test]

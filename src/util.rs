@@ -13,6 +13,41 @@ pub fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Advisory cross-process lock backed by `flock` (released automatically when
+/// the process exits or the file handle drops). Used to keep one writer for
+/// the global orchestrator state (dashboard or CLI Constructor resume).
+pub struct FileLock {
+    _file: fs::File,
+}
+
+impl FileLock {
+    pub fn try_acquire(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("open lock {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return Err(format!(
+                    "another Ultimate Harness dashboard/Constructor process is active for {} ({})",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 /// Debug-build-only test clock override (`HARNESS_TEST_NOW_MS`); release
 /// builds always use the real system clock.
 pub fn effective_now_ms() -> u128 {
@@ -610,6 +645,17 @@ mod tests {
         assert!(truncate_chars("hello world", 5).starts_with("hello"));
         assert!(tail_chars("abcdef", 3).ends_with("def"));
         assert!(head_tail_chars("abcdefghij", 2, 2).contains("middle truncated"));
+    }
+
+    #[test]
+    fn state_file_lock_is_exclusive_and_released_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.lock");
+        let first = FileLock::try_acquire(&path).unwrap();
+        assert!(FileLock::try_acquire(&path).is_err());
+        drop(first);
+        let second = FileLock::try_acquire(&path).unwrap();
+        drop(second);
     }
 
     #[test]

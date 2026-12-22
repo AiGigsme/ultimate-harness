@@ -3078,6 +3078,7 @@ fn handle_conn(ctx: &Arc<Ctx>, mut stream: TcpStream) {
 /// Start the dashboard server. `port=0` chooses an ephemeral port; returns the
 /// tokenized URL and blocks serving until the process exits.
 pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
+    let _state_lock = crate::orchestrator::acquire_state_lock()?;
     let root = std::fs::canonicalize(root).map_err(|e| format!("cannot open workspace: {e}"))?;
     let paths = HarnessPaths::new(&root);
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;

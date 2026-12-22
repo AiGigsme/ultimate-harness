@@ -58,10 +58,68 @@ fn default_image() -> String {
     DEFAULT_DOCKER_IMAGE.to_string()
 }
 fn default_build_network() -> bool {
-    true
+    false
 }
 fn default_build_loopback() -> bool {
     true
+}
+
+fn canonical_or_self(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn env_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| canonical_or_self(Path::new(&h)))
+}
+
+/// Read-only toolchain/cache locations under HOME that build and test commands
+/// still need after HOME itself is hidden from reads.
+fn toolchain_read_paths(home: &Path) -> Vec<PathBuf> {
+    [
+        ".cargo",
+        ".rustup",
+        ".cache",
+        ".npm",
+        ".nvm",
+        ".pyenv",
+        ".bun",
+        ".deno",
+        ".volta",
+        ".m2",
+        ".gradle",
+        ".local",
+        "go",
+        ".gitconfig",
+        ".config/git",
+        "Library/Caches",
+    ]
+    .iter()
+    .map(|rel| home.join(rel))
+    .filter(|p| p.exists())
+    .collect()
+}
+
+/// Sensitive read roots hidden from build/test/bench commands. HOME is hidden
+/// wholesale and only the workspace, sources, caches and toolchain paths are
+/// re-allowed by callers.
+fn hidden_read_roots(root: &Path) -> Vec<PathBuf> {
+    let mut hidden = Vec::new();
+    if let Some(home) = env_home() {
+        if home != root {
+            hidden.push(home);
+        }
+    }
+    let hh = canonical_or_self(&crate::util::harness_home());
+    if hh != root && !hidden.contains(&hh) {
+        hidden.push(hh);
+    }
+    let root_home = PathBuf::from("/root");
+    if root_home.is_dir() && root_home != root && !hidden.contains(&root_home) {
+        hidden.push(root_home);
+    }
+    hidden
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -289,16 +347,24 @@ impl ResolvedSandbox {
     }
 
     /// Build the OS command wrapper for `sh -c command`.
-    /// Returns (program, args, env_overrides_for_child).
+    /// Returns (program, args, env_overrides_for_child). `scratch` is a private
+    /// per-run HOME/TMPDIR directory inside the workspace (or another writable
+    /// path); when absent, the workspace root is used as a safe fallback.
     pub fn wrap_command(
         &self,
         root: &Path,
         command: &str,
         needs_stdin: bool,
         envs: &[(String, String)],
+        scratch: Option<&Path>,
     ) -> Result<WrappedCommand, String> {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let root_s = root.to_string_lossy().to_string();
+        let scratch_path = scratch
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| root.clone());
+        let scratch_s = scratch_path.to_string_lossy().to_string();
+        let home = env_home();
         match self.backend {
             SandboxMode::None => Ok(("sh".into(), vec!["-c".into(), command.into()], Vec::new())),
             SandboxMode::Auto => Err("unresolved auto sandbox backend".to_string()),
@@ -318,11 +384,6 @@ impl ResolvedSandbox {
                     self.loopback,
                     &read_paths,
                 );
-                let tmpdir = if Path::new("/private/tmp").is_dir() {
-                    "/private/tmp"
-                } else {
-                    "/tmp"
-                };
                 Ok((
                     "/usr/bin/sandbox-exec".into(),
                     vec![
@@ -332,7 +393,10 @@ impl ResolvedSandbox {
                         "-c".into(),
                         command.into(),
                     ],
-                    vec![("TMPDIR".into(), tmpdir.to_string())],
+                    vec![
+                        ("HOME".into(), scratch_s.clone()),
+                        ("TMPDIR".into(), scratch_s.clone()),
+                    ],
                 ))
             }
             SandboxMode::Bwrap => {
@@ -350,12 +414,23 @@ impl ResolvedSandbox {
                     "/dev".into(),
                     "--proc".into(),
                     "/proc".into(),
-                    "--tmpfs".into(),
-                    "/tmp".into(),
-                    "--bind".into(),
-                    root_s.clone(),
-                    root_s.clone(),
                 ]);
+                // Hide HOME (and harness home if elsewhere), then re-expose only
+                // the toolchain paths the build/test needs plus the workspace.
+                if let Some(h) = &home {
+                    args.extend(["--tmpfs".into(), h.to_string_lossy().to_string()]);
+                    for p in toolchain_read_paths(h) {
+                        let ps = p.to_string_lossy().to_string();
+                        args.extend(["--ro-bind".into(), ps.clone(), ps]);
+                    }
+                }
+                for hh in hidden_read_roots(&root) {
+                    if home.as_ref() == Some(&hh) {
+                        continue;
+                    }
+                    args.extend(["--tmpfs".into(), hh.to_string_lossy().to_string()]);
+                }
+                args.extend(["--bind".into(), root_s.clone(), root_s.clone()]);
                 for (src, dest) in &self.read_only_binds {
                     args.extend([
                         "--ro-bind".into(),
@@ -375,11 +450,14 @@ impl ResolvedSandbox {
                     "--chdir".into(),
                     root_s.clone(),
                     "--setenv".into(),
-                    "HARNESS_WORKSPACE".into(),
-                    root_s,
+                    "HOME".into(),
+                    scratch_s.clone(),
                     "--setenv".into(),
                     "TMPDIR".into(),
-                    "/tmp".into(),
+                    scratch_s.clone(),
+                    "--setenv".into(),
+                    "HARNESS_WORKSPACE".into(),
+                    root_s,
                 ]);
                 for (k, v) in envs {
                     args.extend(["--setenv".into(), k.clone(), v.clone()]);
@@ -411,7 +489,9 @@ impl ResolvedSandbox {
                     "-e".into(),
                     format!("HARNESS_WORKSPACE={root_s}"),
                     "-e".into(),
-                    "TMPDIR=/tmp".into(),
+                    format!("HOME={scratch_s}"),
+                    "-e".into(),
+                    format!("TMPDIR={scratch_s}"),
                 ]);
                 for (k, v) in envs {
                     args.extend(["-e".into(), format!("{k}={v}")]);
@@ -703,6 +783,7 @@ pub fn sandbox_exec_profile_with_reads(
     loopback: bool,
     read_paths: &[PathBuf],
 ) -> String {
+    let root = canonical_or_self(root);
     let mut profile = String::new();
     profile.push_str("(version 1)\n(allow default)\n");
     if !network {
@@ -715,9 +796,10 @@ pub fn sandbox_exec_profile_with_reads(
             );
         }
     }
-    if !read_paths.is_empty() {
-        profile.push_str("(allow file-read*\n");
-        for p in read_paths {
+    let hidden = hidden_read_roots(&root);
+    if !hidden.is_empty() {
+        profile.push_str("(deny file-read*\n");
+        for p in &hidden {
             profile.push_str(&format!(
                 "  (subpath \"{}\")\n",
                 escape_profile_path(&p.to_string_lossy())
@@ -725,6 +807,23 @@ pub fn sandbox_exec_profile_with_reads(
         }
         profile.push_str(")\n");
     }
+    let mut read_allow: Vec<PathBuf> = Vec::new();
+    read_allow.push(root.clone());
+    read_allow.extend(read_paths.iter().cloned());
+    read_allow.extend(writable.iter().cloned());
+    if let Some(home) = env_home() {
+        read_allow.extend(toolchain_read_paths(&home));
+    }
+    let mut seen = std::collections::HashSet::new();
+    read_allow.retain(|p| seen.insert(p.clone()));
+    profile.push_str("(allow file-read*\n");
+    for p in &read_allow {
+        profile.push_str(&format!(
+            "  (subpath \"{}\")\n",
+            escape_profile_path(&p.to_string_lossy())
+        ));
+    }
+    profile.push_str(")\n");
     profile.push_str("(deny file-write*)\n(allow file-write*\n");
     let mut paths: Vec<String> = writable
         .iter()
@@ -736,9 +835,6 @@ pub fn sandbox_exec_profile_with_reads(
     }
     for p in paths {
         profile.push_str(&format!("  (subpath \"{}\")\n", escape_profile_path(&p)));
-    }
-    for p in ["/private/tmp", "/tmp"] {
-        profile.push_str(&format!("  (subpath \"{p}\")\n"));
     }
     for dev in [
         "/dev/null",
@@ -879,7 +975,7 @@ mod tests {
             build_loopback: true,
             loopback: false,
             image: DEFAULT_DOCKER_IMAGE.to_string(),
-            writable: vec![PathBuf::from("/tmp")],
+            writable: Vec::new(),
             read_only_binds: Vec::new(),
         }
     }
@@ -903,8 +999,10 @@ mod tests {
     fn wraps_commands_for_each_backend() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
+        let scratch = root.join("scratch-home");
+        fs::create_dir_all(&scratch).unwrap();
         let (program, args, envs) = resolved(SandboxMode::SandboxExec, false)
-            .wrap_command(&root, "echo hi", false, &[])
+            .wrap_command(&root, "echo hi", false, &[], Some(&scratch))
             .unwrap();
         assert_eq!(program, "/usr/bin/sandbox-exec");
         assert!(args.iter().any(|a| a.contains("(deny network*)")));
@@ -913,20 +1011,36 @@ mod tests {
             args.iter()
                 .any(|a| a.contains(&root.to_string_lossy().to_string()))
         );
-        assert_eq!(envs[0].0, "TMPDIR");
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "HOME" && v.contains("scratch-home"))
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "TMPDIR" && v.contains("scratch-home"))
+        );
+        let profile = args.iter().find(|a| a.contains("(version 1)")).unwrap();
+        assert!(profile.contains("(deny file-read*"), "{profile}");
+        assert!(!profile.contains("(subpath \"/private/tmp\")"), "{profile}");
+        assert!(!profile.contains("(subpath \"/tmp\")"), "{profile}");
 
         let (_, args, _) = resolved(SandboxMode::Bwrap, false)
-            .wrap_command(&root, "echo hi", false, &[])
+            .wrap_command(&root, "echo hi", false, &[], Some(&scratch))
             .unwrap();
         assert!(args.iter().any(|a| a == "--unshare-all"));
         assert!(!args.iter().any(|a| a == "--share-net"));
+        assert!(!args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/tmp"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--setenv" && w[1] == "HOME")
+        );
         let (_, args_net, _) = resolved(SandboxMode::Bwrap, true)
-            .wrap_command(&root, "echo hi", false, &[])
+            .wrap_command(&root, "echo hi", false, &[], Some(&scratch))
             .unwrap();
         assert!(args_net.iter().any(|a| a == "--share-net"));
 
         let (program, args, _) = resolved(SandboxMode::Docker, false)
-            .wrap_command(&root, "echo hi", true, &[])
+            .wrap_command(&root, "echo hi", true, &[], Some(&scratch))
             .unwrap();
         assert_eq!(program, "docker");
         assert!(
@@ -1075,7 +1189,9 @@ mod tests {
         let dest = root2.join(".harness/sources/ref");
         assert!(dest.is_dir());
         assert_eq!(bw.read_only_binds.len(), 1);
-        let (_, args, _) = bw.wrap_command(&root2, "echo hi", false, &[]).unwrap();
+        let (_, args, _) = bw
+            .wrap_command(&root2, "echo hi", false, &[], None)
+            .unwrap();
         assert!((0..args.len().saturating_sub(2)).any(|i| {
             args[i] == "--ro-bind"
                 && args[i + 1] == src.to_string_lossy().as_ref()
@@ -1095,7 +1211,9 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        let (_, args, _) = se.wrap_command(&root3, "echo hi", false, &[]).unwrap();
+        let (_, args, _) = se
+            .wrap_command(&root3, "echo hi", false, &[], None)
+            .unwrap();
         let profile = args.iter().find(|a| a.contains("(version 1)")).unwrap();
         assert!(profile.contains("(allow file-read*"), "{profile}");
         assert!(
@@ -1109,11 +1227,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let policy = SandboxPolicy::default();
-        assert!(policy.build_network);
+        assert!(
+            !policy.build_network,
+            "trusted build network must be opt-in"
+        );
         assert!(!policy.network);
         let sb = ResolvedSandbox::resolve(&policy, Some(SandboxMode::None), None, &root).unwrap();
         assert!(!sb.for_build(false).network);
-        assert!(sb.for_build(true).network);
+        assert!(!sb.for_build(true).network);
+        let opt_in = ResolvedSandbox::resolve(
+            &SandboxPolicy {
+                build_network: true,
+                ..policy.clone()
+            },
+            Some(SandboxMode::None),
+            None,
+            &root,
+        )
+        .unwrap();
+        assert!(opt_in.for_build(true).network);
+        assert!(!opt_in.for_build(false).network);
         let strict = ResolvedSandbox::resolve(
             &SandboxPolicy {
                 build_network: false,

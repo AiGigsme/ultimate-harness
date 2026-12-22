@@ -150,12 +150,16 @@ Sandbox details:
   probe succeeds on Linux, else `none` (only when no native backend is usable). Explicit
   `sandbox-exec`/`bwrap`/`docker` requests fail closed when the backend is missing/unusable.
 - `SandboxPolicy` fields: `mode` (default `auto`), `network` (default `false`), `writable` (default
-  `["."]`), `image` (default `ubuntu:24.04`); CLI `--sandbox`/`--sandbox-network` override per run.
-- macOS profile: `allow default`, `deny network*` unless network allowed, `deny file-write*` then
-  `allow file-write*` for workspace + writable paths + `/private/tmp` + `/tmp` + standard `/dev`
-  devices; child `TMPDIR=/private/tmp` so builds do not need broad host temp writes.
-- `bwrap`: `--unshare-all` (+ `--share-net` only when network allowed), read-only `/`, writable bind of
-  workspace + extra writable paths, `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`, `TMPDIR=/tmp`,
+  `["."]`), `image` (default `ubuntu:24.04`), `build_network` (default `false`); CLI
+  `--sandbox`/`--sandbox-network` override per run.
+- macOS profile: `allow default`, `deny network*` unless network allowed, `deny file-read*` for HOME,
+  harness home and `/root`, then `allow file-read*` only for the workspace, read-only sources,
+  configured writable paths and selected toolchain/cache paths; a private per-run `HOME`/`TMPDIR`
+  lives under the workspace. `deny file-write*` then `allow file-write*` for workspace + writable
+  paths + standard `/dev` devices (no blanket `/private/tmp` + `/tmp` writes).
+- `bwrap`: `--unshare-all` (+ `--share-net` only when network allowed), read-only `/`, `--tmpfs`
+  over HOME + harness home with only toolchain/cache paths re-bound read-only, writable bind of
+  workspace + extra writable paths, `--dev /dev`, `--proc /proc`, private per-run `HOME`/`TMPDIR`,
   `--setenv` for hook env and `HARNESS_WORKSPACE`.
 - `docker`: `run --rm` (+ `-i` for stdin payloads), `--network none` unless allowed, `-v workspace:workspace`,
   `-w workspace`, extra writable binds, env pairs via `-e`, configured image, `sh -c command`.
@@ -488,7 +492,7 @@ are sandboxed even when invoked from another harness.
   and token assertions, usage/cost + 429 retry, SSE chunk accumulation, context-overflow recovery,
   sandbox workspace-write/network enforcement + doctor reporting, and `uh eval --json --save` offline
   suite.
-- **Offline evaluation suite:** `uh eval --json` runs 9 scenarios / 52 checks (read-only,
+- **Offline evaluation suite:** `uh eval --json` runs 26 scenarios / 132 checks (read-only,
   untrusted-config, approval-denial, custom-play-consent, secret-memory, resume-durability,
   compaction-on-resume, tool-budget-final, repair-play) against the real binary with isolated temp
   workspaces + scripted HTTP model servers; CI asserts `ok`.
@@ -503,17 +507,19 @@ are sandboxed even when invoked from another harness.
   available, bwrap/docker unavailable on the dev Mac) with trust warn; `uh launch ... --read-only`
   performed a real `read_file` tool call and answered in 9.15s while logging two `model_call` events
   totaling 5,652 tokens (2,723+48 and 2,847+34) and formatted trace lines; source hash unchanged and
-  no `target/`. Release `uh eval --json` passed 9/9 scenarios and 52/52 checks.
+  no `target/`. Release `uh eval --json` passed 26/26 scenarios and 132/132 checks.
 
 ## 13. Known limitations / deliberate trade-offs
 
 - Sandboxing is OS-facility based (macOS `sandbox-exec`, Linux `bwrap`, Docker) rather than a VM:
-  allowed writable paths still inherit read access, network is denied by default but opt-in
-  `sandbox.network`/`--sandbox-network` re-enables it, Docker requires a working daemon and a task
-  image containing the toolchain, `bwrap` requires user namespaces, and `auto` falls back to `none`
-  when no native backend is usable. Explicitly configured backends fail closed. Untrusted config
-  cannot disable or loosen the sandbox. Detected build/test tools run without an extra prompt in
-  `ask` mode by design (verification layer), disabled by `--read-only`.
+  allowed writable paths still inherit read access, HOME/harness-home reads are hidden with a small
+  toolchain/cache allowlist, network is denied by default and trusted build networking is opt-in
+  (`sandbox.build_network=false` default; `sandbox.network`/`--sandbox-network` or explicit config
+  opt-in required), Docker requires a working daemon and a task image containing the toolchain,
+  `bwrap` requires user namespaces, and `auto` falls back to `none` when no native backend is
+  usable. Explicitly configured backends fail closed. Untrusted config cannot disable or loosen the
+  sandbox. Detected build/test tools run without an extra prompt in `ask` mode by design
+  (verification layer), disabled by `--read-only`.
 - Risk blocklist is pattern-based and cannot catch obfuscated destructive commands; approval preview
   and the sandbox backend are the real gates.
 - Context compaction is turn-dropping/truncation, not semantic summarization; token budgets use a
@@ -534,7 +540,7 @@ are sandboxed even when invoked from another harness.
   be wired via custom plays.
 - Secret detection in memory is heuristic.
 - Agent loop is single-threaded (one tool call at a time; status lines appear as actions happen).
-- `uh eval` is a fast deterministic offline policy suite (9 scenarios/52 checks), not a substitute
+- `uh eval` is a fast deterministic offline policy suite (26 scenarios/132 checks), not a substitute
   for the external τ²-bench or Terminal-Bench/Harbor datasets; the adapter recipe is documented in
   `benchmarks/terminal-bench/`, and a full external benchmark run is not executed in CI.
 - Update `--apply` requires `curl`, `shasum`/`sha256sum` and a published release; it is unit-tested
@@ -574,7 +580,7 @@ are sandboxed even when invoked from another harness.
 ### P2 verification evidence
 
 - Unit tests: **79**; end-to-end CLI tests: **23**; total **102**; `cargo fmt --check` and
-  `cargo clippy --all-targets -- -D warnings` clean; offline `uh eval` 9 scenarios / 52 checks.
+  `cargo clippy --all-targets -- -D warnings` clean; offline `uh eval` 26 scenarios / 132 checks.
   Tests added for custom tools/manifests/prompts/loop policy, role routing, task worktrees
   merge/conflict/dirty-parent, memory edit/forget/redaction/prune, session locks, read-before-edit,
   checkpoint restore, global flag reorder, completions, and HOME/root guard.
@@ -593,14 +599,14 @@ are sandboxed even when invoked from another harness.
   unless trusted project config explicitly tightens to read-only; locked/untrusted keeps ask and
   downgrades project `auto`. CLI computes approval from profile; `AgentSession.profile` is shown in
   banner/`/status` and runtime config events; `uh profile --json` reports capability matrix.
-- **Sandbox build networking:** `SandboxPolicy.build_network` (default true) + `ResolvedSandbox`
+- **Sandbox build networking:** `SandboxPolicy.build_network` (default false; opt-in) + `ResolvedSandbox`
   `build_network`/`for_build(trusted)`. Tools `run_build`/`run_test`/`run_lint` and built-in
   build/test/verify/fix/fix-tests play command/verify steps use the trusted-build sandbox (network
   allowed only when trusted + build_network); `run_command`, custom plays, custom tools, and untrusted
   runs use the strict sandbox. `uh doctor` includes trusted build network state in the sandbox check.
-- **Tests:** 82 unit + 24 CLI = 106 tests, plus offline `uh eval` 9/9 scenarios / 52 checks. New CLI
-  test covers one-boundary trust, developer auto write without prompt, plan read-only, locked reset,
-  and locked-vs-developer build network behavior under a native sandbox.
+- **Tests (current):** 260 unit + 73 CLI + 6 property; offline `uh eval` 26/26 scenarios / 132 checks;
+  `scripts/uh-e2e-verify.sh` runs five isolated end-to-end suites. Sandbox/build-network tests cover
+  one-boundary trust, read/write confinement, secret-env stripping, and opt-in build networking.
 
 ## 16. v0.5.0 capability addendum
 
@@ -1352,3 +1358,26 @@ check for the self copy (formatting-only diffs ignored); updates in place for re
 dependency installs; bench lock staleness (dead pid or pre-restart process image) and waiting
 (`RunOptions.lock_wait_secs`). Agent loop (`src/agent.rs`): empty-reply nudge, 3-steps-left
 warning, and one write nudge for Constructor workers that announce a write without making one.
+
+
+## 33. v0.26.1 security hardening, state safety, release hygiene
+
+- **Run metadata race:** `builds::spawn_run` uses `util::write_atomic` for both metadata writes; the
+  run-status test tolerates empty `list_runs` polls instead of indexing `runs[0]`.
+- **Bench git diff:** `HARDENED_GIT_ENV` no longer sets `diff.external=""` (which broke plain
+  `git diff`); internal review/tool diffs pass `--no-ext-diff`.
+- **Sandbox confinement:** `ResolvedSandbox::wrap_command` takes a per-run scratch HOME/TMPDIR under
+  the workspace; `sandbox_exec_profile_with_reads` denies reads of HOME/harness home/`/root` then
+  re-allows workspace, sources, configured writable and toolchain paths; `/private/tmp` + `/tmp`
+  write allowances are removed; bwrap mirrors this with tmpfs HOME + toolchain re-binds. Trusted
+  `sandbox.build_network` defaults to `false`.
+- **Secret env stripping:** `exec::strip_secret_env` strips known keys plus `*_API_KEY`, `*_TOKEN`,
+  `*_SECRET`, `*_PASSWORD`, `UH_SITE_*`, `SSH_AUTH_SOCK`; `builds::spawn_run` calls it.
+- **Self-improve:** verify requires a clean tree, runs in the sandbox, writes a verified binary
+  SHA-256 (`uh.verified.sha256`), and install refuses a changed binary; `build.rs` and
+  `.cargo/config.toml` are protected; sync ignores `.harness/` runtime dirt; status shows only
+  net-diff surviving task changes.
+- **Global state lock:** `util::FileLock` (`flock`) guards `~/.ultimate-harness/orchestrator.json`
+  via `orchestrator.lock`; dashboard holds it for its lifetime, CLI Constructor resume for its run.
+- **Tests/processes:** `TestChild` RAII guard kills/reaps test dashboards; E2E suite added; release
+  tag/release assets corrected and version bumped to 0.26.1.

@@ -217,6 +217,14 @@ pub fn state_path() -> PathBuf {
     harness_home().join("orchestrator.json")
 }
 
+/// Cross-process exclusive lock for mutating/owning the global Constructor
+/// state. The dashboard holds it for its lifetime; `uh constructor resume`
+/// holds it for the duration of the resume (refusing while a dashboard is
+/// active instead of letting two stale copies overwrite each other).
+pub fn acquire_state_lock() -> Result<crate::util::FileLock, String> {
+    crate::util::FileLock::try_acquire(&harness_home().join("orchestrator.lock"))
+}
+
 pub fn load_state() -> ControlState {
     fs::read_to_string(state_path())
         .ok()
@@ -5484,7 +5492,8 @@ mod constructor_path_tests {
             }),
             ..Default::default()
         }));
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.sandbox.build_network = true;
         let unavailable = [
             SandboxMode::SandboxExec,
             SandboxMode::Bwrap,

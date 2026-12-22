@@ -1,8 +1,9 @@
 //! Shell command execution with captured + optional streamed output, output
 //! caps, and a hard timeout that kills the child process group on Unix.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,15 +26,80 @@ pub const SECRET_ENV_VARS: &[&str] = &[
     "TOGETHER_API_KEY",
     "FIREWORKS_API_KEY",
     "GEMINI_API_KEY",
+    "MODEL_API_KEY",
+    "PERPLEXITY_API_KEY",
     "GITHUB_TOKEN",
     "GH_TOKEN",
 ];
 
 /// Strip harness/provider credentials from a child command's environment.
+/// Covers the known list plus credential-shaped names (provider roles can use
+/// arbitrary `api_key_env` names and sites use `UH_SITE_*`).
 pub fn strip_secret_env(cmd: &mut Command) {
+    fn secret_name(key: &str) -> bool {
+        let up = key.to_ascii_uppercase();
+        up.ends_with("_API_KEY")
+            || up.ends_with("_TOKEN")
+            || up.ends_with("_SECRET")
+            || up.ends_with("_PASSWORD")
+            || up.starts_with("UH_SITE_")
+            || up == "SSH_AUTH_SOCK"
+    }
     for key in SECRET_ENV_VARS {
         cmd.env_remove(key);
     }
+    for (key, _) in std::env::vars() {
+        if secret_name(&key) {
+            cmd.env_remove(&key);
+        }
+    }
+    let explicit: Vec<String> = cmd
+        .get_envs()
+        .filter_map(|(k, _)| k.to_str().map(str::to_string))
+        .collect();
+    for key in explicit {
+        if secret_name(&key) {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Private per-run HOME/TMPDIR inside the workspace; removed on drop.
+struct ScratchGuard {
+    dir: PathBuf,
+    tmp_parent: PathBuf,
+    harness_created: bool,
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir(&self.tmp_parent);
+        if self.harness_created {
+            if let Some(harness) = self.tmp_parent.parent() {
+                let _ = fs::remove_dir(harness);
+            }
+        }
+    }
+}
+
+fn make_scratch(root: &Path) -> Result<ScratchGuard, String> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let harness = root.join(".harness");
+    let harness_created = !harness.exists();
+    let tmp_parent = harness.join("tmp");
+    let dir = tmp_parent.join(format!(
+        "run-{}-{}",
+        std::process::id(),
+        crate::util::unix_millis()
+    ));
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("create sandbox scratch {}: {e}", dir.display()))?;
+    Ok(ScratchGuard {
+        dir,
+        tmp_parent,
+        harness_created,
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -201,23 +267,60 @@ pub fn run_shell_sandboxed_streaming(
     stop: Option<Arc<AtomicBool>>,
 ) -> CmdOutput {
     let start = Instant::now();
-    let env_pairs: Vec<(String, String)> = envs
+    let mut env_pairs: Vec<(String, String)> = envs
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    let (program, args, extra_env) =
-        match sandbox.wrap_command(root, command, stdin_data.is_some(), &env_pairs) {
-            Ok(v) => v,
+    if sandbox.backend != crate::sandbox::SandboxMode::None {
+        // Child HOME is a private scratch dir; keep the real Rust toolchain
+        // locations visible/readable without exposing the rest of HOME.
+        if let Some(real_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let real_home = PathBuf::from(real_home);
+            for (var, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+                if std::env::var_os(var).is_none() && !env_pairs.iter().any(|(k, _)| k == var) {
+                    let cand = real_home.join(dir);
+                    if cand.exists() {
+                        env_pairs.push((var.to_string(), cand.to_string_lossy().to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let scratch_guard = if sandbox.backend == crate::sandbox::SandboxMode::None {
+        None
+    } else {
+        match make_scratch(root) {
+            Ok(g) => Some(g),
             Err(e) => {
                 return CmdOutput {
                     exit_code: None,
                     stdout: String::new(),
-                    stderr: format!("sandbox error: {e}"),
+                    stderr: format!("sandbox scratch error: {e}"),
                     timed_out: false,
                     duration_ms: start.elapsed().as_millis(),
                 };
             }
-        };
+        }
+    };
+    let scratch_path = scratch_guard.as_ref().map(|g| g.dir.as_path());
+    let (program, args, extra_env) = match sandbox.wrap_command(
+        root,
+        command,
+        stdin_data.is_some(),
+        &env_pairs,
+        scratch_path,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return CmdOutput {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: format!("sandbox error: {e}"),
+                timed_out: false,
+                duration_ms: start.elapsed().as_millis(),
+            };
+        }
+    };
     let mut cmd = Command::new(&program);
     strip_secret_env(&mut cmd);
     cmd.args(&args)
@@ -311,6 +414,43 @@ pub fn run_shell_sandboxed_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_secret_env_removes_known_and_shaped_credentials() {
+        let mut cmd = Command::new("/usr/bin/env");
+        cmd.env("OPENAI_API_KEY", "sk-a")
+            .env("MODEL_API_KEY", "sk-b")
+            .env("PERPLEXITY_API_KEY", "pplx-c")
+            .env("MY_CUSTOM_TOKEN", "tok-d")
+            .env("UH_SITE_DEMO_OAUTH", "tok-e")
+            .env("SSH_AUTH_SOCK", "/tmp/agent.sock")
+            .env("SAFE_VALUE", "keep");
+        strip_secret_env(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|v| v.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        for stripped in [
+            "OPENAI_API_KEY",
+            "MODEL_API_KEY",
+            "PERPLEXITY_API_KEY",
+            "MY_CUSTOM_TOKEN",
+            "UH_SITE_DEMO_OAUTH",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert_eq!(
+                envs.get(stripped),
+                Some(&None),
+                "{stripped} not stripped: {envs:?}"
+            );
+        }
+        assert_eq!(envs.get("SAFE_VALUE"), Some(&Some("keep".to_string())));
+    }
 
     #[test]
     fn captures_and_echo_off() {

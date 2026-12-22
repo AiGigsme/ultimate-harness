@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.26.1 — 2026-12-22 (Security hardening, state safety, release hygiene)
+
+- **Run metadata race fixed:** `spawn_run` writes run JSON atomically via `write_atomic`, and the
+  run-status test polls `runs.first()` instead of indexing an empty list. This was the flaky
+  `builds::tests::record_backfill_run_and_delete` panic that put a Constructor job into
+  `base_failing`.
+- **Bench git hardening fixed:** removed the broken `diff.external=""` override (which made plain
+  `git diff` fail with `cannot run : No such file or directory`); internal review diffs pass
+  `--no-ext-diff` explicitly.
+- **Sandbox secrets hardening:** build/test/bench commands get a private per-run `HOME`/`TMPDIR`
+  inside the workspace, HOME and harness home are hidden from reads (only workspace, sources,
+  selected toolchain/cache paths remain readable), blanket `/private/tmp` + `/tmp` writes are
+  removed, and `sandbox.build_network` now defaults to **false** (trusted build networking is opt-in).
+- **Secret env stripping:** `exec::strip_secret_env` also strips `MODEL_API_KEY`,
+  `PERPLEXITY_API_KEY`, arbitrary `*_API_KEY`/`*_TOKEN`/`*_SECRET`/`*_PASSWORD` names,
+  `UH_SITE_*`, and `SSH_AUTH_SOCK`; `builds::spawn_run` now applies it to Builds and self-verify.
+- **Self-improve verification hardened:** `uh self verify` rejects dirty source trees, runs
+  `cargo test`/clippy/release build inside the sandbox, records a verified release-binary SHA-256,
+  and `install` refuses a binary changed after verification. `build.rs` and `.cargo/config.toml`
+  are protected files. `uh self sync` ignores `.harness/` runtime dirt; status reports only
+  surviving net-diff task changes (no reverted titles or duplicates).
+- **Global state single-writer lock:** dashboard holds an advisory `orchestrator.lock` for its
+  lifetime and `uh constructor resume` takes it for the run, preventing stale in-memory dashboard
+  state and CLI jobs from overwriting each other. `load_state_recovering` can no longer mark
+  another live process's job interrupted.
+- **Test process cleanup:** dashboard test helper wraps child processes in an RAII guard that
+  kills/reaps on drop, eliminating leaked `uh dashboard --port 0` processes.
+- **Docs / E2E:** `scripts/uh-e2e-verify.sh` runs five isolated end-to-end suites (`eval`,
+  `project`, `workbench`, `dashboard`, `self`); CI runs it after the release build. Eval docs
+  updated to 26 scenarios / 132 checks. Release tag/release metadata corrected.
+- **Maintenance:** untracked `.harness/` runtime data in the self-improvement copy; removed the
+  over-broad `$HOME` trust entry.
+
 ## v0.26.0 — 2026-12-22 (Self-improve: research mind map, UH's daily pick, strengths)
 
 - **Research mind map:** after each research pass the worker model groups findings and gaps into
