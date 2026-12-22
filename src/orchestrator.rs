@@ -2074,6 +2074,9 @@ fn ensure_dependency_git_exclude(root: &Path) {
         ".pytest_cache/",
         // Rust build output (rewritten by every cargo build/test).
         "/target/",
+        // The Constructor's own task worktrees (committing one leaves a
+        // dangling gitlink that breaks every later git command).
+        "/.harness/worktrees/",
     ] {
         if !text.lines().any(|l| l.trim() == entry) {
             if !text.is_empty() && !text.ends_with('\n') {
