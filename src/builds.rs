@@ -390,7 +390,7 @@ impl ScheduleSpec {
         Ok(())
     }
 
-    fn calendar_xml(&self) -> String {
+    pub fn calendar_xml(&self) -> String {
         let dict = |extra: &str| {
             format!(
                 "\t<dict>\n{extra}\t\t<key>Hour</key>\n\t\t<integer>{}</integer>\n\t\t<key>Minute</key>\n\t\t<integer>{}</integer>\n\t</dict>\n",
@@ -474,7 +474,7 @@ fn spec_from_dicts(dicts: &[Vec<(String, i64)>]) -> Option<ScheduleSpec> {
     })
 }
 
-fn plist_string_after(text: &str, key: &str) -> Option<String> {
+pub fn plist_string_after(text: &str, key: &str) -> Option<String> {
     let i = text.find(&format!("<key>{key}</key>"))?;
     let rest = &text[i..];
     let s = rest.find("<string>")? + "<string>".len();
@@ -773,7 +773,67 @@ pub fn schedule_on(b: &Build) -> Result<String, String> {
     Ok(format!("Scheduled: {} ({})", s.when, s.label))
 }
 
-fn xml_escape(s: &str) -> String {
+/// Copy `plist` into ~/Library/LaunchAgents/<label>.plist and (re)load it.
+pub fn install_launch_agent(plist: &Path, label: &str) -> Result<(), String> {
+    if !valid_label(label) {
+        return Err(format!("launchd label `{label}` looks invalid"));
+    }
+    if !cfg!(target_os = "macos") {
+        return Err("schedules use launchd and need macOS".into());
+    }
+    let dir = launch_agents_dir().ok_or("HOME is not set")?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(format!("{label}.plist"));
+    fs::copy(plist, &target).map_err(|e| format!("copy plist: {e}"))?;
+    let domain = format!("gui/{}", uid());
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("{domain}/{label}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let out = Command::new("launchctl")
+        .args(["bootstrap", &domain])
+        .arg(&target)
+        .output()
+        .map_err(|e| format!("launchctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "launchctl bootstrap failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Unload and remove ~/Library/LaunchAgents/<label>.plist.
+pub fn remove_launch_agent(label: &str) -> Result<(), String> {
+    if !valid_label(label) {
+        return Err("launchd label looks invalid".into());
+    }
+    if cfg!(target_os = "macos") {
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("gui/{}/{label}", uid())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    if let Some(dir) = launch_agents_dir() {
+        let target = dir.join(format!("{label}.plist"));
+        if target.exists() {
+            fs::remove_file(&target).map_err(|e| format!("remove {}: {e}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn launch_agent_state(label: &str) -> (bool, bool) {
+    let installed = launch_agents_dir()
+        .map(|d| d.join(format!("{label}.plist")).exists())
+        .unwrap_or(false);
+    (installed, launchctl_loaded(label))
+}
+
+pub fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -891,7 +951,7 @@ pub fn schedule_off(b: &Build) -> Result<String, String> {
 
 // ------------------------------------------------------------------ runs
 
-fn runs_dir(dest: &Path) -> PathBuf {
+pub fn runs_dir(dest: &Path) -> PathBuf {
     dest.join(".harness").join("runs")
 }
 
@@ -957,7 +1017,7 @@ fn tail(t: &str, max: usize) -> String {
     }
 }
 
-fn run_env_path() -> String {
+pub fn run_env_path() -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Ok(h) = std::env::var("HOME") {
         parts.push(format!("{h}/.local/bin"));

@@ -142,6 +142,7 @@ CORE
   providers [--json]              List built-in provider profiles (Ollama, OpenAI, Anthropic, ...)
   keys|secrets [list|set <provider>|remove <provider>]
   site [list|presets|add|login|tools|call|access|logout|remove]  hosted MCP sites (OAuth sign-in once)
+  self [status|init|research|sync|verify|install|rollback|push|unschedule]  UH researches and improves itself
                                   Store provider API keys per-user (macOS Keychain or 0600 secrets file; grok/claude/chatgpt aliases)
   model [name] [--provider ID] [--reset] [--json]
                                   Show or persist user-level model/provider selection
@@ -6377,6 +6378,96 @@ fn cmd_site(args: &[String]) -> i32 {
     }
 }
 
+const SELF_HELP: &str = "USAGE: uh self <action>\n\nUH researches harnesses and AI tools daily, records gaps and candidates in its Mind (linked by the Attractor), proposes improvements, and builds them on a copy of its own source (~/uh-constructs/uh-self). Installs only after tests + clippy + a release build pass; Roll back restores the previous build.\n\nActions:\n  status [--json]   self copy, verification, install and research state\n  init              create the self copy from the UH repo in the current directory\n  research [--json] one research pass now (what the daily schedule runs)\n  sync              merge the live repo into the self copy\n  verify            tests + clippy + release build on the self copy (background)\n  install           install the verified candidate (then restart UH)\n  rollback          restore the previous build\n  push              push the self copy to GitHub as uh-self/<date>-<sha>\n  unschedule        turn the daily research off (set it on the Self-improve tab)";
+
+fn cmd_self(args: &[String]) -> i32 {
+    let p = match parse_args(args, &[("--help", "-h"), ("--json", "")], &[]) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!("{SELF_HELP}");
+        return 0;
+    }
+    let action = p
+        .positionals
+        .first()
+        .map(|s| s.as_str())
+        .unwrap_or("status");
+    let done = |r: Result<String, String>| -> i32 {
+        match r {
+            Ok(m) => {
+                println!("{m}");
+                0
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        }
+    };
+    use crate::self_improve as si;
+    match action {
+        "status" => {
+            let v = si::status_view();
+            if p.flag("--json") {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else if v["exists"] != true {
+                println!("No self copy yet. Run `uh self init` inside the ultimate-harness repo (or use the Self-improve tab).");
+            } else {
+                let st = &v["state"];
+                println!("Self copy: {} (HEAD {}, {} change(s) ahead of the live repo)", st["self_dir"].as_str().unwrap_or(""), st["head"].as_str().unwrap_or(""), st["ahead"]);
+                println!("Verify: {}", st["verify"]["status"].as_str().unwrap_or("not run"));
+                println!("Daily research: {}", v["schedule"]["when"].as_str().unwrap_or("off"));
+                println!("Last research: {}", st["last_research"].as_str().unwrap_or("never"));
+            }
+            0
+        }
+        "init" => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let Some(home) = std::env::var_os("HOME") else {
+                return done(Err("HOME is not set".into()));
+            };
+            let self_dir = std::path::PathBuf::from(home).join("uh-constructs").join(si::SELF_NAME);
+            done(si::init(&cwd, &cwd, &self_dir).map(|s| format!("Self copy ready at {}", s.self_dir)))
+        }
+        "research" => match si::research() {
+            Ok(r) => {
+                if p.flag("--json") {
+                    println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+                } else {
+                    println!(
+                        "Research {}: {} finding(s), {} hosted MCP server(s), {} gap(s), {} proposal(s); mind +{} candidate(s), +{} link(s){}",
+                        r.run_id,
+                        r.findings.len(),
+                        r.hosted_mcp.len(),
+                        r.gaps.len(),
+                        r.proposals.len(),
+                        r.candidates_added,
+                        r.edges_added,
+                        if r.errors.is_empty() { String::new() } else { format!("; {} error(s): {}", r.errors.len(), r.errors.join(" | ")) }
+                    );
+                    for (i, pr) in r.proposals.iter().enumerate() {
+                        println!("  {}. {} [{} value, {} effort]", i + 1, pr.title, pr.value, pr.effort);
+                    }
+                }
+                0
+            }
+            Err(e) => done(Err(e)),
+        },
+        "sync" => done(si::sync()),
+        "verify" => done(si::verify().map(|id| format!("Verification started ({id}); watch it on the Self-improve tab or run `uh self status`."))),
+        "install" => done(si::install()),
+        "rollback" => done(si::rollback()),
+        "push" => done(si::push_to_github()),
+        "unschedule" => done(si::unschedule()),
+        other => done(Err(format!("unknown self action `{other}`; see `uh self --help`"))),
+    }
+}
+
 fn cmd_keys(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -8195,6 +8286,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "models" => cmd_models(rest),
         "keys" | "key" | "auth" | "secrets" | "secret" => cmd_keys(rest),
         "site" | "sites" | "connect" => cmd_site(rest),
+        "self" | "self-improve" => cmd_self(rest),
         "hierarchy" | "team" => cmd_hierarchy(rest),
         "eval" => crate::eval::run_cli(rest),
         "memory" => cmd_memory(rest),

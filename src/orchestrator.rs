@@ -480,6 +480,17 @@ struct Completion {
     text: String,
 }
 
+/// One director-model call (system + user) returning the reply text.
+pub fn director_complete(
+    root: &Path,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let route = resolve_route(root, Some("director"), &[])?;
+    simple_complete(&route, system, &[], user, max_tokens).map(|c| c.text)
+}
+
 fn simple_complete(
     route: &Route,
     system: &str,
@@ -3405,6 +3416,43 @@ fn run_constructor_job(
                             // Contract: a code task that says the program calls
                             // `uh site call <site> <tool>` must contain that call
                             // (not a dry-run stub or a raw endpoint env var).
+                            // Self-improvement may never touch UH's safety files.
+                            let protected_hit = if crate::self_improve::is_self_dir(&dest) {
+                                crate::self_improve::protected_changes(&changed)
+                            } else {
+                                Vec::new()
+                            };
+                            if !protected_hit.is_empty() {
+                                let msg = format!(
+                                    "This self-improvement changed protected UH files ({}). Those files (sandbox, credentials, site tokens, risk/run policy, self-improve and builds code) are off-limits to UH's own agents. Make the change without touching them.",
+                                    protected_hit.join(", ")
+                                );
+                                log_job(
+                                    &state,
+                                    format!(
+                                        "Protected files check failed ({} attempt {attempts}): {msg}",
+                                        task.title
+                                    ),
+                                );
+                                if !ct.worktree.is_empty() && wt_path.is_dir() {
+                                    let _ = tasks::git(
+                                        &dest,
+                                        &["worktree", "remove", "--force", &ct.worktree],
+                                    );
+                                    let _ = tasks::git(&dest, &["worktree", "prune"]);
+                                }
+                                if !ct.branch.is_empty() {
+                                    let _ = tasks::git(&dest, &["branch", "-D", &ct.branch]);
+                                }
+                                final_status = "failed".to_string();
+                                final_note = format!("protected files check failed: {msg}");
+                                if attempts >= max_attempts {
+                                    failed += 1;
+                                    break;
+                                }
+                                last_feedback = Some(format!("Attempt {attempts}: {msg}"));
+                                continue;
+                            }
                             let missing_calls = if kind == "code" {
                                 missing_site_calls(
                                     &wt_path,
