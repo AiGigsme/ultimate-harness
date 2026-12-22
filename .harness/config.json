@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "provider": "",
+  "model": "",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "max_steps": 16,
+  "approval": "ask",
+  "max_context_chars": 60000,
+  "context_tokens": 0,
+  "max_output_tokens": 4096,
+  "max_retries": 2,
+  "stream": false,
+  "prices": {},
+  "sandbox": {
+    "mode": "auto",
+    "network": false,
+    "build_network": true,
+    "build_loopback": true,
+    "writable": [
+      "."
+    ],
+    "image": "ubuntu:24.04"
+  },
+  "forced_final": true,
+  "temperature": 0.2,
+  "timeout_secs": 180,
+  "retention_days": 30,
+  "roles": {},
+  "auto_learn": true,
+  "mind": {
+    "enabled": true,
+    "inject": true,
+    "inject_max_chars": 2500,
+    "gap_capture": true,
+    "scout": {
+      "enabled": false,
+      "explore_ratio": 0.2,
+      "explore_min_stars": 25,
+      "license_allow": [
+        "MIT",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause"
+      ],
+      "sources": [
+        "github",
+        "crates",
+        "npm",
+        "hn"
+      ],
+      "searxng_url": "",
+      "max_targets": 5,
+      "per_target_candidates": 3,
+      "max_fetches": 60,
+      "max_model_calls": 25,
+      "max_minutes": 15,
+      "max_tokens": 4096,
+      "cooldown_days": 3,
+      "max_bytes": 1000000,
+      "timeout_secs": 20,
+      "min_delay_ms": 1000
+    },
+    "attractor": {
+      "enabled": false,
+      "threshold": 3.0,
+      "half_life_days": 14.0,
+      "proposed_edge_weight": 0.5,
+      "demote_ratio": 0.7,
+      "decay_days": 30,
+      "max_proposals": 50,
+      "max_model_calls": 20,
+      "max_degree": 12
+    },
+    "promotion": {
+      "auto_promote": false,
+      "probation_sessions": 10
+    }
+  },
+  "constructor": {
+    "require_tests": true,
+    "worker_max_steps": 30,
+    "install_scripts": false
+  },
+  "bench": {
+    "enabled": true,
+    "roots": [],
+    "auto_repair": false,
+    "max_repairs": 2,
+    "suggest": true
+  },
+  "adopted": {
+    "disabled": [],
+    "allow_unsandboxed": false
+  },
+  "lifecycle": {
+    "probation_sessions": 10,
+    "min_calls": 5,
+    "adopt_success": 0.8,
+    "retire_success": 0.5,
+    "max_days": 30,
+    "max_recurrences": 1
+  }
+}

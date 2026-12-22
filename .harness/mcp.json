@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ultimate-harness": {
+      "args": [
+        "mcp",
+        "--workspace",
+        "."
+      ],
+      "command": "uh"
+    }
+  }
+}
