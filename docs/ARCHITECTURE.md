@@ -1464,5 +1464,5 @@ Surfaces and wiring:
   pack/post-merge sync, dashboard `/api/codemap*` and SpannerCG preset; offline
   eval adds `codemap-lite-store-and-tools` (27 scenarios / 143 checks); E2E adds
   the `codemap` suite (six isolated suites); live SCIP on UH's repo reports 100%
-  verified edge share (17,591 verified refs, 17,831 total refs; 240 structural
+  verified edge share (17,590 verified refs, 17,830 total refs; 240 structural
   `contains` excluded), and `callers run_site_tool` lists the agent dispatch path.

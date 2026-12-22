@@ -240,7 +240,7 @@ requirement does not fit a local-first stack).
 - E2E: `scripts/uh-e2e-verify.sh codemap` (six isolated suites total).
 - Live SCIP check on UH's own repo: `rust-analyzer scip` indexed all 56 Rust
   files; `uh codemap status` reported **100% verified share** for Rust
-  (17,591 verified refs out of 17,831 total refs; the remaining 240 are
+  (17,590 verified refs out of 17,830 total refs; the remaining 240 are
   structural `contains` edges excluded from the denominator). `uh codemap
   callers run_site_tool` lists the agent dispatch path (`run_mcp_tool` →
   `run_tool_call`).
