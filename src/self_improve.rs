@@ -626,6 +626,20 @@ pub struct ResearchReport {
     #[serde(default)]
     pub attractor: Value,
     pub errors: Vec<String>,
+    /// What each web-grounded research model said (Perplexity, Grok).
+    #[serde(default)]
+    pub briefs: Vec<Brief>,
+    /// Sources that ran this pass.
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Brief {
+    pub source: String,
+    pub model: String,
+    pub text: String,
+    pub citations: Vec<String>,
 }
 
 pub const TOPICS: &[&str] = &[
@@ -741,6 +755,222 @@ pub fn parse_mcp_registry(v: &Value) -> Vec<HostedMcp> {
     out
 }
 
+const ASK_PROMPT: &str = "List the most notable NEW or fast-rising (last 30 days) open-source agent harnesses, coding agents, agent frameworks, MCP servers and AI developer tools, plus capabilities that top harnesses (Claude Code, Codex, OpenCode, Aider, Cursor, OpenHands, Goose and similar) recently added. \
+The reader builds a local Rust agent harness (planner + worker models in git worktrees, sandboxed test runs, MCP sites with OAuth, a knowledge graph of gaps and tools). \
+First write 3-6 short bullet points of what changed and why it matters. Then output a JSON array (only once, at the end) of up to 10 items: [{\"name\":\"...\",\"url\":\"https://... (the project's own page or repo)\",\"why\":\"one sentence\"}]. Only include items you found in your search results.";
+
+/// URLs cited by a grounded answer, normalized for comparison.
+fn norm_url(u: &str) -> String {
+    u.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn first_json_array(text: &str) -> Option<Value> {
+    let start = text
+        .rfind("\n[")
+        .map(|i| i + 1)
+        .or_else(|| text.find('['))?;
+    let end = text.rfind(']')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str(&text[start..=end]).ok()
+}
+
+/// Turn a grounded answer into findings. An item counts only if its URL is
+/// one the service cited (or on the same site as one), so invented links
+/// are dropped; cited pages are kept as findings too.
+pub fn grounded_findings(source: &str, text: &str, citations: &[(String, String)]) -> Vec<Finding> {
+    let cited: Vec<String> = citations.iter().map(|(u, _)| norm_url(u)).collect();
+    let host = |u: &str| -> String {
+        u.split("://")
+            .nth(1)
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let same_repo = |u: &str| -> bool {
+        let n = norm_url(u);
+        cited.iter().any(|c| {
+            c == &n
+                || (host(c) == host(&n)
+                    && (host(&n) != "github.com"
+                        || c.split('/').take(5).collect::<Vec<_>>()
+                            == n.split('/').take(5).collect::<Vec<_>>()))
+        })
+    };
+    let mut out: Vec<Finding> = Vec::new();
+    if let Some(arr) = first_json_array(text).and_then(|v| v.as_array().cloned()) {
+        for it in arr.iter().take(12) {
+            let (Some(name), Some(url)) = (it["name"].as_str(), it["url"].as_str()) else {
+                continue;
+            };
+            if !url.starts_with("https://") || !same_repo(url) {
+                continue;
+            }
+            out.push(Finding {
+                name: truncate_chars(name, 100),
+                url: url.to_string(),
+                description: truncate_chars(it["why"].as_str().unwrap_or(""), 300),
+                stars: 0,
+                source: source.into(),
+                topic: "web research".into(),
+            });
+        }
+    }
+    for (u, title) in citations.iter().take(15) {
+        if u.starts_with("https://") && !out.iter().any(|f| norm_url(&f.url) == norm_url(u)) {
+            out.push(Finding {
+                name: if title.trim().is_empty() {
+                    u.clone()
+                } else {
+                    truncate_chars(title, 100)
+                },
+                url: u.clone(),
+                description: String::new(),
+                stars: 0,
+                source: source.into(),
+                topic: "cited".into(),
+            });
+        }
+    }
+    out
+}
+
+fn post_json(url: &str, key: &str, body: &Value) -> Result<Value, String> {
+    let r = http::request(
+        "POST",
+        url,
+        &[
+            ("Authorization".into(), format!("Bearer {key}")),
+            ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json".into()),
+        ],
+        Some(&body.to_string()),
+        Duration::from_secs(180),
+    )?;
+    if r.status >= 400 {
+        return Err(format!(
+            "{url}: HTTP {} {}",
+            r.status,
+            truncate_chars(r.body.trim(), 300)
+        ));
+    }
+    serde_json::from_str(&r.body).map_err(|e| format!("{url}: bad JSON ({e})"))
+}
+
+/// Perplexity Sonar: web-grounded answer + `citations` / `search_results`.
+pub fn parse_perplexity(v: &Value) -> (String, Vec<(String, String)>) {
+    let text = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let mut cites: Vec<(String, String)> = v["search_results"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| {
+                    Some((
+                        r["url"].as_str()?.to_string(),
+                        r["title"].as_str().unwrap_or("").to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for c in v["citations"].as_array().cloned().unwrap_or_default() {
+        if let Some(u) = c.as_str() {
+            if !cites.iter().any(|(x, _)| x == u) {
+                cites.push((u.to_string(), String::new()));
+            }
+        }
+    }
+    (text, cites)
+}
+
+/// xAI Responses API with web_search + x_search: text and url_citation
+/// annotations.
+pub fn parse_xai_responses(v: &Value) -> (String, Vec<(String, String)>) {
+    let mut text = String::new();
+    let mut cites: Vec<(String, String)> = Vec::new();
+    for item in v["output"].as_array().cloned().unwrap_or_default() {
+        for c in item["content"].as_array().cloned().unwrap_or_default() {
+            if let Some(t) = c["text"].as_str() {
+                text.push_str(t);
+            }
+            for a in c["annotations"].as_array().cloned().unwrap_or_default() {
+                if let Some(u) = a["url"].as_str() {
+                    if !cites.iter().any(|(x, _)| x == u) {
+                        cites.push((u.to_string(), a["title"].as_str().unwrap_or("").to_string()));
+                    }
+                }
+            }
+        }
+    }
+    for c in v["citations"].as_array().cloned().unwrap_or_default() {
+        if let Some(u) = c.as_str() {
+            if !cites.iter().any(|(x, _)| x == u) {
+                cites.push((u.to_string(), String::new()));
+            }
+        }
+    }
+    (text, cites)
+}
+
+/// Ask the web-grounded research models whose keys are set.
+fn ask_research_models(st: &SelfState, report: &mut ResearchReport) {
+    let add = |report: &mut ResearchReport,
+               source: &str,
+               model: &str,
+               res: Result<(String, Vec<(String, String)>), String>| {
+        match res {
+            Ok((text, cites)) => {
+                report.sources.push(source.into());
+                report
+                    .findings
+                    .extend(grounded_findings(source, &text, &cites));
+                let prose = text.split("\n[").next().unwrap_or(&text).trim().to_string();
+                report.briefs.push(Brief {
+                    source: source.into(),
+                    model: model.into(),
+                    text: truncate_chars(&prose, 2500),
+                    citations: cites.iter().map(|(u, _)| u.clone()).take(12).collect(),
+                });
+            }
+            Err(e) => report.errors.push(format!("{source}: {e}")),
+        }
+    };
+    if let Some(key) = crate::credentials::env_or_stored("PERPLEXITY_API_KEY") {
+        let model = "sonar-pro";
+        let res = post_json(
+            "https://api.perplexity.ai/chat/completions",
+            &key,
+            &json!({"model": model, "messages": [{"role": "user", "content": ASK_PROMPT}],
+                    "search_recency_filter": "month"}),
+        )
+        .map(|v| parse_perplexity(&v));
+        add(report, "perplexity", model, res);
+    }
+    if let Some(key) = crate::credentials::env_or_stored("XAI_API_KEY") {
+        // The director's Grok model when it is xAI, else a fast default.
+        let model =
+            crate::orchestrator::resolve_route(Path::new(&st.config_root), Some("director"), &[])
+                .ok()
+                .filter(|r| r.info.base_url.contains("x.ai"))
+                .map(|r| r.info.model)
+                .unwrap_or_else(|| "grok-4-1-fast-reasoning".to_string());
+        let res = post_json(
+            "https://api.x.ai/v1/responses",
+            &key,
+            &json!({"model": model, "input": [{"role": "user", "content": ASK_PROMPT}],
+                    "tools": [{"type": "web_search"}, {"type": "x_search"}]}),
+        )
+        .map(|v| parse_xai_responses(&v));
+        add(report, "grok", &model, res);
+    }
+}
+
 fn days_ago(n: u64) -> String {
     let secs = unix_secs().saturating_sub(n * 86_400);
     let days = secs / 86_400;
@@ -785,6 +1015,11 @@ fn gather(report: &mut ResearchReport) {
         Ok(v) => report.hosted_mcp = parse_mcp_registry(&v),
         Err(e) => report.errors.push(e),
     }
+    report.sources.extend([
+        "github".to_string(),
+        "hn".to_string(),
+        "mcp-registry".to_string(),
+    ]);
     let mut seen = std::collections::HashSet::new();
     report.findings.retain(|f| seen.insert(f.url.clone()));
 }
@@ -849,7 +1084,14 @@ fn think(st: &SelfState, report: &mut ResearchReport) {
     let mut list = String::new();
     let mut top = report.findings.clone();
     top.sort_by_key(|f| std::cmp::Reverse(f.stars));
-    for f in top.iter().take(45) {
+    // Grounded web-research picks first (no stars), then the rest by stars.
+    top.sort_by_key(|f| {
+        (
+            f.source == "github" || f.source == "hn",
+            std::cmp::Reverse(f.stars),
+        )
+    });
+    for f in top.iter().take(55) {
         list.push_str(&format!(
             "- [{}] {} ({}★) {} — {}\n",
             f.source,
@@ -859,10 +1101,19 @@ fn think(st: &SelfState, report: &mut ResearchReport) {
             mind::untrusted_inline(&f.description, 200)
         ));
     }
+    let mut briefs = String::new();
+    for b in &report.briefs {
+        briefs.push_str(&format!(
+            "\n[{} says, untrusted]\n{}\n",
+            b.source,
+            mind::untrusted_inline(&b.text, 1500)
+        ));
+    }
     let user = format!(
-        "UH today:\n{}\n\nFindings (untrusted):\n{}\nReturn the JSON now.",
+        "UH today:\n{}\n\nFindings (untrusted):\n{}{}\nReturn the JSON now.",
         inventory(Path::new(&st.self_dir)),
-        list
+        list,
+        briefs
     );
     match crate::orchestrator::director_complete(
         Path::new(&st.config_root),
@@ -1035,6 +1286,7 @@ pub fn research() -> Result<ResearchReport, String> {
                 .push(format!("sync with the live UH failed: {e}"));
         }
         gather(&mut report);
+        ask_research_models(&st, &mut report);
         think(&st, &mut report);
         let self_dir = PathBuf::from(&st.self_dir);
         record_in_mind(&home().join("mind"), &self_dir, &mut report);
@@ -1212,6 +1464,23 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].url, "https://one.x/mcp");
         assert_eq!(days_ago(0).len(), 10);
+    }
+
+    #[test]
+    fn grounded_research_keeps_only_cited_links() {
+        let pplx = json!({"choices":[{"message":{"content":"- Agents got faster\n\n[{\"name\":\"Real\",\"url\":\"https://github.com/acme/real\",\"why\":\"cited\"},{\"name\":\"Made up\",\"url\":\"https://github.com/nobody/fake\",\"why\":\"not cited\"}]"}}],
+            "search_results":[{"title":"acme/real","url":"https://github.com/acme/real/blob/main/README.md"}],
+            "citations":["https://news.example.com/post"]});
+        let (text, cites) = parse_perplexity(&pplx);
+        let f = grounded_findings("perplexity", &text, &cites);
+        let names: Vec<&str> = f.iter().map(|x| x.name.as_str()).collect();
+        assert!(names.contains(&"Real"), "{names:?}");
+        assert!(!names.contains(&"Made up"), "{names:?}");
+        assert!(f.iter().any(|x| x.url == "https://news.example.com/post"));
+        let xai = json!({"output":[{"type":"message","content":[{"type":"output_text","text":"New: X","annotations":[{"type":"url_citation","url":"https://x.com/a/status/1","title":"post"}]}]}]});
+        let (t, c) = parse_xai_responses(&xai);
+        assert_eq!(t, "New: X");
+        assert_eq!(c[0].0, "https://x.com/a/status/1");
     }
 
     #[test]
