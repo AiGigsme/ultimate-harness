@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.27.5 — Evaluate proposals
+
+- **Evaluate** button on every proposed improvement (and on UH's pick). The
+  Orchestrator reads the UH source files most related to the proposal and
+  answers: UH has this, does it better, has something similar, or it is new —
+  with the matching feature and file names. Covered proposals ("has"/"better")
+  are added to "Where UH is already strong" and to the Mind as a strong theme;
+  "similar" goes on the mind map as partial. Covered proposals can't be built
+  again by mistake. Failures show on the proposal itself.
+
 ## v0.27.4 — Keychain closed to sandboxed commands
 
 - Sandboxed commands can no longer reach the macOS Keychain service
