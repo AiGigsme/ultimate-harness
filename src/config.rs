@@ -331,6 +331,28 @@ pub struct ModelPrice {
     pub output_per_million: f64,
 }
 
+/// Local Code Map settings (v0.27).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CodemapConfig {
+    /// New projects get their own code map automatically. Off switch for A/B.
+    pub enabled: bool,
+    /// Run installed SCIP indexers for compiler-verified edges when available.
+    pub scip: bool,
+    /// Hard cap for the Constructor task context pack (tokens, rough 4 chars/token).
+    pub max_context_tokens: usize,
+}
+
+impl Default for CodemapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scip: true,
+            max_context_tokens: 3000,
+        }
+    }
+}
+
 /// Constructor (Manager/worker build) settings (v0.14.1).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -420,6 +442,9 @@ pub struct Config {
     /// Adopted tool settings (v0.17); trust-gated.
     #[serde(default)]
     pub adopted: AdoptedConfig,
+    /// Local Code Map (symbols, references, affected tests); trust-gated.
+    #[serde(default)]
+    pub codemap: CodemapConfig,
     /// Lifecycle decision thresholds (v0.17); trust-gated.
     #[serde(default)]
     pub lifecycle: LifecycleConfig,
@@ -459,6 +484,7 @@ impl Default for Config {
             constructor: ConstructorConfig::default(),
             bench: BenchConfig::default(),
             adopted: AdoptedConfig::default(),
+            codemap: CodemapConfig::default(),
             lifecycle: LifecycleConfig::default(),
         }
     }
@@ -535,6 +561,7 @@ impl Config {
         self.adopted.disabled.retain(|s| !s.trim().is_empty());
         self.adopted.disabled.sort();
         self.adopted.disabled.dedup();
+        self.codemap.max_context_tokens = self.codemap.max_context_tokens.clamp(500, 8_000);
         self.lifecycle.probation_sessions = self.lifecycle.probation_sessions.clamp(1, 1000);
         self.lifecycle.min_calls = self.lifecycle.min_calls.clamp(1, 100_000);
         if !self.lifecycle.adopt_success.is_finite() {
@@ -650,6 +677,13 @@ impl Config {
                     .to_string(),
             );
         }
+        let codemap_default = CodemapConfig::default();
+        if cfg.codemap != codemap_default {
+            warnings.push(
+                "Ignoring untrusted project codemap config; using default code map settings."
+                    .to_string(),
+            );
+        }
         let lifecycle_default = LifecycleConfig::default();
         if cfg.lifecycle != lifecycle_default {
             warnings.push(
@@ -678,6 +712,7 @@ impl Config {
         cfg.constructor = constructor_default;
         cfg.bench = bench_default;
         cfg.adopted = adopted_default;
+        cfg.codemap = codemap_default;
         cfg.lifecycle = lifecycle_default;
         if matches!(
             cfg.approval.trim().to_ascii_lowercase().as_str(),

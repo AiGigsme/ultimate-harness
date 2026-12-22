@@ -208,6 +208,7 @@ or output.
 | `uh hierarchy [set --director P[:M] --worker P[:M]\|clear\|--json]` | Two-level model hierarchy: hosted top-level **director** + local **worker** used by `delegate` and `uh campaign` by default |
 | `uh models [--provider ID] [--base-url URL] [--json]` | Test provider connection and list available models (Grok/Claude/ChatGPT/Gemini/Ollama/...); green-dot connection status + model chips in dashboard Controls |
 | `uh eval [--suite core] [--json] [--save] [--list]` | Run deterministic offline policy/behavior scenarios with scripted local model servers (see [`docs/EVALS.md`](docs/EVALS.md)) |
+| `uh codemap index\|sync\|status\|find <q>\|explore <symbol>\|callers <symbol>\|impact <symbol\|file>\|tests <symbol\|file...>\|drop [--json] [--no-scip]` | Local code graph in harness home: symbols, references, callers, blast radius, covering tests; Lite indexer always works, installed SCIP indexers add compiler-verified edges (see [`docs/CODEMAP.md`](docs/CODEMAP.md)) |
 | `uh mcp [--allow-write] [--allow-exec] [--sandbox MODE] [--print-config]` | Serve tools over MCP stdio (read-only by default); `--allow-exec` fails closed without a sandbox unless `--sandbox none` is explicit |
 | `.harness/mcp_servers.json` | **MCP client:** external stdio MCP servers loaded in trusted workspaces; tools exposed to the agent as `mcp_<server>__<tool>` (MCP `initialize`/`tools/list`/`tools/call`) |
 | `uh learn [latest\|SESSION] [--json]` | Distill a session into `.harness/skills/learned-<id>.md` + a deduplicated memory fact (also automatic on finish with `auto_learn`) |
@@ -223,7 +224,7 @@ or output.
 | `uh trust [--revoke] [--list]` | One consent boundary: trust workspace → `developer` profile (unlocks project config/hooks/plays/tools/roles + sandboxed auto edits); `--revoke` returns to `locked` |
 | `uh profile [plan\|developer\|locked] [--json]` | Show/set the per-workspace autonomy profile and effective capabilities (`auto-edits`, build network, run_command network) |
 | `uh status [--json]` | Effective profile/trust/approval/auto-edits, provider/model/endpoint provenance, context window, sandbox policy, stack, counts, latest session |
-| `uh doctor [--json]` | Audit config, git/curl, detection, provider/endpoint reachability and model choice, sandbox backend/policy, trust, memory, plays, hooks |
+| `uh doctor [--json]` | Audit config, git/curl, detection, provider/endpoint reachability and model choice, sandbox backend/policy, trust, memory, plays, hooks, Code Map coverage |
 | `uh trace [session\|latest] [--limit N] [--json]` | List sessions or inspect a session event trace |
 | `uh tasks [list\|show\|add\|set\|merge] [--json]` | Durable campaign board (`.harness/tasks.jsonl`) and worktree merge gate |
 | `uh memory edit <id> <text>` / `forget <id>` | Edit or remove a saved project fact |
@@ -402,7 +403,8 @@ uh mcp --print-config
 ```
 
 Default tools (read-only): `project_map`, `list_files`, `read_file`, `search_files`, `git_status`,
-`git_diff`, `recall`, `load_skill`, `mind_query`. The default context is side-effect-free: in
+`git_diff`, `recall`, `load_skill`, `mind_query`, and the Code Map queries `code_find`,
+`code_explore`, `code_callers`, `code_impact`, `code_tests`. The default context is side-effect-free: in
 particular, `project_map` returns the map without saving `.harness/UNDERSTANDING.md` or state, and
 default MCP runs never write the Mind graph.
 
@@ -1074,18 +1076,63 @@ merge. UH's own agents may never change its safety files (`src/sandbox.rs`, `src
 `src/sites.rs`, `src/bench/risk.rs`, `src/bench/run.rs`, `src/self_improve.rs`, `src/builds.rs`).
 The DESIGN.md summary in `uh understand` (v0.24.0) was UH's first self-built improvement.
 
+## Code Map — local, sovereign code graph (v0.27.0)
+
+UH indexes each project into a local code graph of symbols, references, callers,
+blast radius, and covering tests and serves it to agents, Constructor workers,
+the Orchestrator, the dashboard, and MCP clients. It builds on the graph shape
+proven by SpannerCG but stays local-first: **no new crates** (the SCIP Protobuf
+is decoded by a hand-written reader), **no cloud dependency**, and **no source
+text copied into the store**.
+
+- **Two indexers:** Lite always works for Rust, Python, TypeScript/JavaScript,
+  and Go (unverified edges, fast). Installed SCIP indexers (`rust-analyzer scip`,
+  `scip-python`, `scip-typescript`, `scip-go`) add compiler-verified edges and
+  replace Lite guesses; `uh codemap status` shows the verified share. UH's own
+  Rust repo verified **100%** of edge refs with `rust-analyzer scip` (the
+  remaining structural `contains` edges are excluded from the denominator).
+- **Store:** `~/.ultimate-harness/codemap/<repo-id>/` with `meta.json`,
+  `files.jsonl`, `symbols.jsonl`, `refs.jsonl` — never in the project; source
+  snippets are read from the repo at query time.
+- **Queries everywhere:** `uh codemap find|explore|callers|impact|tests`; agent
+  tools `code_find`, `code_explore`, `code_callers`, `code_impact`, `code_tests`
+  (read-only, available in sandboxed workers because queries run in UH's
+  process); the same five tools over `uh mcp` for Claude Code/Codex.
+- **Constructor:** each task brief gets a bounded context pack (symbols,
+  signatures, one-hop callers, covering tests; default 3000 tokens) and the map
+  syncs after every merge. Per-task verification runs only the affected tests
+  selected by `code_tests`; manifest/build-file changes, new files, unknown
+  files, or missing tests fall back to the full suite, and the final task/merge
+  gate always runs the full verify chain.
+- **Surfaces:** dashboard Overview **Code Map** card + Rebuild (`GET /api/codemap`,
+  `POST /api/codemap/rebuild`), Builds cards show map status, PC Mind Map project
+  nodes show map stats, Orchestrator plans show a **blast radius** estimate per
+  task, and self-improve indexes the self copy at init/sync/research, downgrades
+  `small effort` proposals with ≥20 dependents, and syncs before building.
+- **Onboarding and off switch:** every project gets a map automatically on first
+  Code Map use, Constructor brief, merge, or dashboard read. `codemap.enabled=false`
+  in trusted `.harness/config.json` hides the tools and disables automatic
+  context/syncs for that workspace; `codemap.scip` and `codemap.max_context_tokens`
+  are configurable. `HARNESS_CODEMAP_NO_SCIP=1` forces Lite.
+- **Optional SpannerCG bridge:** when a team runs a SpannerCG index, add the
+  Connections preset (or edit `.harness/mcp_servers.json`) for
+  `spannercg serve --mcp` and `spannercg_explore` appears next to UH's tools.
+- Full guide, storage/queries, Phase 0 baseline, A/B protocol, and bridge
+  instructions: [`docs/CODEMAP.md`](docs/CODEMAP.md).
+
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **26 scenarios / 132 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **27 scenarios / 143 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
 `compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
 `scout-gap-to-candidate`, `scout-thinking-model`, `scout-injection`,
 `scout-dry-run-and-network-policy`, `attractor-pull-and-proposal`,
 `attractor-edges-propose-decay-reject`, `attractor-promote-handoff`, `bench-run-and-expect`,
 `bench-repair-guard`, `bench-pack-hostile`, `promote-goal-fenced`, `lifecycle-start-guards`,
-`lifecycle-adopt`, `lifecycle-retire-restores-demand`, `adopted-sandbox-and-tamper`. `--json` emits a stable report
+`lifecycle-adopt`, `lifecycle-retire-restores-demand`, `adopted-sandbox-and-tamper`,
+`codemap-lite-store-and-tools`. `--json` emits a stable report
 (version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
@@ -1199,7 +1246,8 @@ containment, destructive-command blocks, read-before-edit base hashes, and read-
   "timeout_secs": 180,
   "retention_days": 30,
   "roles": {},
-  "mind": { "enabled": true, "inject": true, "inject_max_chars": 2500, "gap_capture": true }
+  "mind": { "enabled": true, "inject": true, "inject_max_chars": 2500, "gap_capture": true },
+  "codemap": { "enabled": true, "scip": true, "max_context_tokens": 3000 }
 }
 ```
 
@@ -1208,7 +1256,10 @@ Scout configuration lives under `"mind": {"scout": {...}}` and optional `"hierar
 trusted workspace. Constructor configuration lives under
 `"constructor": {"require_tests": true, "worker_max_steps": 30}` (clamp 5..=100; per-start API and
 dashboard overrides available; task 1 may merge `merged_unverified`, then the manager stops
-`needs_tests` before task 2 unless a test command exists). **Customization (v0.3.0):** optional `.harness/prompts/system.md` appends custom system instructions;
+`needs_tests` before task 2 unless a test command exists). The Code Map is configured under
+`"codemap": {"enabled": true, "scip": true, "max_context_tokens": 3000}` (trusted config only;
+`enabled=false` hides `code_*` tools and automatic context/syncs; `max_context_tokens` clamps
+500..=8000; `HARNESS_CODEMAP_NO_SCIP=1` forces Lite). **Customization (v0.3.0):** optional `.harness/prompts/system.md` appends custom system instructions;
 `.harness/tools.json` defines project command tools exposed as `custom_<name>` (`name`, `description`,
 `command` with shell-quoted `{{arg}}` placeholders, optional `input_schema`, `timeout_secs`,
 workspace-relative `cwd`; malformed manifests are rejected before any model call; execution is
@@ -1265,10 +1316,13 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
-- **E2E operation check:** `scripts/uh-e2e-verify.sh` runs five isolated end-to-end suites against
-  the built binary (`eval`, `project`, `workbench`, `dashboard`, `self`); CI runs it after the release build.
-- **Latest release:** [`v0.26.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.26.1)
-  — **Sites, Builds and Self-improve:** sign in once to hosted MCP servers (OAuth 2.1) and call
+- **E2E operation check:** `scripts/uh-e2e-verify.sh` runs six isolated end-to-end suites against
+  the built binary (`eval`, `project`, `workbench`, `dashboard`, `codemap`, `self`); CI runs it after the release build.
+- **Latest release:** [`v0.27.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.27.0)
+  — **Code Map:** local code graph (Lite + SCIP verified edges), `uh codemap` CLI, `code_*` agent &
+  MCP tools, Constructor context packs + post-merge syncs, affected-tests verification with
+  full-suite fallback, Orchestrator blast radius, dashboard/Builds/Mind Map/Self-improve surfaces,
+  and an optional SpannerCG MCP preset. Also: **Sites, Builds and Self-improve:** sign in once to hosted MCP servers (OAuth 2.1) and call
   their tools from agents and built programs; every finished build lands ready to run, schedule,
   update, fix or delete; UH researches harnesses and AI tools daily (GitHub, Hacker News, MCP
   registry, Perplexity, Grok), builds a research mind map, picks its best improvement, and builds,
@@ -1278,8 +1332,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 256 unit + 73 end-to-end CLI + 1 integration + 6 property tests (**336 total**); offline `uh eval` =
-  **26 scenarios / 132 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+- **Tests:** 273 unit + 75 end-to-end CLI + 1 integration + 6 property tests (**355 total**); offline `uh eval` =
+  **27 scenarios / 143 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
@@ -1299,7 +1353,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   **Lifecycle** (frozen sandboxed adopted tools, probation evidence, Adopt/Retire/Extend decisions);
   **Scout** (gap → Candidate +
   Sheet research with license gate, dry-run, schedule --print, status/doctor/dashboard surfaces);
-  self-update and deterministic offline evals.
+  **Code Map** (local code graph with Lite + SCIP verified edges, agent/CLI/MCP queries, Constructor
+  context packs and affected-test verification, Orchestrator blast radius, dashboard/Builds/Mind Map
+  surfaces, optional SpannerCG bridge); self-update and deterministic offline evals.
 - **Honest limits / roadmap:** see [`docs/CAPABILITY_REVIEW.md`](docs/CAPABILITY_REVIEW.md) and
   [`AIB.md`](AIB.md). Still open: external benchmark dataset runs (Terminal-Bench/τ²-bench in their
   containers), full-screen TUI/native editor, parallel Constructor tasks, remote/cloud sandbox

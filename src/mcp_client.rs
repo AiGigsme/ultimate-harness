@@ -15,6 +15,24 @@ use crate::config::HarnessPaths;
 use crate::tools::ToolDefinition;
 use crate::util::truncate_chars;
 
+/// Connections presets for `.harness/mcp_servers.json`.
+#[derive(Clone, Debug, Serialize)]
+pub struct McpPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub command: &'static str,
+    pub args: &'static [&'static str],
+    pub notes: &'static str,
+}
+
+pub const PRESETS: &[McpPreset] = &[McpPreset {
+    id: "spannercg",
+    name: "spannercg",
+    command: "spannercg",
+    args: &["serve", "--mcp"],
+    notes: "Optional SpannerCG bridge: when your team runs a SpannerCG index, adds spannercg_explore next to UH's local Code Map tools",
+}];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,

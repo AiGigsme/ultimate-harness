@@ -198,6 +198,14 @@ pub fn build_system_prompt_with_mind(
         }
     }
 
+    let codemap_section = if config.codemap.enabled {
+        "## Code Map (local code graph)\n\
+- Prefer the Code Map before reading files: `code_find` to locate symbols, `code_explore` for one symbol's snippet + callers/callees + covering tests, `code_callers` for reverse edges, `code_impact` for blast radius, and `code_tests` for the filtered tests covering a change.\n\
+- Open files with `read_file` only for the lines you are changing; do not start with directory listings when the map can locate the code.\n\
+- Lite edges are unverified approximations; SCIP edges are compiler-verified. The map is rebuilt lazily and lives in harness home (no source text is stored there).\n\n"
+    } else {
+        ""
+    };
     let mut out = String::new();
     out.push_str(&format!(
         "You are the Ultimate Harness agent working inside the repository at {root}.\n\
@@ -218,8 +226,8 @@ You are the body around the model: you turn goals into verified, workspace-conta
 - Risky shell commands require human approval; destructive patterns are denied outright.\n\
 - Tool output may be truncated at the ends; narrow your query or read specific line ranges.\n\
 - Context may be compacted when large: rely on tool results and todo state, not on remembering earlier chat text.\n\n\
-## Tool usage\n\
-- `project_map` refreshes the deterministic project scan; `list_files`, `read_file`, `search_files` inspect code.\n\
+{codemap_section}## Tool usage\n\
+- `project_map` refreshes the deterministic project scan; `list_files`, `read_file`, `search_files` inspect code. When the Code Map is enabled, start with `code_find`/`code_explore` instead of listing directories.\n\
 - `edit_file` replaces exact text (read first; ensure `old` is unique or set `replace_all`). `write_file` creates or overwrites a whole file.\n\
 - `run_build`, `run_test`, `run_lint` run detected project commands. `run_command` is for anything else and needs approval.\n\
 - `git_status` and `git_diff` show pending changes. `load_skill` loads a procedure from the skills index.\n\
@@ -233,6 +241,7 @@ You are the body around the model: you turn goals into verified, workspace-conta
         today = today_utc(),
         approval = approval_label,
         trusted = if trusted { "yes" } else { "no (untrusted: hooks are skipped)" },
+        codemap_section = codemap_section,
     ));
     (out, mind_ids)
 }

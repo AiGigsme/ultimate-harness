@@ -54,6 +54,12 @@ pub struct PlanTask {
     /// Worker routing kind: setup, code, analyze, test, docs. Empty = inferred.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// Orchestrator estimate from the local Code Map (dependents of symbols
+    /// named/implied by the task), when a target has a map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemap_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1197,6 +1203,8 @@ fn generate_plan_inner(
             campaign_task_id: String::new(),
             max_steps: t.max_steps.map(|n| n.clamp(5, 100)),
             kind: normalize_task_kind(&t.kind),
+            blast_radius: None,
+            codemap_note: None,
         });
     }
     if tasks_out.is_empty() {
@@ -1209,6 +1217,8 @@ fn generate_plan_inner(
             campaign_task_id: String::new(),
             max_steps: None,
             kind: String::new(),
+            blast_radius: None,
+            codemap_note: None,
         });
     }
     let reuse = accepted_reuse(&raw.use_existing, capabilities);
@@ -1219,7 +1229,7 @@ fn generate_plan_inner(
         .filter(|s| !s.is_empty())
         .take(12)
         .collect();
-    let plan = Plan {
+    let mut plan = Plan {
         id: format!("plan-{}", unix_millis()),
         project_name,
         goal: goal.to_string(),
@@ -1235,7 +1245,37 @@ fn generate_plan_inner(
         reuse,
         verify: clean_verify_steps(raw.verify.clone()),
     };
+    attach_plan_blast_radius(&mut plan, &crate::util::harness_home());
     Ok((plan, route.info))
+}
+
+/// Give Orchestrator plan tasks a Code Map blast-radius estimate when a
+/// selected target already has (or can cheaply build) a map.
+fn attach_plan_blast_radius(plan: &mut Plan, home: &Path) {
+    let dir = plan
+        .targets
+        .iter()
+        .map(PathBuf::from)
+        .chain(plan.reuse.iter().map(|r| PathBuf::from(&r.path)))
+        .find(|p| p.is_dir());
+    let Some(dir) = dir else {
+        return;
+    };
+    let Some(opts) = crate::codemap::options_for_root(&dir) else {
+        return;
+    };
+    let Ok((map, _)) = crate::codemap::load_fresh_at(home, &dir, &opts) else {
+        return;
+    };
+    for t in plan.tasks.iter_mut() {
+        let text = format!("{} {}", t.title, t.description);
+        if let Some((deps, files)) = crate::codemap::query::estimate_blast_radius(&map, &text) {
+            t.blast_radius = Some(deps);
+            t.codemap_note = Some(format!(
+                "Code Map blast radius: {deps} dependent symbol(s) across {files} file(s)"
+            ));
+        }
+    }
 }
 
 pub fn suggested_destination(plan: &Plan) -> String {
@@ -1572,6 +1612,58 @@ fn sanitize_run_part(s: &str) -> String {
     }
 }
 
+/// Best-effort Code Map sync after a Constructor/self-improve merge.
+fn codemap_sync_best_effort(dest: &Path, cfg: &Config) {
+    if !cfg.codemap.enabled || !dest.is_dir() {
+        return;
+    }
+    let scip =
+        cfg.codemap.scip && std::env::var("HARNESS_CODEMAP_NO_SCIP").ok().as_deref() != Some("1");
+    let opts = crate::codemap::CodeMapOptions {
+        scip,
+        max_context_tokens: cfg.codemap.max_context_tokens,
+    };
+    let _ = crate::codemap::sync(dest, &opts);
+}
+
+fn codemap_test_command_filter(home: &Path, dir: &Path, command: &str) -> Option<String> {
+    let lower = command.to_ascii_lowercase();
+    let test_like = lower.contains("cargo test")
+        || lower.contains("pytest")
+        || lower.contains("unittest")
+        || lower.contains("npm test")
+        || lower.contains("jest")
+        || lower.contains("vitest")
+        || lower.contains("go test");
+    if !test_like {
+        return None;
+    }
+    let mut opts = crate::codemap::options_for_root(dir)?;
+    opts.scip = false;
+    let diff = tasks::git(dir, &["diff", "--name-only", "HEAD^", "HEAD"]).ok()?;
+    let changed: Vec<String> = diff
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && *l != ".harness"
+                && !l.starts_with(".harness/")
+                && *l != "HARNESS.md"
+                && *l != "AGENTS.md"
+        })
+        .map(str::to_string)
+        .collect();
+    if changed.is_empty() {
+        return None;
+    }
+    let (map, _) = crate::codemap::load_fresh_at(home, dir, &opts).ok()?;
+    let res = crate::codemap::query::affected_tests(&map, dir, &changed);
+    if res.run_all {
+        return None;
+    }
+    res.command
+}
+
 /// Run the resolved verify chain through the bench runner inside `dir`.
 /// Produces Workbench run `run_id` and a Failed detail naming the failing step
 /// plus the last 30 lines of its output. Network steps are refused.
@@ -1651,12 +1743,18 @@ fn verify_dir_at(
                 approvals.insert(id.clone(), vec![class]);
             }
         }
+        let mut command = step.command.clone();
+        if !enforce_manifest {
+            if let Some(filtered) = codemap_test_command_filter(home, dir, &step.command) {
+                command = filtered;
+            }
+        }
         items.push(crate::bench::BenchItem {
             id,
             title: step.name.clone(),
             why: "Constructor verify chain step".to_string(),
             cwd: dir.to_string_lossy().to_string(),
-            command: step.command.clone(),
+            command,
             risk: step.risk.clone(),
             timeout_secs: 900,
             expect: crate::bench::BenchExpect::default(),
@@ -3203,7 +3301,7 @@ fn run_constructor_job(
                     ),
                 );
             }
-            let brief = format!(
+            let mut brief = format!(
                 "Task: {}\n{}\n\nPlan: {} — {}\nGoal: {}\nStack: {}\nSources:\n{}\nExisting project files: {}\nCompleted tasks so far:\n{}\nManager direction: {}\nFeedback from previous attempt: {}\n\nYou must actually create or edit the required files in this workspace using the write_file/edit_file tools, run relevant checks when possible, and finish with a concise summary of the files changed. Do not only describe a plan.",
                 task.title,
                 task.description,
@@ -3225,6 +3323,24 @@ fn run_constructor_job(
                 },
                 last_feedback.as_deref().unwrap_or("(none)")
             );
+            if dest.is_dir() {
+                codemap_sync_best_effort(&dest, &root_cfg);
+                if let Some(opts) = crate::codemap::options_for_root(&dest) {
+                    let task_text = format!(
+                        "{} {} {} {}",
+                        task.title, task.description, plan.goal, direction
+                    );
+                    if let Ok(pack) = crate::codemap::context_pack(&dest, &task_text, &opts) {
+                        if !pack.trim().is_empty() {
+                            brief = format!(
+                                "{brief}\n\n{pack}\nUse these Code Map symbols and covering tests as your starting point; open source files only for lines you change.",
+                                brief = brief,
+                                pack = pack.trim()
+                            );
+                        }
+                    }
+                }
+            }
             let brief = if crate::self_improve::is_self_dir(&dest) {
                 format!(
                     "{brief}\n\nThis is Ultimate Harness's own source. Do NOT run `cargo fmt` on the whole crate and do not edit these protected files (the change is rejected if you do): {}. Format only the files you change (`rustfmt --edition 2021 <file>`).",
@@ -3703,6 +3819,7 @@ fn run_constructor_job(
                                     }
                                     match tasks::merge_task(&dest, &paths, &ct.id) {
                                         Ok(_) => {
+                                            codemap_sync_best_effort(&dest, &root_cfg);
                                             let base_after = verify_after_merge(
                                                 &harness_home(),
                                                 &dest,
@@ -3826,6 +3943,7 @@ fn run_constructor_job(
                                     );
                                     match tasks::merge_task(&dest, &paths, &ct.id) {
                                         Ok(_) => {
+                                            codemap_sync_best_effort(&dest, &root_cfg);
                                             let base_after = verify_after_merge(
                                                 &harness_home(),
                                                 &dest,
@@ -5470,6 +5588,95 @@ mod constructor_path_tests {
             cmd.contains(".venv/bin/pip install --only-binary=:all: pytest"),
             "{cmd}"
         );
+    }
+
+    #[test]
+    fn plan_tasks_get_codemap_blast_radius_from_selected_target() {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(target.join("src")).unwrap();
+        fs::write(target.join("Cargo.toml"), "[package]\nname=\"p\"\n").unwrap();
+        fs::write(
+            target.join("src/lib.rs"),
+            "pub fn shared(x: i32) -> i32 { x + 1 }\npub fn alpha() -> i32 { shared(1) }\npub fn beta() -> i32 { shared(2) }\npub fn gamma() -> i32 { alpha() + beta() }\n",
+        )
+        .unwrap();
+        let mut plan = Plan {
+            project_name: "blast".into(),
+            goal: "change shared".into(),
+            targets: vec![target.to_string_lossy().to_string()],
+            tasks: vec![PlanTask {
+                id: "p1".into(),
+                title: "Change shared".into(),
+                description: "Update the shared function and its callers".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        attach_plan_blast_radius(&mut plan, home.path());
+        let t = &plan.tasks[0];
+        assert!(t.blast_radius.unwrap_or(0) >= 3, "{t:?}");
+        assert!(
+            t.codemap_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Code Map blast radius"),
+            "{t:?}"
+        );
+    }
+
+    #[test]
+    fn codemap_filtered_verify_command_uses_affected_tests_and_falls_back_on_manifest() {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname=\"p\"\n").unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/add_test.rs"),
+            "#[test]\nfn tests_add() { assert_eq!(p::add(1, 2), 3); }\n",
+        )
+        .unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b + 0 }\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "change add"]);
+        let filtered = codemap_test_command_filter(home.path(), &root, "cargo test");
+        assert!(
+            filtered.as_deref().unwrap_or("").contains("cargo test"),
+            "expected filtered cargo test, got {filtered:?}"
+        );
+        // A manifest change must fall back to the full suite.
+        fs::write(root.join("Cargo.toml"), "[package]\nname=\"q\"\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "manifest"]);
+        assert!(codemap_test_command_filter(home.path(), &root, "cargo test").is_none());
     }
 
     #[test]

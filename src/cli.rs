@@ -158,6 +158,8 @@ MEMORY & SKILLS
   recall [query]                  Search saved facts
   memory list|add|edit|forget|search|compact|sessions
   gap <text...> [--json]          Record a user gap in the persistent user-level Mind graph
+  codemap index|sync|status|find|explore|callers|impact|tests|drop [--json]
+                                  Local code map: symbols, references, callers, impact and affected tests
   mind [stats|lifecycle|list|show|query|gaps|candidates|proposals|confirm|reject|promote|promotion verify|link|archive|sync|compact] [--json]
                                   Inspect/manage the persistent Mind graph (gaps, capabilities, notes, candidates)
   scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json]
@@ -2819,6 +2821,374 @@ fn cmd_gap(args: &[String]) -> i32 {
         Err(e) => {
             ui::err(&e);
             1
+        }
+    }
+}
+
+fn cmd_codemap(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[
+            ("--help", "-h"),
+            ("--json", ""),
+            ("--no-scip", ""),
+            ("--read-only", ""),
+        ],
+        &[
+            ("--workspace", "-C"),
+            ("--limit", ""),
+            ("--hops", ""),
+            ("--depth", ""),
+        ],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh codemap index|sync|status|find <q>|explore <symbol>|callers <symbol>|impact <symbol|file>|tests <symbol|file...>|drop [--json] [--limit N] [--hops N] [--depth N] [--no-scip] [--workspace PATH]\n\nLocal code map stored in ~/.ultimate-harness/codemap/<repo-id>/ (meta/files/symbols/refs JSONL; no source text copied). Lite indexer always works (unverified edges); installed SCIP indexers (rust-analyzer scip, scip-python, scip-typescript, scip-go) replace guesses with compiler-verified edges. Auto-indexes when missing or stale; codemap.enabled=false disables automatic tools/Constructor context."
+        );
+        return 0;
+    }
+    let action = p.positionals.first().map(|s| s.as_str()).unwrap_or("");
+    if action.is_empty() {
+        ui::err("usage: uh codemap <index|sync|status|find|explore|callers|impact|tests|drop>");
+        return 2;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let base_opts = crate::codemap::options_for_status(&root);
+    let opts = crate::codemap::CodeMapOptions {
+        scip: base_opts.scip && !p.flag("--no-scip"),
+        max_context_tokens: base_opts.max_context_tokens,
+    };
+    let json_out = p.flag("--json");
+    let query = p.positionals.get(1).cloned().unwrap_or_default();
+    let rest_queries: Vec<String> = p.positionals.iter().skip(1).cloned().collect();
+    let num = |name: &str, default: usize| -> usize {
+        p.value(name)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default)
+    };
+    let print_val = |v: &Value, human: String| -> i32 {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(v).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            println!("{human}");
+        }
+        0
+    };
+    match action {
+        "index" => match crate::codemap::index_at(&harness_home(), &root, &opts) {
+            Ok(map) => {
+                let v = json!({"ok": true, "indexed": true, "meta": map.meta});
+                let human = format!(
+                    "Code map indexed: {} file(s), {} symbol(s), {} ref(s), {:.0}% verified edges (git {}) — {}",
+                    map.meta.files,
+                    map.meta.symbols,
+                    map.meta.refs,
+                    map.meta.verified_share * 100.0,
+                    map.meta.git_head.chars().take(10).collect::<String>(),
+                    crate::codemap::map_dir_at(&harness_home(), &root).display()
+                );
+                print_val(&v, human)
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        },
+        "sync" => match crate::codemap::sync_at(&harness_home(), &root, &opts) {
+            Ok(r) => {
+                let v = serde_json::to_value(&r).unwrap_or_else(|_| json!({"ok": true}));
+                let human = format!(
+                    "Code map synced: {} file(s) ({} new, {} reindexed, {} removed, {} unchanged), {} symbol(s), {} ref(s), {:.0}% verified",
+                    r.files,
+                    r.added_files.len(),
+                    r.reindexed_files.len(),
+                    r.removed_files.len(),
+                    r.unchanged_files,
+                    r.symbols,
+                    r.refs,
+                    r.verified_share * 100.0
+                );
+                print_val(&v, human)
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        },
+        "status" => {
+            let v = crate::codemap::status_at(&harness_home(), &root);
+            let human = if v["indexed"] == true {
+                format!(
+                    "Code map: {} file(s), {} symbol(s), {} ref(s), {:.0}% verified · indexers {:?} · stale={} · {}",
+                    v["files"],
+                    v["symbols"],
+                    v["refs"],
+                    v["verified_share"].as_f64().unwrap_or(0.0) * 100.0,
+                    v["indexers"],
+                    v["stale"],
+                    v["map_dir"].as_str().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "Code map not indexed yet (enabled={}). Run `uh codemap index`.",
+                    v["enabled"]
+                )
+            };
+            print_val(&v, human)
+        }
+        "drop" => match crate::codemap::drop_map(&root) {
+            Ok(removed) => {
+                let v = json!({"ok": true, "removed": removed});
+                print_val(
+                    &v,
+                    if removed {
+                        "Code map dropped.".into()
+                    } else {
+                        "No code map to drop.".into()
+                    },
+                )
+            }
+            Err(e) => {
+                ui::err(&e);
+                1
+            }
+        },
+        "find" => {
+            if query.is_empty() {
+                ui::err("usage: uh codemap find <name>");
+                return 2;
+            }
+            match crate::codemap::load_fresh_at(&harness_home(), &root, &opts) {
+                Ok((map, warn)) => {
+                    let limit = num("--limit", 10);
+                    let mut v = crate::codemap::query::find(&map, &query, limit);
+                    if !warn.is_empty() {
+                        v["warnings"] = json!(warn);
+                    }
+                    let human = if v["results"]
+                        .as_array()
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true)
+                    {
+                        format!("No symbols matching `{query}`.")
+                    } else {
+                        v["results"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|r| {
+                                format!(
+                                    "- {} [{}] — {}:{}  {}",
+                                    r["name"].as_str().unwrap_or(""),
+                                    r["kind"].as_str().unwrap_or(""),
+                                    r["file"].as_str().unwrap_or(""),
+                                    r["line"],
+                                    r["signature"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    print_val(&v, human)
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "explore" => {
+            if query.is_empty() {
+                ui::err("usage: uh codemap explore <symbol>");
+                return 2;
+            }
+            match crate::codemap::load_fresh_at(&harness_home(), &root, &opts) {
+                Ok((map, warn)) => {
+                    let mut v = crate::codemap::query::explore(&map, &root, &query);
+                    if !warn.is_empty() {
+                        v["warnings"] = json!(warn);
+                    }
+                    let human = if let Some(s) = v.get("symbol").filter(|s| s.is_object()) {
+                        let mut out = format!(
+                            "{} [{}] — {}:{}\n",
+                            s["name"].as_str().unwrap_or(""),
+                            s["kind"].as_str().unwrap_or(""),
+                            s["file"].as_str().unwrap_or(""),
+                            s["line"]
+                        );
+                        if let Some(snip) = v["snippet"].as_str() {
+                            out.push_str(snip);
+                            out.push('\n');
+                        }
+                        out.push_str(&format!(
+                            "Callers: {} · Callees: {} · Blast radius: {}\n",
+                            v["callers"].as_array().map(|a| a.len()).unwrap_or(0),
+                            v["callees"].as_array().map(|a| a.len()).unwrap_or(0),
+                            v["blast_radius"]
+                        ));
+                        if let Some(tc) = v["test_command"].as_str() {
+                            out.push_str(&format!("Tests: {tc}"));
+                        }
+                        out
+                    } else {
+                        v["error"]
+                            .as_str()
+                            .unwrap_or("symbol not found")
+                            .to_string()
+                    };
+                    print_val(&v, human)
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "callers" => {
+            if query.is_empty() {
+                ui::err("usage: uh codemap callers <symbol>");
+                return 2;
+            }
+            match crate::codemap::load_fresh_at(&harness_home(), &root, &opts) {
+                Ok((map, warn)) => {
+                    let hops = num("--hops", 2);
+                    let mut v = crate::codemap::query::callers(&map, &query, hops);
+                    if !warn.is_empty() {
+                        v["warnings"] = json!(warn);
+                    }
+                    let human = if let Some(cs) = v["callers"].as_array() {
+                        if cs.is_empty() {
+                            format!("No callers found for `{query}`.")
+                        } else {
+                            cs.iter()
+                                .map(|c| {
+                                    format!(
+                                        "- hop {}: {} [{}] — {}:{}",
+                                        c["hop"],
+                                        c["symbol"].as_str().unwrap_or(""),
+                                        c["kind"].as_str().unwrap_or(""),
+                                        c["file"].as_str().unwrap_or(""),
+                                        c["line"]
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        }
+                    } else {
+                        "No callers.".into()
+                    };
+                    print_val(&v, human)
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "impact" => {
+            if query.is_empty() {
+                ui::err("usage: uh codemap impact <symbol|file>");
+                return 2;
+            }
+            match crate::codemap::load_fresh_at(&harness_home(), &root, &opts) {
+                Ok((map, warn)) => {
+                    let depth = num("--depth", 3);
+                    let mut v = crate::codemap::query::impact(&map, &root, &query, depth);
+                    if !warn.is_empty() {
+                        v["warnings"] = json!(warn);
+                    }
+                    let human = format!(
+                        "Blast radius for `{query}`: {} dependent(s){}{}",
+                        v["blast_radius"],
+                        if let Some(cmd) = v["test_command"].as_str() {
+                            format!(" · filtered tests: {cmd}")
+                        } else {
+                            String::new()
+                        },
+                        if v["tests_run_all"] == true {
+                            format!(
+                                " · full suite ({})",
+                                v["test_reason"].as_str().unwrap_or("")
+                            )
+                        } else {
+                            String::new()
+                        }
+                    );
+                    print_val(&v, human)
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "tests" => {
+            if rest_queries.is_empty() {
+                ui::err("usage: uh codemap tests <symbol|file...>");
+                return 2;
+            }
+            match crate::codemap::load_fresh_at(&harness_home(), &root, &opts) {
+                Ok((map, warn)) => {
+                    let mut v = crate::codemap::query::tests_query(&map, &root, &rest_queries);
+                    if !warn.is_empty() {
+                        v["warnings"] = json!(warn);
+                    }
+                    let human = if v["run_all"] == true {
+                        format!(
+                            "Full test suite required: {}",
+                            v["reason"].as_str().unwrap_or("")
+                        )
+                    } else if let Some(cmd) = v["command"].as_str() {
+                        format!(
+                            "Affected tests ({}):\n{}\nCommand: {}",
+                            v["tests"].as_array().map(|a| a.len()).unwrap_or(0),
+                            v["tests"]
+                                .as_array()
+                                .map(|a| a
+                                    .iter()
+                                    .map(|t| format!(
+                                        "- {} — {}:{}",
+                                        t["name"].as_str().unwrap_or(""),
+                                        t["file"].as_str().unwrap_or(""),
+                                        t["line"]
+                                    ))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"))
+                                .unwrap_or_default(),
+                            cmd
+                        )
+                    } else {
+                        v["reason"]
+                            .as_str()
+                            .unwrap_or("no affected tests")
+                            .to_string()
+                    };
+                    print_val(&v, human)
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        other => {
+            ui::err(&format!("unknown codemap subcommand `{other}`"));
+            2
         }
     }
 }
@@ -7297,6 +7667,31 @@ fn cmd_doctor(args: &[String]) -> i32 {
         )),
     }
 
+    let cm = crate::codemap::status_at(&crate::util::harness_home(), &root);
+    let cm_status = if cm["enabled"] == false {
+        "info"
+    } else if cm["indexed"] == true {
+        "pass"
+    } else {
+        "info"
+    };
+    let cm_msg = if cm["enabled"] == false {
+        "code map disabled for this workspace (codemap.enabled=false)".to_string()
+    } else if cm["indexed"] == true {
+        format!(
+            "Code Map: {} file(s), {} symbol(s), {} ref(s), {:.0}% verified edges; indexers {:?}; stale={}",
+            cm["files"],
+            cm["symbols"],
+            cm["refs"],
+            cm["verified_share"].as_f64().unwrap_or(0.0) * 100.0,
+            cm["indexers"],
+            cm["stale"]
+        )
+    } else {
+        "Code Map not indexed yet (auto-indexes on first Code Map query/tool use)".to_string()
+    };
+    checks.push(check_value("codemap", cm_status, &cm_msg));
+
     let selection = provider::load_selection();
     let target_res = resolve_target_for(&cfg, None, None, None, &selection);
     match target_res {
@@ -8365,6 +8760,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "capabilities" | "capability" => cmd_capabilities(rest),
         "completions" => cmd_completions(rest),
         "gap" => cmd_gap(rest),
+        "codemap" | "code-map" => cmd_codemap(rest),
         "mind" => cmd_mind(rest),
         "scout" => cmd_scout(rest),
         "attract" => cmd_attract(rest),

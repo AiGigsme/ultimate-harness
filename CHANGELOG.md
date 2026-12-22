@@ -1,5 +1,58 @@
 # Changelog
 
+## v0.27.0 — 2026-12-22 (Code Map: local code graph, verified edges, agent + Constructor integration)
+
+- **Local Code Map (`src/codemap/`)**: new code graph of symbols, references,
+  callers, blast radius, and covering tests. Store lives in
+  `~/.ultimate-harness/codemap/<repo-id>/` (`meta.json`, `files.jsonl`,
+  `symbols.jsonl`, `refs.jsonl`; atomic writes, owner-only permissions, no
+  source text copied). Stable symbol IDs and delta sync reparse only changed/new
+  files, prune removed/dangling refs, and rebuild structural `contains` edges.
+- **Lite + SCIP indexers**: always-on line-level Lite indexer for Rust, Python,
+  TypeScript/JavaScript, and Go (unverified edges), plus optional SCIP indexers
+  (`rust-analyzer scip`, `scip-python`, `scip-typescript`, `scip-go`) decoded by
+  a hand-written Protobuf reader (no new crates). SCIP verified edges replace
+  Lite guesses and are authoritative for covered files; `uh codemap status`
+  reports per-language indexers and verified share (UH's own Rust repo: 100% of
+  edge refs verified). Rust method/field SCIP descriptors (`impl#[Type]method()`)
+  are parsed so method callers appear; a checked-in `tests/fixtures/codemap/sample.scip`
+  fixture is decoded in tests. `HARNESS_CODEMAP_NO_SCIP=1` / `--no-scip` forces Lite.
+- **CLI, agent tools, and MCP**: `uh codemap index|sync|status|find|explore|
+  callers|impact|tests|drop [--json]`; read-only agent tools `code_find`,
+  `code_explore`, `code_callers`, `code_impact`, `code_tests` (available in
+  sandboxed workers because queries run in UH's process); the same five tools
+  are exposed over `uh mcp` for Claude Code/Codex. System prompt starts agents
+  with `code_find`/`code_explore` instead of directory listings.
+- **Constructor**: per-task worker briefs include a bounded Code Map context
+  pack (signatures, one-hop callers, covering tests; default 3000 tokens);
+  map syncs after every merge. Non-final verification runs only affected tests
+  selected by `code_tests` (cargo/pytest/unittest/npm/go) with full-suite
+  fallback on manifest/build-file changes, new/unknown files, missing tests, or
+  inexpressible commands; the final task/merge gate keeps full verify + manifest
+  checks.
+- **Automatic onboarding + surfaces**: maps build lazily on first use; Builds
+  cards show map status; dashboard Overview has a Code Map card + Rebuild
+  (`GET /api/codemap`, `POST /api/codemap/rebuild`); `/api/mindmap` project nodes
+  show map stats; Orchestrator plans attach a `blast_radius` estimate per task;
+  self-improve indexes the self copy at init/sync/research, annotates proposals
+  with blast radius, and downgrades `small effort` proposals with ≥ 20
+  dependents. `uh doctor` and `uh capabilities` report Code Map status.
+- **Optional SpannerCG bridge**: Connections preset (and
+  `POST /api/mcp/add-preset`) registers `spannercg serve --mcp` in
+  `.harness/mcp_servers.json` so `spannercg_explore` appears beside UH's tools;
+  documented in `docs/CODEMAP.md`.
+- **Config / off switch**: trusted `CodemapConfig` (`codemap.enabled` default
+  true, `codemap.scip` default true, `codemap.max_context_tokens` clamp
+  500–8000); `codemap.enabled=false` hides `code_*` tools and disables automatic
+  context/syncs. Untrusted project config is ignored/reset by the trust policy.
+- **Docs / evidence**: new `docs/CODEMAP.md` (store, queries, onboarding, Phase 0
+  baseline, A/B protocol, SpannerCG bridge); `docs/EVALS.md` adds the Phase 0
+  baseline table and `codemap-lite-store-and-tools` scenario (27 scenarios /
+  143 checks); `docs/ARCHITECTURE.md` section 34; E2E suite adds `codemap`
+  (six isolated suites). CLI/integration tests cover queries, delta sync, agent
+  `code_find` → edit without directory listing, Constructor context pack +
+  post-merge sync, dashboard APIs, and the SpannerCG preset.
+
 ## v0.26.1 — 2026-12-22 (Security hardening, state safety, release hygiene)
 
 - **Run metadata race fixed:** `spawn_run` writes run JSON atomically via `write_atomic`, and the

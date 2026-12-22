@@ -94,6 +94,7 @@ impl TestEnv {
             .current_dir(&self.root)
             .env("HARNESS_HOME", &self.home)
             .env("HARNESS_SECRETS_BACKEND", "file")
+            .env("HARNESS_CODEMAP_NO_SCIP", "1")
             .env("NO_COLOR", "1")
             .env("HARNESS_NO_COLOR", "1");
         c
@@ -657,6 +658,15 @@ fn mcp_stdio_lists_read_tools_and_gates_writes() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"project_map"));
+    for name in [
+        "code_find",
+        "code_explore",
+        "code_callers",
+        "code_impact",
+        "code_tests",
+    ] {
+        assert!(names.contains(&name), "MCP read tools missing {name}");
+    }
     assert!(!names.contains(&"write_file"));
     assert_eq!(lines[2]["result"]["isError"], false);
     assert!(
@@ -1680,9 +1690,9 @@ fn eval_suite_runs_offline_and_saves_report() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("eval JSON");
     assert_eq!(report["ok"], true, "{}", report);
     assert_eq!(report["failed"], 0);
-    assert_eq!(report["total"], 26);
+    assert_eq!(report["total"], 27);
     assert_eq!(report["checks_passed"], report["checks_total"]);
-    assert_eq!(report["checks_total"], 132);
+    assert_eq!(report["checks_total"], 143);
     let scenarios = report["scenarios"].as_array().unwrap();
     let names: Vec<&str> = scenarios
         .iter()
@@ -1715,6 +1725,7 @@ fn eval_suite_runs_offline_and_saves_report() {
         "lifecycle-adopt",
         "lifecycle-retire-restores-demand",
         "adopted-sandbox-and-tamper",
+        "codemap-lite-store-and-tools",
     ] {
         assert!(
             names.contains(&expected),
@@ -8861,4 +8872,318 @@ fn site_rejects_plain_http_to_other_hosts() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v[0]["url"], "https://api.suno.com/mcp");
     assert_eq!(v[0]["status"], "not signed in");
+}
+
+#[test]
+fn codemap_cli_queries_sync_and_agent_tool_visibility() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.write(
+        "src/lib.rs",
+        "/// Add two numbers.\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn run() -> i32 {\n    add(1, 2)\n}\n\n#[test]\nfn tests_add() {\n    assert_eq!(add(1, 2), 3);\n}\n",
+    );
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let out = env.run(&["codemap", "index", "--no-scip", "--json"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let idx: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(idx["indexed"], true);
+    assert!(idx["meta"]["symbols"].as_u64().unwrap() >= 3);
+    assert_eq!(idx["meta"]["indexers"]["rust"], "lite");
+
+    let out = env.run(&["codemap", "find", "add", "--json"]);
+    let found: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        found["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "add" && r["file"] == "src/lib.rs")
+    );
+
+    let out = env.run(&["codemap", "explore", "add", "--json"]);
+    let ex: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ex["symbol"]["name"], "add");
+    assert!(ex["snippet"].as_str().unwrap_or("").contains("pub fn add"));
+    assert!(!ex["callers"].as_array().unwrap().is_empty());
+
+    let out = env.run(&["codemap", "callers", "add", "--hops", "1", "--json"]);
+    let callers: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        callers["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["symbol"] == "run" || c["symbol"] == "tests_add")
+    );
+
+    let out = env.run(&["codemap", "impact", "add", "--depth", "1", "--json"]);
+    let impact: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(impact["blast_radius"].as_u64().unwrap() >= 1);
+    assert!(
+        !impact["tests_run_all"].as_bool().unwrap_or(true),
+        "{impact}"
+    );
+    assert!(
+        impact["test_command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cargo test")
+    );
+
+    let out = env.run(&["codemap", "tests", "src/lib.rs", "--json"]);
+    let tests: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!tests["run_all"].as_bool().unwrap_or(true), "{tests}");
+    assert!(
+        tests["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cargo test")
+    );
+
+    // Touch the file with changed content: sync reindexes it, status is fresh.
+    env.write(
+        "src/lib.rs",
+        "/// Add two numbers.\npub fn add(a: i32, b: i32) -> i32 {\n    a + b + 0\n}\n\npub fn run() -> i32 {\n    add(2, 3)\n}\n",
+    );
+    let out = env.run(&["codemap", "sync", "--no-scip", "--json"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let sync: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        sync["reindexed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "src/lib.rs")
+    );
+
+    // Agent tool exposure: the worker finds a symbol with code_find and edits
+    // it without listing directories or reading whole files.
+    let (base, rx) = scripted_server(vec![
+        tool_call("c1", "code_find", r#"{"query":"add"}"#),
+        tool_call(
+            "c2",
+            "read_file",
+            r#"{"path":"src/lib.rs","start_line":1,"end_line":5}"#,
+        ),
+        tool_call(
+            "c3",
+            "edit_file",
+            r#"{"path":"src/lib.rs","old":"a + b","new":"a + b - 0"}"#,
+        ),
+        final_msg("Edited add via code_find in src/lib.rs."),
+    ]);
+    let out = env.run_env(
+        &["launch", "find add and change it", "--yes", "--quiet"],
+        &[("HARNESS_BASE_URL", &base), ("HARNESS_MODEL", "eval-model")],
+    );
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let v: Value = serde_json::from_str(&req).unwrap_or(Value::Null);
+    let tool_names: Vec<String> = v["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        tool_names.iter().any(|n| n == "code_find"),
+        "{tool_names:?}"
+    );
+    let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let third = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let fourth = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let serialized = format!("{req}\n{second}\n{third}\n{fourth}");
+    assert!(
+        serialized.contains("src/lib.rs") && serialized.contains("add"),
+        "code_find result should reach the model"
+    );
+    // The scripted session never asked for a directory listing.
+    assert!(!serialized.contains("\"list_dir\""), "{serialized}");
+    assert!(serialized.contains("edit_file"), "{serialized}");
+    let edited = std::fs::read_to_string(env.root.join("src/lib.rs")).unwrap();
+    assert!(
+        edited.contains("a + b - 0"),
+        "edit_file via code_find failed: {edited}"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Edited add"));
+
+    // Off switch: codemap.enabled=false removes code_* tools from the model.
+    env.write(
+        ".harness/config.json",
+        r#"{"version":1,"codemap":{"enabled":false}}"#,
+    );
+    let (base2, rx2) = scripted_server(vec![final_msg("plain answer")]);
+    let out = env.run_env(
+        &["launch", "hi", "--yes", "--quiet"],
+        &[
+            ("HARNESS_BASE_URL", &base2),
+            ("HARNESS_MODEL", "eval-model"),
+        ],
+    );
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let req2 = rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    let v2: Value = serde_json::from_str(&req2).unwrap_or(Value::Null);
+    let tool_names2: Vec<String> = v2["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !tool_names2.iter().any(|n| n.starts_with("code_")),
+        "{tool_names2:?}"
+    );
+
+    let out = env.run(&["codemap", "drop", "--json"]);
+    assert!(out.status.success());
+    let out = env.run(&["codemap", "status", "--json"]);
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["indexed"], false);
+}
+
+#[test]
+fn codemap_constructor_brief_gets_context_pack_after_merge() {
+    let env = TestEnv::new();
+    env.rust_fixture();
+    env.run(&["init", "--quiet"]);
+    env.run(&["trust"]);
+    let plan_json = serde_json::json!({
+        "project_name": "codemap-pack-demo",
+        "summary": "Two python tasks using the Code Map pack.",
+        "stack": ["python"],
+        "tasks": [
+            {"title": "Create app.py", "description": "Create app.py with def add(a, b)."},
+            {"title": "Update add", "description": "Update the add function in app.py."}
+        ]
+    })
+    .to_string();
+    let (planner_base, planner_rx) = scripted_server(vec![
+        final_msg(&plan_json),
+        final_msg(r#"{"instruction":"Create app.py."}"#),
+        final_msg(r#"{"instruction":"Update app.py."}"#),
+    ]);
+    let (builder_base, builder_rx) = scripted_server(vec![
+        tool_call(
+            "b1",
+            "write_file",
+            r#"{"path":"app.py","content":"def add(a, b):\n    return a + b\n"}"#,
+        ),
+        final_msg("app.py created"),
+        tool_call(
+            "b2",
+            "write_file",
+            r#"{"path":"extra.py","content":"def helper():\n    return add(1, 2)\n"}"#,
+        ),
+        final_msg("helper added"),
+    ]);
+    let cfg = serde_json::json!({
+        "hierarchy": {
+            "director": {"provider": "custom", "model": "planner-model", "base_url": planner_base},
+            "worker": {"provider": "custom", "model": "builder-model", "base_url": builder_base}
+        }
+    });
+    env.write(
+        ".harness/config.json",
+        &serde_json::to_string_pretty(&cfg).unwrap(),
+    );
+    let (mut child, port, token) = spawn_test_dashboard(&env);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/orchestrator/plan",
+        Some(&token),
+        Some(&serde_json::json!({"goal":"Build a python app with add"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let _ = planner_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let dest = env.root.join("codemap-pack-project");
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/constructor/start",
+        Some(&token),
+        Some(&serde_json::json!({
+            "path": dest.to_string_lossy(), "sandbox": "none", "require_tests": false
+        })),
+    );
+    assert_eq!(status, 200, "{body}");
+    let final_state = wait_constructor_done(port, &token);
+    assert_eq!(
+        final_state["state"]["constructor"]["status"], "done",
+        "{}",
+        final_state["state"]["constructor"]
+    );
+    let mut requests = Vec::new();
+    while let Ok(r) = builder_rx.recv_timeout(Duration::from_millis(300)) {
+        requests.push(r);
+    }
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.contains("Code Map context") && r.contains("add")),
+        "worker brief should include Code Map pack; got {} request(s): {}",
+        requests.len(),
+        requests
+            .iter()
+            .map(|r| r.chars().take(400).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    // Merge synced the destination map into harness home.
+    let maps = env.home.join("codemap");
+    let has_map = fs::read_dir(&maps)
+        .map(|rd| rd.flatten().any(|e| e.path().join("meta.json").is_file()))
+        .unwrap_or(false);
+    assert!(has_map, "codemap store missing at {}", maps.display());
+    let (status, body) = http_request(port, "GET", "/api/codemap", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    let cm: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cm["enabled"], true);
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/codemap/rebuild",
+        Some(&token),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let rebuilt: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rebuilt["ok"], true);
+    assert!(rebuilt["report"]["files"].as_u64().unwrap() >= 1);
+
+    // Optional SpannerCG bridge preset registers its MCP server in the project.
+    let (status, body) = http_request(
+        port,
+        "POST",
+        "/api/mcp/add-preset",
+        Some(&token),
+        Some(&serde_json::json!({"preset":"spannercg"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let added: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(added["ok"], true);
+    assert!(
+        added["raw"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "spannercg" && s["command"] == "spannercg")
+    );
+    let (status, body) = http_request(port, "GET", "/api/mcp", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    let mcp: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        mcp["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "spannercg")
+    );
+    assert!(env.root.join(".harness/mcp_servers.json").is_file());
+
+    let _ = child.kill();
+    let _ = child.wait();
 }

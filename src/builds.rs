@@ -1342,21 +1342,27 @@ pub fn view(b: &Build) -> Value {
     } else {
         Vec::new()
     };
-    let mut summary = if b.summary.trim().is_empty() {
+    let mut brief = if b.summary.trim().is_empty() {
         readme_blurb(&readme)
     } else {
         b.summary.clone()
     };
-    if summary.trim().is_empty() && !git_tasks.is_empty() {
-        summary = format!("Built tasks: {}", git_tasks.join(", "));
+    if brief.trim().is_empty() && !git_tasks.is_empty() {
+        brief = format!("Built tasks: {}", git_tasks.join(", "));
     }
+    let codemap = if exists {
+        crate::codemap::status_at(&crate::util::harness_home(), &dest)
+    } else {
+        json!({"enabled": false, "indexed": false})
+    };
     let empty = exists && git_tasks.is_empty() && b.tasks.is_empty() && readme.is_empty();
     let usable = !b.run_command.is_empty() || runner.is_some() || schedule.is_some();
     json!({
         "id": b.id, "name": b.name, "dest": b.dest, "exists": exists,
         "empty": empty, "usable": usable,
         "is_self": crate::self_improve::is_self_dir(&dest),
-        "summary": summary, "goal": b.goal, "stack": b.stack, "status": b.status,
+        "summary": brief, "goal": b.goal, "stack": b.stack, "status": b.status,
+        "codemap": codemap,
         "created_at": b.created_at, "finished_at": b.finished_at, "tasks": b.tasks,
         "history": b.history, "run_command": b.run_command,
         "runner": runner,

@@ -228,6 +228,7 @@ impl Workspace {
         cmd.args(args)
             .current_dir(&self.root)
             .env("HARNESS_HOME", &self.home)
+            .env("HARNESS_CODEMAP_NO_SCIP", "1")
             .env("NO_COLOR", "1")
             .env("HARNESS_NO_COLOR", "1");
         for var in [
@@ -429,6 +430,11 @@ fn scenarios() -> Vec<ScenarioDef> {
             name: "lifecycle-retire-restores-demand",
             description: "Retire auto-applies, moves snapshot to _retired, restores/bumps gap demand; Extend once then retire on expired window; purge removes snapshot",
             run: scenario_lifecycle_retire_restores_demand,
+        },
+        ScenarioDef {
+            name: "codemap-lite-store-and-tools",
+            description: "Code Map Lite indexes Rust/Python, answers find/callers/impact/tests, delta-syncs, falls back to full tests on manifests, and exposes code_* to agents + MCP",
+            run: scenario_codemap_lite_store_and_tools,
         },
         ScenarioDef {
             name: "adopted-sandbox-and-tamper",
@@ -4777,6 +4783,204 @@ fn scenario_adopted_sandbox_and_tamper(binary: &Path, _ws: &Workspace) -> Vec<Ch
     checks
 }
 
+fn scenario_codemap_lite_store_and_tools(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("codemap", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"eval-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    ws.write(
+        "src/lib.rs",
+        "/// Add two numbers.\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn run() -> i32 {\n    add(1, 2)\n}\n\n#[test]\nfn tests_add() {\n    assert_eq!(add(1, 2), 3);\n}\n",
+    );
+    ws.write(
+        "app.py",
+        "class Greeter:\n    def greet(self, name):\n        return helper(name)\n\ndef helper(name):\n    return 'hi ' + name\n\ndef test_greet():\n    assert Greeter().greet('x')\n",
+    );
+    let _ = ws.run(&["init", "--quiet"], None, &[]);
+    let mut checks = Vec::new();
+
+    let out = eval_run(&ws, &["codemap", "index", "--json"], &[]);
+    let idx: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "codemap index builds lite map in harness home without source copies",
+        out.status.success()
+            && idx["indexed"] == true
+            && idx["meta"]["indexers"]["rust"] == "lite"
+            && idx["meta"]["symbols"].as_u64().unwrap_or(0) >= 5
+            && idx["meta"]["files"].as_u64().unwrap_or(0) >= 2,
+        format!(
+            "out={} idx={}",
+            combined(&out),
+            truncate_chars(&idx.to_string(), 200)
+        ),
+    ));
+    let map_dir = ws.home.join("codemap");
+    let meta_files: Vec<String> = fs::read_dir(&map_dir)
+        .map(|rd| {
+            rd.flatten()
+                .flat_map(|d| fs::read_dir(d.path()).into_iter().flatten())
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    checks.push(check(
+        "map store contains only meta/files/symbols/refs json (no source text)",
+        meta_files.iter().any(|f| f == "meta.json")
+            && meta_files.iter().any(|f| f == "symbols.jsonl")
+            && meta_files.iter().any(|f| f == "refs.jsonl")
+            && meta_files
+                .iter()
+                .all(|f| !f.ends_with(".rs") && !f.ends_with(".py")),
+        format!("files={meta_files:?}"),
+    ));
+
+    let out = eval_run(&ws, &["codemap", "find", "add", "--json"], &[]);
+    let find: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "code find ranks add in src/lib.rs",
+        out.status.success()
+            && find["results"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .any(|r| r["name"] == "add" && r["file"] == "src/lib.rs")
+                })
+                .unwrap_or(false),
+        combined(&out),
+    ));
+
+    let out = eval_run(
+        &ws,
+        &["codemap", "callers", "add", "--hops", "1", "--json"],
+        &[],
+    );
+    let callers: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "code callers lists run/tests_add on inverted edge",
+        out.status.success()
+            && callers["callers"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .any(|c| c["symbol"] == "run" || c["symbol"] == "tests_add")
+                        && a.iter().any(|c| c["verified"] == false)
+                })
+                .unwrap_or(false),
+        combined(&out),
+    ));
+
+    let out = eval_run(
+        &ws,
+        &["codemap", "impact", "add", "--depth", "1", "--json"],
+        &[],
+    );
+    let impact: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "code impact gives blast radius and filtered cargo test selection",
+        out.status.success()
+            && impact["blast_radius"].as_u64().unwrap_or(0) >= 1
+            && impact["tests_run_all"] == false
+            && impact["test_command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("cargo test"),
+        combined(&out),
+    ));
+
+    let out = eval_run(&ws, &["codemap", "tests", "Cargo.toml", "--json"], &[]);
+    let manifest: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "manifest change falls back to full test suite",
+        out.status.success() && manifest["run_all"] == true,
+        combined(&out),
+    ));
+
+    ws.write(
+        "src/lib.rs",
+        "/// Add two numbers.\npub fn add(a: i32, b: i32) -> i32 {\n    a + b + 0\n}\n\npub fn run() -> i32 {\n    add(2, 3)\n}\n\n#[test]\nfn tests_add() {\n    assert_eq!(add(2, 3), 5);\n}\n",
+    );
+    let out = eval_run(&ws, &["codemap", "sync", "--json"], &[]);
+    let sync: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "delta sync reindexes only the changed file",
+        out.status.success()
+            && sync["reindexed_files"]
+                .as_array()
+                .map(|a| a.iter().any(|f| f == "src/lib.rs") && a.len() == 1)
+                .unwrap_or(false),
+        combined(&out),
+    ));
+    let out = eval_run(&ws, &["codemap", "status", "--json"], &[]);
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "status reports indexed, lite indexer, and fresh after sync",
+        out.status.success()
+            && st["indexed"] == true
+            && st["stale"] == false
+            && st["indexers"]["rust"] == "lite",
+        combined(&out),
+    ));
+
+    let out = eval_run(&ws, &["doctor", "--json"], &[]);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let cm_check = doc["checks"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["name"] == "codemap"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    checks.push(check(
+        "doctor reports Code Map coverage",
+        cm_check["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Code Map:")
+            && cm_check["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("0% verified"),
+        format!("doctor={cm_check}"),
+    ));
+
+    // Scripted agent session: code_find is offered and its result reaches the model.
+    let server = ScriptedServer::start(vec![
+        tool_call("c1", "code_find", r#"{"query":"add"}"#),
+        final_msg("Found add in src/lib.rs."),
+    ]);
+    let envs = model_envs(&server.base_url);
+    let refs = env_refs(&envs);
+    match ws.run(&["launch", "find add", "--yes", "--quiet"], None, &refs) {
+        Ok(out) => {
+            let req = server.next_request();
+            let second = server.next_request();
+            checks.push(check(
+                "agent session offers code_find, gets src/lib.rs result, and never lists dirs",
+                out.status.success()
+                    && req.contains("\"code_find\"")
+                    && second.contains("src/lib.rs")
+                    && !second.contains("\"list_dir\""),
+                format!("{} | {}", truncate_chars(&second, 200), out_text(&out)),
+            ));
+        }
+        Err(e) => checks.push(check("agent session with code_find", false, e)),
+    }
+
+    let out = eval_run(&ws, &["codemap", "drop", "--json"], &[]);
+    let drop: Value = serde_json::from_slice(&out.stdout).unwrap_or(json!({}));
+    let out2 = eval_run(&ws, &["codemap", "status", "--json"], &[]);
+    let st2: Value = serde_json::from_slice(&out2.stdout).unwrap_or(json!({}));
+    checks.push(check(
+        "codemap drop removes the store and status returns unindexed",
+        drop["removed"] == true && st2["indexed"] == false,
+        format!("drop={} status={}", combined(&out), combined(&out2)),
+    ));
+    checks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4814,6 +5018,7 @@ mod tests {
             "lifecycle-adopt",
             "lifecycle-retire-restores-demand",
             "adopted-sandbox-and-tamper",
+            "codemap-lite-store-and-tools",
         ] {
             assert!(
                 names.contains(&expected.to_string()),

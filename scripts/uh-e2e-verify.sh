@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end verification for Ultimate Harness (UH).
 #
-# Runs five independent, isolated end-to-end checks against the real `uh`
+# Runs six independent, isolated end-to-end checks against the real `uh`
 # binary. Nothing in the caller's ~/.ultimate-harness, ~/uh-constructs, or
 # project repositories is modified: every test gets its own temp HOME,
 # HARNESS_HOME, and workspace. Temp dirs are created under $HOME (not /tmp)
@@ -12,7 +12,7 @@
 #   UH_BIN=/path/to/uh ./uh-e2e-verify.sh eval dashboard
 #   ./uh-e2e-verify.sh --list
 #
-# Tests: eval, project, workbench, dashboard, self
+# Tests: eval, project, workbench, dashboard, codemap, self
 # Requires: bash, git, curl, python3, and a built `uh` binary (default ~/.local/bin/uh).
 
 set -u -o pipefail
@@ -52,6 +52,7 @@ iso() {
         HOME="$root/home" \
         HARNESS_HOME="$root/harness" \
         HARNESS_SECRETS_BACKEND=file \
+        HARNESS_CODEMAP_NO_SCIP=1 \
         NO_COLOR=1 \
         HARNESS_NO_COLOR=1 \
         "$UH_BIN" "$@"
@@ -78,7 +79,7 @@ d = json.load(open(sys.argv[1]))
 assert d.get("ok") is True, f"eval ok != true: {d.get('ok')}"
 assert d.get("failed") == 0, f"eval failed={d.get('failed')}"
 assert d.get("passed") == d.get("total"), f"passed/total mismatch: {d.get('passed')}/{d.get('total')}"
-assert d.get("total", 0) >= 26, f"expected at least 26 scenarios, got {d.get('total')}"
+assert d.get("total", 0) >= 27, f"expected at least 27 scenarios, got {d.get('total')}"
 assert d.get("checks_passed") == d.get("checks_total"), f"checks mismatch: {d.get('checks_passed')}/{d.get('checks_total')}"
 print(f"  eval: {d['passed']}/{d['total']} scenarios, {d['checks_passed']}/{d['checks_total']} checks, version {d.get('version')}")
 PY
@@ -301,7 +302,7 @@ test_dashboard() {
     (cd "$T/proj" && iso "$T" init --quiet >/dev/null 2>&1) || true
 
     env -i PATH="$ORIG_PATH" HOME="$T/home" HARNESS_HOME="$T/harness" \
-        HARNESS_SECRETS_BACKEND=file NO_COLOR=1 HARNESS_NO_COLOR=1 \
+        HARNESS_SECRETS_BACKEND=file HARNESS_CODEMAP_NO_SCIP=1 NO_COLOR=1 HARNESS_NO_COLOR=1 \
         "$UH_BIN" dashboard --port 0 --workspace "$T/proj" >"$T/dash.log" 2>&1 &
     DASH_PID=$!
     local i url=""
@@ -374,6 +375,130 @@ PY
     kill "$DASH_PID" 2>/dev/null || true
     wait "$DASH_PID" 2>/dev/null || true
     DASH_PID=""
+}
+
+# -------------------------------------------------------------- test: codemap
+
+test_codemap() {
+    local T="$ROOT/codemap" P
+    mkdir -p "$T/home" "$T/harness" "$T/proj/src"
+    P="$T/proj"
+    cat >"$P/Cargo.toml" <<'EOF'
+[package]
+name = "uh-e2e-codemap"
+version = "0.1.0"
+edition = "2021"
+EOF
+    cat >"$P/src/lib.rs" <<'EOF'
+/// Add two numbers.
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn run() -> i32 {
+    add(1, 2)
+}
+
+#[test]
+fn tests_add() {
+    assert_eq!(add(1, 2), 3);
+}
+EOF
+    cat >"$P/app.py" <<'EOF'
+class Greeter:
+    def greet(self, name):
+        return helper(name)
+
+def helper(name):
+    return 'hi ' + name
+
+def test_greet():
+    assert Greeter().greet('x')
+EOF
+    (cd "$P" && iso "$T" init --quiet) || return 1
+    (cd "$P" && iso "$T" codemap index --json >"$T/index.json" 2>"$T/index.err") \
+        || { cat "$T/index.err" >&2; fail "codemap index failed"; return 1; }
+    (cd "$P" && iso "$T" codemap callers add --hops 1 --json >"$T/callers.json") || return 1
+    (cd "$P" && iso "$T" codemap impact add --depth 1 --json >"$T/impact.json") || return 1
+    (cd "$P" && iso "$T" codemap tests Cargo.toml --json >"$T/manifest.json") || return 1
+    (cd "$P" && iso "$T" doctor --json >"$T/doctor.json") || return 1
+    python3 - "$T" <<'PY' || return 1
+import json, os, sys
+t = sys.argv[1]
+idx = json.load(open(os.path.join(t, "index.json")))
+assert idx.get("indexed") is True, idx
+meta = idx["meta"]
+assert meta["files"] >= 2 and meta["symbols"] >= 5, meta
+assert meta["indexers"].get("rust") == "lite", meta
+store = os.path.join(t, "harness", "codemap", meta["repo_id"])
+for name in ("meta.json", "files.jsonl", "symbols.jsonl", "refs.jsonl"):
+    assert os.path.isfile(os.path.join(store, name)), name
+for root, dirs, files in os.walk(store):
+    for f in files:
+        assert not f.endswith((".rs", ".py")), f"source copied into map store: {f}"
+callers = json.load(open(os.path.join(t, "callers.json")))
+names = [c["symbol"] for c in callers.get("callers", [])]
+assert "run" in names or "tests_add" in names, names
+assert all(c["verified"] is False for c in callers.get("callers", [])), callers
+impact = json.load(open(os.path.join(t, "impact.json")))
+assert impact["blast_radius"] >= 1, impact
+assert impact["tests_run_all"] is False, impact
+assert "cargo test" in (impact.get("test_command") or ""), impact
+manifest = json.load(open(os.path.join(t, "manifest.json")))
+assert manifest["run_all"] is True, manifest
+doctor = json.load(open(os.path.join(t, "doctor.json")))
+cm = [c for c in doctor["checks"] if c["name"] == "codemap"]
+assert cm and "Code Map:" in cm[0]["detail"], cm
+PY
+
+    # Delta sync only reindexes the changed file; status is fresh afterwards.
+    cat >"$P/src/lib.rs" <<'EOF'
+/// Add two numbers.
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b + 0
+}
+
+pub fn run() -> i32 {
+    add(2, 3)
+}
+
+#[test]
+fn tests_add() {
+    assert_eq!(add(2, 3), 5);
+}
+EOF
+    (cd "$P" && iso "$T" codemap sync --json >"$T/sync.json") || return 1
+    (cd "$P" && iso "$T" codemap status --json >"$T/status.json") || return 1
+    python3 - "$T" <<'PY' || return 1
+import json, sys, os
+t = sys.argv[1]
+sync = json.load(open(os.path.join(t, "sync.json")))
+assert sync["reindexed_files"] == ["src/lib.rs"], sync
+st = json.load(open(os.path.join(t, "status.json")))
+assert st["indexed"] is True and st["stale"] is False, st
+PY
+
+    # Off switch: trusted project config with codemap.enabled=false.
+    (cd "$P" && iso "$T" trust) || return 1
+    cat >"$P/.harness/config.json" <<'EOF'
+{"version":1,"codemap":{"enabled":false}}
+EOF
+    (cd "$P" && iso "$T" codemap status --json >"$T/status-off.json") || return 1
+    python3 - "$T" <<'PY' || return 1
+import json, sys, os
+st = json.load(open(os.path.join(sys.argv[1], "status-off.json")))
+assert st["enabled"] is False, st
+PY
+    (cd "$P" && iso "$T" codemap drop --json >"$T/drop.json") || return 1
+    (cd "$P" && iso "$T" codemap status --json >"$T/status-dropped.json") || return 1
+    python3 - "$T" <<'PY' || return 1
+import json, sys, os
+t = sys.argv[1]
+drop = json.load(open(os.path.join(t, "drop.json")))
+assert drop["removed"] is True, drop
+st = json.load(open(os.path.join(t, "status-dropped.json")))
+assert st["indexed"] is False, st
+PY
 }
 
 # ---------------------------------------------------------------- test: self
@@ -465,7 +590,7 @@ SH
     chmod +x "$T/self-copy/target/fakebin/cargo"
     selftest_env() {
         env -i PATH="$T/self-copy/target/fakebin:$ORIG_PATH" HOME="$T/home" HARNESS_HOME="$T/harness" \
-            HARNESS_SECRETS_BACKEND=file NO_COLOR=1 HARNESS_NO_COLOR=1 "$UH_BIN" "$@"
+            HARNESS_SECRETS_BACKEND=file HARNESS_CODEMAP_NO_SCIP=1 NO_COLOR=1 HARNESS_NO_COLOR=1 "$UH_BIN" "$@"
     }
     (cd "$T/live" && selftest_env self verify >"$T/verify-start.out" 2>&1) \
         || { cat "$T/verify-start.out" >&2; return 1; }
@@ -502,12 +627,13 @@ PY
 
 # ------------------------------------------------------------------- runner
 
-ALL_TESTS="eval project workbench dashboard self"
+ALL_TESTS="eval project workbench dashboard codemap self"
 if [ "${1:-}" = "--list" ]; then
-    echo "eval       deterministic offline eval suite (26 scenarios, scripted models)"
+    echo "eval       deterministic offline eval suite (27 scenarios, scripted models)"
     echo "project    init, trust, understand, Python sandbox test, verify, play, memory, Mind, doctor"
     echo "workbench  pack import/run, approvals, workspace write allowed, HOME write denied, report"
     echo "dashboard  token auth, API endpoints, dashboard-url/url, Restart UH exec"
+    echo "codemap    lite index/store/query/sync/drop, doctor coverage, no source copies"
     echo "self       self state/protected files, sync, live-wins conflict, dirty refusal"
     exit 0
 fi
@@ -520,7 +646,7 @@ TESTS="${*:-$ALL_TESTS}"
 pass=0; failed=0; names=""
 for spec in $TESTS; do
     case "$spec" in
-        eval|project|workbench|dashboard|self) ;;
+        eval|project|workbench|dashboard|codemap|self) ;;
         all) continue ;;
         *) die "unknown test '$spec' (use: $ALL_TESTS, or --list)" ;;
     esac

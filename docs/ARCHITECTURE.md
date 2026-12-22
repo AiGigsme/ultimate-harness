@@ -1382,3 +1382,87 @@ warning, and one write nudge for Constructor workers that announce a write witho
   via `orchestrator.lock`; dashboard holds it for its lifetime, CLI Constructor resume for its run.
 - **Tests/processes:** `TestChild` RAII guard kills/reaps test dashboards; E2E suite added; release
   tag/release assets corrected and version bumped to 0.26.1.
+
+## 34. v0.27.0 Code Map (local code graph)
+
+New module `src/codemap/`:
+
+- `mod.rs` — types (`CodeMap`, `Meta`, `FileEntry`, `Symbol`, `Ref`,
+  `CodeMapOptions`, `SyncReport`), bounded source scan (ignores `.git`,
+  `.harness`, `target`, `node_modules`, caches/vendor/build dirs; files ≤ 2 MiB),
+  stable symbol IDs (`file::kind::container::name`, `#n` on collision), delta
+  sync (reparse only changed/new files, keep unchanged symbols/refs, prune
+  dangling/removed-file refs, rebuild `contains`, rerun SCIP only for changed
+  languages), atomic owner-only JSON/JSONL store in
+  `$HARNESS_HOME/codemap/<sha256(root)[..16]>/`, status/brief helpers, context
+  pack, affected tests, and `CodeMapOptions` derived from trusted
+  `CodemapConfig` (`enabled`, `scip`, `max_context_tokens` clamped 500–8000;
+  `HARNESS_CODEMAP_NO_SCIP=1` forces Lite). `contains` edges are structural and
+  excluded from the verified-share denominator.
+- `lite.rs` — line-level Rust, Python, TypeScript/JavaScript, and Go symbol and
+  reference extraction (functions, methods, structs/classes, traits/interfaces,
+  modules, imports, calls, extends/implements) plus test-file/test-symbol flags.
+- `scip.rs` — hand-written Protobuf reader (varint/fixed/length-delimited
+  fields) for SCIP `Index`/`Document`/`Occurrence`, symbol-name mapping, verified
+  edge insertion, replacement of Lite guesses for the same pair, authoritative
+  edge filtering for SCIP-covered files, and optional indexer invocation
+  (`rust-analyzer scip`, `scip-python`, `scip-typescript`, `scip-go`; missing
+  tools are skipped without failing the Lite map).
+- `query.rs` — `find`, `explore` (snippet + callers/callees + blast radius +
+  covering tests), `callers` (BFS reverse refs, verified flags), `impact`
+  (symbol/file dependents + affected tests), `tests_query`/`affected_tests`
+  (filtered cargo/pytest/unittest/npm/go commands; full-suite fallback on
+  manifests/build files, new/unknown files, no mapped symbols, no covering
+  tests, or inexpressible commands), and `context_pack` (bounded signatures,
+  callers, and tests). `estimate_blast_radius` backs Orchestrator/self-improve
+  effort estimates.
+
+Surfaces and wiring:
+
+- **CLI** (`src/cli.rs`): `uh codemap index|sync|status|find|explore|callers|
+  impact|tests|drop [--json] [--no-scip] [--workspace]`; `uh doctor` adds a
+  Code Map coverage check.
+- **Agent tools** (`src/tools.rs`): `code_find`, `code_explore`, `code_callers`,
+  `code_impact`, `code_tests`, read-only, exposed only when the workspace map is
+  enabled (hidden by `tool_definitions_for` when `codemap.enabled=false`).
+  Sandboxed workers run them in UH's process, not the sandbox. The system prompt
+  (`src/context.rs`) instructs agents to start with `code_find`/`code_explore`
+  and open files only for lines they change.
+- **MCP** (`src/tools.rs`/`src/mcp.rs`): the same five queries are in
+  `mcp_read_tools()` and listed in MCP `instructions`. `mcp_client::PRESETS`
+  provides the optional SpannerCG bridge preset (`spannercg serve --mcp`),
+  registered through the dashboard Connections card (`POST /api/mcp/add-preset`)
+  into a trusted project's `.harness/mcp_servers.json`.
+- **Constructor** (`src/orchestrator.rs`): worker briefs append a bounded Code
+  Map context pack for the destination; merges call best-effort sync; non-final
+  verify steps replace detected test commands with the filtered affected-test
+  command (`codemap_test_command_filter` read from the last commit diff) and fall
+  back to the full command whenever the map cannot decide; final tasks/merge gate
+  keep full verify + manifest enforcement. `PlanTask` gains optional
+  `blast_radius`/`codemap_note` fields populated from selected targets in
+  `attach_plan_blast_radius` (backward-compatible JSON).
+- **Self-improve** (`src/self_improve.rs`): map synced at self-copy init, after
+  sync, and at the start of research; research proposals get a Code Map blast
+  radius note and `small effort` proposals with ≥ 20 dependents are downgraded to
+  `medium` before the director pick.
+- **Dashboard/Builds/Mind Map** (`src/dashboard.rs`, `src/builds.rs`,
+  `src/mindmap.rs`): Overview Code Map card + Rebuild (`GET /api/codemap`,
+  `POST /api/codemap/rebuild`), Builds `view` includes map status and the Builds
+  card displays it, `/api/mindmap` returns per-project `codemaps` briefs for
+  project details, `capabilities` includes map status, Orchestrator plan
+  preview shows `blast N` badges.
+- **Safety/invariants:** no new crates; no source text stored (snippets read on
+  demand); store only under harness home and gitignored project `.harness`
+  config is trust-gated; existing v0.26.1 sandbox/secret/state-lock/self-verify
+  hardening preserved (`HARNESS_CODEMAP_NO_SCIP=1` used by test/eval/E2E
+  isolation).
+- **Verification:** unit tests cover Lite languages/queries, delta sync, SCIP
+  decode/merge, context pack/affected tests, Constructor filter/manifest
+  fallback, and self-improve blast-radius downgrade; CLI integration covers
+  `uh codemap`, agent tool visibility/off-switch, scripted `code_find` →
+  `read_file` → `edit_file` without directory listing, Constructor context
+  pack/post-merge sync, dashboard `/api/codemap*` and SpannerCG preset; offline
+  eval adds `codemap-lite-store-and-tools` (27 scenarios / 143 checks); E2E adds
+  the `codemap` suite (six isolated suites); live SCIP on UH's repo reports 100%
+  verified edge share (17,591 verified refs, 17,831 total refs; 240 structural
+  `contains` excluded), and `callers run_site_tool` lists the agent dispatch path.

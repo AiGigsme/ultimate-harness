@@ -251,6 +251,7 @@ impl Ctx {
                 "worker": eff.hierarchy.worker.label(),
             },
             "project_map_exists": target_json.is_file(),
+            "codemap": crate::codemap::status_at(&harness_home(), &self.paths.root),
         })
     }
 
@@ -298,6 +299,7 @@ impl Ctx {
             },
             "secrets_backend": crate::credentials::backend().label(),
             "sandbox_availability": crate::sandbox::backend_status_line(),
+            "codemap": crate::codemap::status_at(&crate::util::harness_home(), &self.paths.root),
             "mind": {
                 "enabled": eff.mind.enabled,
                 "inject": eff.mind.inject,
@@ -825,6 +827,20 @@ fn api(
             json_ok(json!({"ok": true, "restarting": true}))
         }
         ("GET", "/api/overview") => json_ok(ctx.overview()),
+        ("GET", "/api/codemap") => {
+            json_ok(crate::codemap::status_at(&harness_home(), &ctx.paths.root))
+        }
+        ("POST", "/api/codemap/rebuild") => {
+            let opts = crate::codemap::options_for_status(&ctx.paths.root);
+            match crate::codemap::sync_at(&harness_home(), &ctx.paths.root, &opts) {
+                Ok(report) => json_ok(json!({
+                    "ok": true,
+                    "report": report,
+                    "status": crate::codemap::status_at(&harness_home(), &ctx.paths.root),
+                })),
+                Err(e) => json_err(e),
+            }
+        }
         ("GET", "/api/capabilities") => json_ok(ctx.capabilities()),
         ("GET", "/api/live") => {
             let limit = query
@@ -1174,10 +1190,19 @@ fn api(
                 .unwrap_or_else(|e| e.into_inner())
                 .selected
                 .clone();
+            let codemaps: serde_json::Map<String, Value> = map
+                .projects
+                .iter()
+                .filter_map(|p| {
+                    crate::codemap::brief(std::path::Path::new(&p.path))
+                        .map(|b| (p.path.clone(), b))
+                })
+                .collect();
             json_ok(json!({
                 "ok": true,
                 "map": map,
                 "selected": selected,
+                "codemaps": Value::Object(codemaps),
                 "orchestrator_connected": true,
             }))
         }
@@ -1892,8 +1917,67 @@ fn api(
                 })
                 .collect();
             json_ok(
-                json!({"path": path, "raw": raw, "error": err, "adopted": adopted_sources, "server_surfaces": {"read": tools::mcp_read_tools(), "write": tools::mcp_write_tools(), "exec": tools::mcp_exec_tools()}}),
+                json!({"path": path, "raw": raw, "error": err, "adopted": adopted_sources, "presets": mcp_client::PRESETS, "server_surfaces": {"read": tools::mcp_read_tools(), "write": tools::mcp_write_tools(), "exec": tools::mcp_exec_tools()}}),
             )
+        }
+        ("POST", "/api/mcp/add-preset") => {
+            let preset_id = parsed
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let Some(preset) = mcp_client::PRESETS.iter().find(|p| p.id == preset_id) else {
+                return json_err(format!("unknown MCP preset `{preset_id}`"));
+            };
+            let path = mcp_client::servers_config_path(&ctx.paths);
+            let old = fs::read_to_string(&path).unwrap_or_else(|_| "{\"servers\":[]}\n".into());
+            let mut v: Value = match serde_json::from_str(&old) {
+                Ok(v) => v,
+                Err(e) => return json_err(format!("invalid mcp_servers.json: {e}")),
+            };
+            if !v.get("servers").map(|s| s.is_array()).unwrap_or(false) {
+                v["servers"] = json!([]);
+            }
+            let arr = v["servers"].as_array_mut().unwrap();
+            if arr
+                .iter()
+                .any(|s| s.get("name").and_then(|n| n.as_str()) == Some(preset.name))
+            {
+                return json_err(format!(
+                    "MCP server `{}` is already configured",
+                    preset.name
+                ));
+            }
+            arr.push(json!({
+                "name": preset.name,
+                "command": preset.command,
+                "args": preset.args,
+                "enabled": true,
+            }));
+            if let Some(parent) = path.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return json_err(format!("create {}: {e}", parent.display()));
+                }
+            }
+            // `McpServerConfig` reads the explicit `env` map; omit when empty.
+            for srv in arr.iter_mut() {
+                if let Some(o) = srv.as_object_mut() {
+                    if let Some(env) = o.remove("env") {
+                        if env.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+                            o.insert("env".into(), env);
+                        }
+                    }
+                }
+            }
+            let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+            if let Err(e) = write_atomic(&path, format!("{text}\n").as_bytes()) {
+                return json_err(e);
+            }
+            if let Err(e) = mcp_client::load_server_configs(&ctx.paths) {
+                let _ = write_atomic(&path, old.as_bytes());
+                return json_err(e);
+            }
+            json_ok(json!({"ok": true, "preset": preset.id, "raw": v}))
         }
         ("POST", "/api/mcp/toggle") => {
             let name = match parsed.get("name").and_then(|v| v.as_str()) {
@@ -3401,7 +3485,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <section id="selfimprove"><h2>Self-improve — UH researches and upgrades itself</h2><p class="muted">Every day UH searches GitHub, Hacker News and the official MCP registry for agent harnesses and AI tools, compares them with what it can do, records the gaps and the tools that address them in its Mind (scored by the Attractor), and proposes improvements. Improvements are built on a copy of UH's own code, installed only after the full test suite, clippy and a release build pass, and can be rolled back with one click. UH's safety files are off-limits to it.</p><div class="sp"></div><div id="selfBody" class="muted">Loading…</div></section>
 <section id="builds"><h2>Builds — everything UH made, ready to use</h2><p class="muted">Every project the Constructor finishes lands here: what it does, when it runs, and buttons to run it now, turn its schedule on or off, update it or delete it. Projects UH built earlier in ~/uh-constructs are listed too.</p><div class="row"><button class="btn" onclick="loadBuilds()">Refresh</button><span id="buildsStatus" class="muted"></span></div><div class="sp"></div><div id="buildList"></div></section>
 <section id="sites"><h2>Sites — sign in once, every tool callable</h2><p class="muted">Hosted MCP servers (Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok, or any MCP URL). Sign in once with OAuth; UH keeps the token in your Keychain and refreshes it. Agents, Constructor workers and the programs they build (<code>uh site call &lt;site&gt; &lt;tool&gt; '&lt;json&gt;'</code>) can then use the site's tools.</p><div class="cards"><div class="card"><h3>One-click sites</h3><div id="sitePresets"></div><div class="sp"></div><h3>Any MCP URL</h3><div class="row"><input id="siteName" placeholder="name (e.g. mysite)" style="width:9em"><input id="siteUrl" placeholder="https://example.com/mcp" style="flex:1"><select id="siteAuth"><option value="oauth">OAuth sign-in</option><option value="token">API token</option><option value="none">no auth</option></select><input id="siteTokenEnv" placeholder="TOKEN_ENV (token only)" style="width:11em"><button class="btn" onclick="siteAddUrl()">Add</button></div></div></div><div class="sp"></div><div id="siteList"></div></section>
-<section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpList"></div><p class="muted" id="mcpNote"></p><p class="muted">Adopted tool sources (sandboxed, probation/adopted only):</p><div id="adoptedList"></div></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
+<section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpPresets"></div><div class="sp"></div><div id="mcpList"></div><p class="muted" id="mcpNote"></p><p class="muted">Adopted tool sources (sandboxed, probation/adopted only):</p><div id="adoptedList"></div></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
 <section id="campaigns"><h2>Campaigns / Task Board</h2><div class="card"><div class="row"><button class="btn" onclick="loadTasks()">Refresh</button><span class="muted">Merge gate requires done task + clean parent outside .harness; conflicts abort and keep parent intact.</span></div><div class="sp"></div><table><thead><tr><th>id</th><th>status</th><th>title</th><th>role</th><th>worktree / note</th><th>actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
 <section id="memory"><h2>Memory &amp; Learned Skills</h2><div class="cards"><div class="card"><h3>Add fact</h3><div class="grid2"><label>text<input id="memText"></label><label>tags (comma)<input id="memTags"></label></div><div class="sp"></div><div class="row"><button class="btn pri" onclick="memAction('add')">Remember</button><button class="btn" onclick="memAction('compact')">Compact duplicates</button><button class="btn" onclick="learnLatest()">Learn latest session</button></div></div><div class="card"><h3>Retention (gc)</h3><div class="grid2"><label>days<input id="gcDays" type="number" value="30"></label><label>dry_run<select id="gcDry"><option value="true">true</option><option value="false">false</option></select></label></div><div class="sp"></div><button class="btn" onclick="gcRun()">Preview / apply gc</button><pre id="gcOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Facts</h3><table><thead><tr><th>id</th><th>fact</th><th>tags</th><th></th></tr></thead><tbody id="factRows"></tbody></table></div><div class="sp"></div><div class="card"><h3>Skills</h3><div id="skillList"></div></div><div class="sp"></div><div class="card"><h3>Mind</h3><div id="mindStats" class="muted">Loading…</div><div class="sp"></div><table><thead><tr><th>gap</th><th>key</th><th>demand</th><th>occurrences</th><th>project</th></tr></thead><tbody id="mindGapRows"></tbody></table><div class="sp"></div><div class="row" id="mindSwitches"><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswEnabled" onchange="saveMindSwitch()"> Mind on</label><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswInject" onchange="saveMindSwitch()"> Use mind in prompts</label><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswGaps" onchange="saveMindSwitch()"> Capture gaps</label><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswScout" onchange="saveMindSwitch()"> Scout live runs</label><label style="display:inline-flex;align-items:center;gap:6px;margin-right:12px"><input type="checkbox" id="mswAttractor" onchange="saveMindSwitch()"> Attractor live runs</label><span class="muted" id="mswNote"></span></div><div class="sp"></div><div class="row"><button class="btn" onclick="runScoutDryRun()">Run scout (dry run)</button><button class="btn pri" id="scoutLiveBtn" onclick="runScoutLive()">Run scout</button><span id="scoutRunStatus" class="muted">Scout idle</span></div><div class="sp"></div>
 <h3>Attractor</h3>
@@ -3417,7 +3501,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <table><thead><tr><th>tool</th><th>status</th><th>calls ok/total</th><th>sessions</th><th>recurrences</th><th>preview</th><th>actions</th></tr></thead><tbody id="lifecycleRows"></tbody></table>
 <div class="row"><button class="btn" onclick="loadLifecycle()">Refresh lifecycle</button><button class="btn" onclick="lifecycleDecideAll(false)">Preview all decisions</button><button class="btn pri" onclick="lifecycleDecideAll(true)">Apply auto decisions</button><span id="lifecycleStatus" class="muted"></span></div>
 </div></section>
-<section id="diag"><h2>Diagnostics — Eval, update, raw overview</h2><div class="cards"><div class="card"><h3>Offline eval (uh eval core, 26 scenarios)</h3><div class="row"><button class="btn pri" onclick="runEval()">Run eval</button><button class="btn" onclick="loadEval()">Load saved</button></div><pre id="evalOut"></pre></div><div class="card"><h3>Update check</h3><div class="row"><button class="btn" onclick="checkUpdate()">Check GitHub release</button></div><pre id="updOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Overview JSON</h3><pre id="rawOverview"></pre></div></section>
+<section id="diag"><h2>Diagnostics — Eval, update, raw overview</h2><div class="cards"><div class="card"><h3>Offline eval (uh eval core, 27 scenarios)</h3><div class="row"><button class="btn pri" onclick="runEval()">Run eval</button><button class="btn" onclick="loadEval()">Load saved</button></div><pre id="evalOut"></pre></div><div class="card"><h3>Update check</h3><div class="row"><button class="btn" onclick="checkUpdate()">Check GitHub release</button></div><pre id="updOut"></pre></div></div><div class="sp"></div><div class="card"><h3>Overview JSON</h3><pre id="rawOverview"></pre></div></section>
 </div></main><div id="toast"></div>
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
@@ -3438,9 +3522,11 @@ el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
 <div class="card"><h3>Model / endpoint</h3>${m.error?kv('error',esc(m.error),'bad'):kv('provider',esc(m.provider_name||m.provider)+` <span class="muted">(${esc(m.provider_source)})</span>`)+kv('model',esc(m.model||'(auto-detect)')+` <span class="muted">(${esc(m.model_source)})</span>`)+kv('endpoint',esc(m.base_url||'')+` <span class="muted">(${esc(m.base_url_source)})</span>`)+kv('context window',(m.context_tokens||0)+' tokens')+kv('hierarchy','director='+esc((o.hierarchy||{}).director||'(inherit)')+' · worker='+esc((o.hierarchy||{}).worker||'(inherit)'))+kv('API keys',Object.entries(o.api_keys||{}).map(([k,v])=>`${k}: ${v?'set':'unset'}`).join(' · '))}</div>
 <div class="card"><h3>Sandbox</h3>${sb.error?kv('error',esc(sb.error),'bad'):kv('active',esc(sb.active))+kv('network (run_command/custom)',sb.network?'allowed':'denied')+kv('build network (trusted)',sb.build_network?'allowed':'denied')+kv('availability',esc(sb.availability||''))}</div>
+<div class="card"><h3>Code Map</h3>${(o.codemap&&o.codemap.indexed)?kv('files',o.codemap.files)+kv('symbols',o.codemap.symbols)+kv('references',o.codemap.refs)+kv('verified edges',Math.round((o.codemap.verified_share||0)*100)+'%')+kv('indexed',esc(o.codemap.indexed_at||''))+kv('stale',o.codemap.stale?'<span class="warn">yes — rebuild or sync</span>':'fresh')+kv('indexers',esc(JSON.stringify(o.codemap.indexers||{}))):kv('indexed',o.codemap&&o.codemap.enabled===false?'disabled':'not yet')}<button class="btn" onclick="codemapRebuild()">Rebuild</button></div>
 <div class="card"><h3>Project / counts</h3>${kv('facts',c.facts)}${kv('skills',`${c.skills} (${c.learned_skills} learned)`)}${kv('MCP client servers',c.mcp_client_servers+(c.mcp_client_error?` <span class="bad">(${esc(c.mcp_client_error)})</span>`:''))}${kv('hooks',c.hooks+(c.hooks_error?` <span class="bad">(${esc(c.hooks_error)})</span>`:''))}${kv('tasks',`${c.tasks} ${JSON.stringify(c.task_statuses||{})}`)}${kv('sessions',c.sessions)}${kv('git',`${o.git.branch||'?'} · ${o.git.dirty_files==null?'?':o.git.dirty_files} dirty`)}</div>
 <div class="card"><h3>Latest session</h3>${o.latest_session?kv('id',esc(o.latest_session.id))+kv('messages',o.latest_session.messages)+kv('model',esc(o.latest_session.model))+kv('tokens',o.latest_session.tokens||0)+(o.latest_session.cost!=null?kv('cost','$'+Number(o.latest_session.cost).toFixed(6)):''):'<span class="muted">No sessions yet</span>'}</div>`;
 el('ovPolicy').textContent=JSON.stringify({effective_config:o.effective_config,counts:c,git:o.git},null,2);el('rawOverview').textContent=JSON.stringify(o,null,2)}catch(e){el('live').textContent='offline';el('live').className='badge bad';toast('Overview: '+e.message)}}
+async function codemapRebuild(){try{const r=await api('/api/codemap/rebuild',{method:'POST',body:{}});const rep=r.report||{};toast('Code Map rebuilt: '+(rep.files||0)+' file(s), '+(rep.symbols||0)+' symbol(s), '+Math.round((rep.verified_share||0)*100)+'% verified');loadOverview();if(typeof loadMindMap==='function'&&el('mindmap')&&el('mindmap').classList.contains('on'))loadMindMap(true)}catch(e){toast('Code Map: '+e.message)}}
 async function loadTrace(){try{const q=el('trSession').value;const t=await api('/api/trace'+(q?'?session='+encodeURIComponent(q):''));el('trSession').innerHTML='<option value="latest">latest</option>'+t.sessions.map(s=>`<option value="${esc(s.id)}" ${s.id===t.session?'selected':''}>${esc(s.id)} (${s.messages} msg, ${s.total_tokens||0} tok)</option>`).join('');el('trEvents').textContent=(t.events||[]).map(e=>JSON.stringify(e)).join('\n')||'No events yet.'}catch(e){toast('Trace: '+e.message)}}
 async function loadControlForms(){try{const c=await api('/api/config');const cfg=c.config;el('cProvider').value=cfg.provider||'';el('cModel').value=cfg.model||'';el('cBaseUrl').value=cfg.base_url||'';el('cApproval').value=cfg.approval||'ask';el('cMaxSteps').value=cfg.max_steps;el('cMaxCtx').value=cfg.max_context_chars;el('cCtxTok').value=cfg.context_tokens;el('cMaxOut').value=cfg.max_output_tokens;el('cRetries').value=cfg.max_retries;el('cTemp').value=cfg.temperature;el('cTimeout').value=cfg.timeout_secs;el('cRetention').value=cfg.retention_days;el('cForced').value=String(cfg.forced_final);el('cLearn').value=String(cfg.auto_learn);el('cStream').value=String(cfg.stream);const sb=cfg.sandbox||{};el('sMode').value=sb.mode||'auto';el('sNet').value=String(!!sb.network);el('sBuildNet').value=String(sb.build_network!==false);el('sWritable').value=(sb.writable||['.']).join(',');el('sImage').value=sb.image||'ubuntu:24.04';el('profNote').textContent=`profile=${c.profile}, trusted=${c.trusted}. locked ignores project config; developer enables project config/hooks/plays/tools/roles + auto edits inside sandbox.`;const p=await api('/api/providers');el('mProvider').innerHTML='<option value="">(none / infer)</option>'+p.profiles.map(x=>`<option value="${esc(x.id)}" ${p.selection.provider===x.id?'selected':''}>${esc(x.id)} — ${esc(x.name)}${x.env_key_set?' ✓key':''}</option>`).join('');const selProv=p.selection.provider||'';const firstKey=p.profiles.find(x=>x.env_key_set);el('mProvider').value=selProv||(firstKey&&firstKey.id)||'ollama';el('mModel').value=p.selection.model||'';el('mUrl').value=p.selection.base_url||'';el('mModelSelect').innerHTML='<option value="">Auto-detect (choose after testing a provider)</option>';const h=cfg.hierarchy||{};const hd=h.director||{};const hw=h.worker||{};const selP=p.selection.provider||'';const selM=p.selection.model||'';const selProf=p.profiles.find(x=>x.id===selP);let dirProv=hd.provider||'',dirModel=hd.model||'',wrkProv=hw.provider||'',wrkModel=hw.model||'',prefilled=false;if(selP){if(selProf&&selProf.local){if(!wrkProv){wrkProv=selP;wrkModel=selM;prefilled=true}}else if(!dirProv){dirProv=selP;dirModel=selM;prefilled=true}}el('hDirProvider').value=dirProv;el('hDirModel').value=dirModel;el('hWorkerProvider').value=wrkProv;el('hWorkerModel').value=wrkModel;el('hierarchyNote').textContent='Effective: director='+(hd.provider?hd.provider+':'+(hd.model||'auto'):'(inherit)')+' · worker='+(hw.provider?hw.provider+':'+(hw.model||'auto'):'(inherit)')+(prefilled?' · prefilled from selected model — click Save hierarchy to apply':'')+(c.trusted?'':' (locked/untrusted: ignored until uh trust)');loadKeys().then(()=>refreshStatuses());probeSelectedProvider(false);refreshHierarchyModels();el('sbAvail').textContent='Backends: '+(lastOverview&&lastOverview.sandbox&&lastOverview.sandbox.availability||'');loadRoster(cfg);if(!window._teamLoading){window._teamLoading=1;loadTeam().finally(()=>{window._teamLoading=0})}}catch(e){toast('Controls: '+e.message)}}
 const ROUTE_KINDS=[['setup','Setup / scaffolding'],['code','Coding'],['analyze','Analyze (report only)'],['test','Tests'],['docs','Docs'],['default','Anything else']];
@@ -3577,7 +3663,7 @@ const runRows=runs.map(r=>`<div class="kv"><span><span class="badge ${r.status==
 const st=b.status==='found'?'':b.status;
 return `<div class="card"><h3>${esc(b.name)} ${st?`<span class="badge ${st==='done'?'ok':st==='failed'?'bad':'warn'}">${esc(st)}</span>`:''}${b.empty?' <span class="badge">empty project</span>':''}${b.exists?'':' <span class="badge bad">folder missing</span>'}</h3>
 <div>${esc(b.summary||'(no description yet)')}</div><div class="sp"></div>
-<div class="muted">${esc(b.dest)}${(b.stack||[]).length?' · '+(b.stack||[]).map(esc).join(', '):''}${b.finished_at?' · finished '+esc(b.finished_at):''}</div><div class="sp"></div>
+<div class="muted">${esc(b.dest)}${(b.stack||[]).length?' · '+(b.stack||[]).map(esc).join(', '):''}${b.finished_at?' · finished '+esc(b.finished_at):''}</div>${(b.codemap&&b.codemap.indexed)?`<div class="muted">Code Map: ${b.codemap.files} file(s) · ${b.codemap.symbols} symbol(s) · ${Math.round((b.codemap.verified_share||0)*100)}% verified · ${b.codemap.stale?'stale':'fresh'}</div>`:''}<div class="sp"></div>
 ${schLine}
 <div class="kv"><span><b>Run command:</b> <input id="runcmd_${esc(b.id)}" value="${escAttr(b.run_command||'')}" placeholder="${escAttr(b.run_display||'set a command')}" style="width:28em"></span><button class="btn" onclick="buildSetCmd('${esc(b.id)}')">Save</button></div>
 <div class="sp"></div><div class="row"><button class="btn pri" ${running?'disabled':''} onclick="buildRun('${esc(b.id)}')">${running?'Running…':'Run now'}</button>${b.runner&&b.runner.build?`<button class="btn" onclick="buildBuild('${esc(b.id)}')">Build</button>`:''}<button class="btn" onclick="buildOpen('${esc(b.id)}')">Open folder</button><button class="btn" onclick="buildUpdate('${esc(b.id)}')">Update / modify</button><button class="btn" onclick="buildDelete('${esc(b.id)}')">Delete</button></div>
@@ -3605,7 +3691,7 @@ if(vd&&props[vd.pick]){const p=props[vd.pick];html+=`<div class="card" style="bo
 const strong=(r.themes||[]).filter(t=>t.uh_fit==='strong');
 if(strong.length){html+=`<div class="card" style="border-color:#2ea043"><h3>Where UH is already strong <span class="muted">· rising trends UH already matches</span></h3>${strong.map(t=>`<div class="kv"><span><span class="badge ok">strong</span> <b>${esc(t.title)}</b> — ${esc(t.uh_note||'')}<br><span class="muted">${esc(t.summary)}</span>${(t.findings||[]).length?'<br>'+t.findings.slice(0,3).map(u=>`<a style="color:inherit;text-decoration:underline" href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace('https://','').slice(0,60))}</a>`).join(' · '):''}</span></div>`).join('')}</div><div class="sp"></div>`}
 if((r.themes||[]).length){html+=`<div class="card"><h3>Research mind map <span class="muted">· ${r.themes.length} themes, grouped by ${esc(r.themes_model||'the worker')} · on the <a style="color:inherit;text-decoration:underline" href="#" onclick="showTab('mindmap',document.querySelector('#nav button[data-tab=mindmap]'));return false">PC Mind Map</a></span></h3><div class="cards">${r.themes.map(t=>`<div class="card" style="margin:0"><b>${esc(t.title)}</b> ${t.uh_fit?`<span class="badge ${t.uh_fit==='strong'?'ok':t.uh_fit==='gap'?'bad':'warn'}">UH: ${esc(t.uh_fit)}</span>`:''}<div class="muted">${esc(t.summary)}</div>${t.uh_note?`<div><i>${esc(t.uh_note)}</i></div>`:''}<div class="sp"></div><span class="badge">${(t.findings||[]).length} tool(s)</span> <span class="badge">${(t.gaps||[]).length} gap(s)</span></div>`).join('')}</div></div><div class="sp"></div>`}
-html+=`<div class="card"><h3>Proposed improvements <span class="muted">· ${esc(lt(r.at))}</span></h3>${props.map((p,i)=>`<div class="kv"><span><b>${i+1}. ${esc(p.title)}</b>${vd&&vd.pick===i?' <span class="badge ok">UH\'s pick</span>':''} <span class="badge ${p.value==='high'?'ok':''}">${esc(p.value||'')} value</span> <span class="badge">${esc(p.effort||'')} effort</span><br><span class="muted">${esc(p.change)}</span>${(p.evidence||[]).length?'<br>'+p.evidence.map(u=>`<a style="color:inherit;text-decoration:underline" href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace('https://',''))}</a>`).join(' · '):''}</span><button class="btn pri" onclick="selfBuild(${i})">Build this</button></div>`).join('')||'<span class="muted">No proposals in the last run.</span>'}</div><div class="sp"></div>`;
+html+=`<div class="card"><h3>Proposed improvements <span class="muted">· ${esc(lt(r.at))}</span></h3>${props.map((p,i)=>`<div class="kv"><span><b>${i+1}. ${esc(p.title)}</b>${vd&&vd.pick===i?' <span class="badge ok">UH\'s pick</span>':''} <span class="badge ${p.value==='high'?'ok':''}">${esc(p.value||'')} value</span> <span class="badge">${esc(p.effort||'')} effort</span>${p.blast_radius!=null?` <span class="badge warn" title="${escAttr(p.codemap_note||'')}">blast ${p.blast_radius}</span>`:''}<br><span class="muted">${esc(p.change)}</span>${p.codemap_note?`<br><span class="muted">${esc(p.codemap_note)}</span>`:''}${(p.evidence||[]).length?'<br>'+p.evidence.map(u=>`<a style="color:inherit;text-decoration:underline" href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace('https://',''))}</a>`).join(' · '):''}</span><button class="btn pri" onclick="selfBuild(${i})">Build this</button></div>`).join('')||'<span class="muted">No proposals in the last run.</span>'}</div><div class="sp"></div>`;
 html+=`<details class="card"><summary><b>Research details</b> <span class="muted">— what Perplexity and Grok said, gaps, ${(r.hosted_mcp||[]).length} hosted MCP servers, ${(r.findings||[]).length} findings${(r.errors||[]).length?', '+r.errors.length+' problem(s)':''}</span></summary><div class="sp"></div>`;
 if((r.briefs||[]).length){html+=`<div class="cards">${r.briefs.map(b=>`<div class="card"><h3>What ${esc(b.source==='perplexity'?'Perplexity':b.source==='grok'?'Grok':b.source)} found <span class="muted">· ${esc(b.model)}</span></h3><div style="white-space:pre-wrap">${esc(b.text)}</div>${(b.citations||[]).length?'<div class="sp"></div><div class="muted">'+b.citations.slice(0,8).map(u=>`<a style="color:inherit;text-decoration:underline" href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace('https://','').slice(0,60))}</a>`).join(' · ')+'</div>':''}</div>`).join('')}</div><div class="sp"></div>`}
 html+=`<div class="cards"><div class="card"><h3>Gaps found (in the Mind)</h3>${(r.gaps||[]).map(g=>`<div class="kv"><span><b>${esc(g.title)}</b> <span class="muted">${esc(g.why)}</span></span></div>`).join('')||'<span class="muted">none</span>'}<div class="sp"></div><div class="muted">Mind: +${r.gaps_recorded} gap(s), +${r.candidates_added} candidate(s), +${r.edges_added} link(s)${r.attractor&&r.attractor.edges_proposed!=null?' · Attractor proposed '+r.attractor.edges_proposed+' link(s)':''}. <a style="color:inherit;text-decoration:underline" href="#" onclick="showTab('mindmap',document.querySelector('#nav button[data-tab=mindmap]'));return false">Open the PC Mind Map</a></div></div>
@@ -3644,8 +3730,9 @@ async function siteAccess(n,a){try{await api('/api/sites/access',{method:'POST',
 async function siteLogout(n){if(!confirm('Sign out of '+n+'? Agents lose access until you sign in again.'))return;try{await api('/api/sites/logout',{method:'POST',body:{name:n}})}catch(e){toast(e.message)}loadSites()}
 async function siteRemove(n){if(!confirm('Remove '+n+' and its stored sign-in?'))return;try{await api('/api/sites/remove',{method:'POST',body:{name:n}})}catch(e){toast(e.message)}loadSites()}
 async function siteTry(n,t){const raw=prompt('Arguments for '+n+':'+t+' (JSON object). This really runs the tool — it may spend credits or post things.','{}');if(raw===null)return;let args;try{args=JSON.parse(raw||'{}')}catch(e){toast('Not valid JSON');return}const out=el('siteOut_'+n);out.style.display='block';out.textContent='Running '+t+'…';try{const r=await api('/api/sites/call',{method:'POST',body:{name:n,tool:t,args}});out.textContent=r.result}catch(e){out.textContent='Error: '+e.message}}
-async function loadConnections(){try{const m=await api('/api/mcp');el('mcpList').innerHTML=(m.raw.servers||[]).map((s,i)=>`<div class="kv"><span>${esc(s.name)} <span class="muted">${esc(s.command)} ${esc((s.args||[]).join(' '))}</span></span><button class="btn" onclick="toggleMcp('${esc(s.name)}',${s.enabled===false})">${s.enabled===false?'enable':'disable'}</button></div>`).join('')||'<span class="muted">No MCP client servers configured. Add .harness/mcp_servers.json; loaded only in developer/trusted workspaces.</span>';el('mcpNote').textContent=m.error?('Manifest error: '+m.error):'';if(el('adoptedList'))el('adoptedList').innerHTML=(m.adopted||[]).map(a=>`<div class="kv"><span><span class="badge">${esc(a.source||'adopted')}</span> <b>${esc(a.server)}</b> <span class="muted">${esc((a.tools||[]).join(', '))} · ${esc(a.kind)}</span></span><span class="badge ${a.status==='adopted'?'ok':'warn'}">${esc(a.status)}</span></div>`).join('')||'<span class="muted">No adopted tools active. Start a built tool with \`uh adopted start <candidate-id>\`.</span>';const h=await api('/api/hooks');el('hooksList').innerHTML=(h.hooks||[]).map((x,i)=>`<div class="kv"><span>${esc(x.event)} · <span class="muted">${esc(x.command)}</span></span><button class="btn" onclick="toggleHook(${i},${!x.enabled})">${x.enabled?'disable':'enable'}</button></div>`).join('')||'<span class="muted">No hooks configured.</span>';el('hookNote').textContent=h.trusted?'Workspace trusted — enabled hooks run.':'Workspace locked/untrusted — hooks are skipped until `uh trust`.';el('surfaces').textContent=JSON.stringify(m.server_surfaces,null,2);const c=await api('/api/capabilities');el('skillsPlays').innerHTML='<b>Skills</b><br>'+c.skills.map(s=>`${esc(s.name)} <span class="muted">[${esc(s.source)}]</span>`).join(' · ')+'<br><br><b>Built-in plays</b>: '+esc(c.plays.builtin.join(', '))+'<br><b>Custom plays</b>: '+esc(c.plays.custom.join(', ')||'(none)')+'<br><b>Roles</b>: '+esc(c.roles.join(', ')||'(none)')}catch(e){toast('Connections: '+e.message)}}
+async function loadConnections(){try{const m=await api('/api/mcp');const haveMcp=new Set((m.raw.servers||[]).map(s=>s.name));if(el('mcpPresets'))el('mcpPresets').innerHTML=(m.presets||[]).map(p=>`<div class="kv"><span><b>${esc(p.name)}</b> <span class="muted">${esc(p.notes)}</span></span>${haveMcp.has(p.name)?'<span class="badge ok">added</span>':`<button class="btn" onclick="addMcpPreset('${esc(p.id)}')">Add preset</button>`}</div>`).join('');el('mcpList').innerHTML=(m.raw.servers||[]).map((s,i)=>`<div class="kv"><span>${esc(s.name)} <span class="muted">${esc(s.command)} ${esc((s.args||[]).join(' '))}</span></span><button class="btn" onclick="toggleMcp('${esc(s.name)}',${s.enabled===false})">${s.enabled===false?'enable':'disable'}</button></div>`).join('')||'<span class="muted">No MCP client servers configured. Add .harness/mcp_servers.json; loaded only in developer/trusted workspaces.</span>';el('mcpNote').textContent=m.error?('Manifest error: '+m.error):'';if(el('adoptedList'))el('adoptedList').innerHTML=(m.adopted||[]).map(a=>`<div class="kv"><span><span class="badge">${esc(a.source||'adopted')}</span> <b>${esc(a.server)}</b> <span class="muted">${esc((a.tools||[]).join(', '))} · ${esc(a.kind)}</span></span><span class="badge ${a.status==='adopted'?'ok':'warn'}">${esc(a.status)}</span></div>`).join('')||'<span class="muted">No adopted tools active. Start a built tool with \`uh adopted start <candidate-id>\`.</span>';const h=await api('/api/hooks');el('hooksList').innerHTML=(h.hooks||[]).map((x,i)=>`<div class="kv"><span>${esc(x.event)} · <span class="muted">${esc(x.command)}</span></span><button class="btn" onclick="toggleHook(${i},${!x.enabled})">${x.enabled?'disable':'enable'}</button></div>`).join('')||'<span class="muted">No hooks configured.</span>';el('hookNote').textContent=h.trusted?'Workspace trusted — enabled hooks run.':'Workspace locked/untrusted — hooks are skipped until `uh trust`.';el('surfaces').textContent=JSON.stringify(m.server_surfaces,null,2);const c=await api('/api/capabilities');el('skillsPlays').innerHTML='<b>Skills</b><br>'+c.skills.map(s=>`${esc(s.name)} <span class="muted">[${esc(s.source)}]</span>`).join(' · ')+'<br><br><b>Built-in plays</b>: '+esc(c.plays.builtin.join(', '))+'<br><b>Custom plays</b>: '+esc(c.plays.custom.join(', ')||'(none)')+'<br><b>Roles</b>: '+esc(c.roles.join(', ')||'(none)')}catch(e){toast('Connections: '+e.message)}}
 async function toggleMcp(name,enabled){try{await api('/api/mcp/toggle',{method:'POST',body:{name,enabled}});toast('MCP server '+name+' '+(enabled?'enabled':'disabled'));loadConnections();loadOverview()}catch(e){toast(e.message)}}
+async function addMcpPreset(id){try{await api('/api/mcp/add-preset',{method:'POST',body:{preset:id}});toast('Added MCP server '+id+'. Its tools load in trusted workspaces.');loadConnections()}catch(e){toast(e.message)}}
 async function toggleHook(i,enabled){try{await api('/api/hooks/toggle',{method:'POST',body:{index:i,enabled}});toast('Hook updated');loadConnections()}catch(e){toast(e.message)}}
 async function loadTasks(){try{const t=await api('/api/tasks');el('taskRows').innerHTML=(t.tasks||[]).slice().reverse().map(x=>`<tr><td>${esc(x.id)}</td><td><span class="badge">${esc(x.status)}</span></td><td>${esc(x.title)}</td><td>${esc(x.role)}</td><td>${esc(x.worktree)}<br><span class="muted">${esc(x.note)}</span></td><td><div class="row">${x.status==='done'?'<button class="btn pri" onclick="taskAction(\'merge\',\''+esc(x.id)+'\')">merge</button>':''}<button class="btn" onclick="taskAction(\'set\',\''+esc(x.id)+'\',\'blocked\')">block</button></div></td></tr>`).join('')||'<tr><td colspan="6" class="muted">No tasks yet. Use `uh campaign` or `delegate`.</td></tr>'}catch(e){toast('Tasks: '+e.message)}}
 async function taskAction(action,id,status){try{await api('/api/tasks',{method:'POST',body:{action,id,status}});toast(action+' '+id);loadTasks();loadOverview()}catch(e){toast(e.message)}}
@@ -3716,7 +3803,7 @@ function renderOrchPlan(plan){
     if(el('constructTasks'))el('constructTasks').innerHTML='';
     return;
   }
-  const tasks=(plan.tasks||[]).map(t=>`<div class="taskrow"><div class="ttl">${esc(t.title)} <span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div><div class="desc">${esc(t.description||'')}</div>${t.note?`<div class="desc">${esc(t.note)}</div>`:''}</div>`).join('');
+  const tasks=(plan.tasks||[]).map(t=>`<div class="taskrow"><div class="ttl">${esc(t.title)} <span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span>${t.blast_radius!=null?` <span class="badge warn" title="${escAttr(t.codemap_note||'')}">blast ${t.blast_radius}</span>`:''}</div><div class="desc">${esc(t.description||'')}</div>${t.note?`<div class="desc">${esc(t.note)}</div>`:''}</div>`).join('');
   if(meta)meta.innerHTML=`<b>${esc(plan.project_name)}</b> <span class="muted">· ${esc(plan.model||'')} · ${esc(plan.created_at||'')}</span><div class="sp"></div><div>${esc(plan.summary||'')}</div><div class="sp"></div><div class="row">${(plan.stack||[]).map(x=>`<span class="badge">${esc(x)}</span>`).join('')}</div><div class="sp"></div><div class="muted">Goal: ${esc(plan.goal||'')}</div>${(plan.reuse||[]).length?`<div class="sp"></div><div><b>Reusing from this machine:</b> ${(plan.reuse||[]).map(r=>`<span class="badge ok" title="${escAttr(r.path)}">${esc(r.name||r.path)}</span> <span class="muted">${esc(r.why||'')}</span>`).join('<br>')}</div>`:''}`;
   if(prev)prev.innerHTML=`<b>${esc(plan.project_name)}</b><div class="muted">${esc(plan.summary||'')}</div><div class="sp"></div><div class="muted">${(plan.tasks||[]).length} task(s) · model ${esc(plan.model||'')}</div>${(plan.reuse||[]).length?`<div class="sp"></div><div><b>Reusing:</b> ${(plan.reuse||[]).map(r=>`<span class="badge ok" title="${escAttr((r.why||'')+' — '+r.path)}">${esc(r.name||r.path)}</span>`).join(' ')}</div>`:''}<div class="sp"></div>${(plan.tasks||[]).slice(0,4).map(t=>`<div class="kv"><span>${esc(t.title)}</span><span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div>`).join('')}`;
   if(el('constructTasks'))el('constructTasks').innerHTML=tasks||'<span class="muted">No tasks in plan.</span>';
@@ -3928,7 +4015,8 @@ function showMapDetail(n){
   const sel=mapSelected.has(p.path);
   const items=(p.contents||[]).slice(0,18).map(it=>`<div class="row"><span class="ic">${it.dir?'▸':'·'}</span><span class="nm">${esc(it.name)}</span><span class="sz">${it.dir?it.items+' items':fmtBytes(it.size)}</span></div>`).join('');
   box.style.display='block';
-  box.innerHTML=`<div class="row" style="justify-content:space-between"><b>${esc(p.name)}</b><span class="badge" style="color:${escAttr(p.color)};border-color:${escAttr(p.color)}55">${esc(p.kind)}</span></div><div class="muted">${esc(p.domain_label)} · ${p.files} files · ${fmtBytes(p.bytes)} · ${p.age_days}d ago${p.git?' · git':''}</div><div class="sp"></div><code class="path">${esc(p.path)}</code><div class="sp"></div><div class="row"><button class="btn ${sel?'':'pri'}" onclick="toggleMapSelection('${escAttr(p.path)}',${!sel})">${sel?'Deselect from Orchestrator':'Select for Orchestrator'}</button></div><div class="sp"></div><div class="muted">Top contents</div>${items||'<span class="muted">(empty)</span>'}`;
+  const cm=(mapData.codemaps||{})[p.path];const cmLine=cm?`<div class="muted">Code Map: ${cm.files} files · ${cm.symbols} symbols · ${cm.refs} refs · ${Math.round((cm.verified_share||0)*100)}% verified${cm.head_changed?' · stale':''}</div>`:'';
+  box.innerHTML=`<div class="row" style="justify-content:space-between"><b>${esc(p.name)}</b><span class="badge" style="color:${escAttr(p.color)};border-color:${escAttr(p.color)}55">${esc(p.kind)}</span></div><div class="muted">${esc(p.domain_label)} · ${p.files} files · ${fmtBytes(p.bytes)} · ${p.age_days}d ago${p.git?' · git':''}</div>${cmLine}<div class="sp"></div><code class="path">${esc(p.path)}</code><div class="sp"></div><div class="row"><button class="btn ${sel?'':'pri'}" onclick="toggleMapSelection('${escAttr(p.path)}',${!sel})">${sel?'Deselect from Orchestrator':'Select for Orchestrator'}</button></div><div class="sp"></div><div class="muted">Top contents</div>${items||'<span class="muted">(empty)</span>'}`;
 }
 function fmtBytes(b){if(b>=1073741824)return (b/1073741824).toFixed(1)+' GB';if(b>=1048576)return (b/1048576).toFixed(1)+' MB';if(b>=1024)return Math.round(b/1024)+' KB';return (b||0)+' B'}
 function renderMapSelected(){
@@ -3946,7 +4034,7 @@ async function toggleMapSelection(path,selected){
 async function loadMindMap(refresh){
   updateMapBadge(true,'Connecting map…');
   try{
-    const d=await api('/api/mindmap'+(refresh?'?refresh=1':''));mapData=d.map;mapSelected=new Set(d.selected||[]);
+    const d=await api('/api/mindmap'+(refresh?'?refresh=1':''));mapData=d.map;mapData.codemaps=d.codemaps||{};mapSelected=new Set(d.selected||[]);
     buildMapGraph();renderMapLegend();renderMapSelected();
     el('mapSummary').textContent=(mapData.projects||[]).length+' projects · '+(mapData.domains||[]).length+' domains · root '+mapData.root+' · updated '+mapData.generated_at;
     updateMapBadge(d.orchestrator_connected!==false,'Connected to Orchestrator');

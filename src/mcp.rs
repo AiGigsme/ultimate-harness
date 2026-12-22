@@ -60,7 +60,7 @@ pub fn handle_rpc(ctx: &ToolContext, allowed: &[String], msg: &Value) -> Option<
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "ultimate-harness", "version": VERSION},
-                "instructions": "Ultimate Harness exposes deterministic project understanding, file reads, literal search, memory recall, git inspection, skills, and (when explicitly enabled) guarded writes and build/test commands. Call project_map first for an oriented snapshot."
+                "instructions": "Ultimate Harness exposes deterministic project understanding, local Code Map queries (code_find, code_explore, code_callers, code_impact, code_tests), file reads, literal search, memory recall, git inspection, skills, and (when explicitly enabled) guarded writes and build/test commands. Call project_map or code_find first for an oriented snapshot."
             }),
         )),
         "ping" => Some(rpc_result(id, json!({}))),
@@ -253,6 +253,15 @@ mod tests {
             .collect();
         assert!(names.contains(&"project_map"));
         assert!(names.contains(&"read_file"));
+        for name in [
+            "code_find",
+            "code_explore",
+            "code_callers",
+            "code_impact",
+            "code_tests",
+        ] {
+            assert!(names.contains(&name), "MCP read tools missing {name}");
+        }
         assert!(!names.contains(&"write_file"));
         assert!(!names.contains(&"run_command"));
         assert!(!names.contains(&"run_test"));

@@ -10,6 +10,7 @@ pub mod bench;
 pub mod builds;
 pub mod campaign;
 pub mod cli;
+pub mod codemap;
 pub mod config;
 pub mod context;
 pub mod credentials;

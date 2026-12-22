@@ -318,6 +318,10 @@ pub fn load_custom_tools(paths: &HarnessPaths) -> Result<Vec<CustomTool>, String
 /// (exposed to the model as `custom_<name>`).
 pub fn tool_definitions_for(paths: &HarnessPaths) -> Result<Vec<ToolDefinition>, String> {
     let mut defs = tool_definitions();
+    let codemap_enabled = crate::codemap::options_for_paths(paths).is_some();
+    if !codemap_enabled {
+        defs.retain(|d| !d.name.starts_with("code_"));
+    }
     for t in load_custom_tools(paths)? {
         let desc = if t.description.trim().is_empty() {
             format!(
@@ -666,6 +670,55 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
         ),
         def(
+            "code_find",
+            "Find code symbols (functions, methods, structs, classes, tests) by name or keyword in the local Code Map. Returns signatures with file:line; prefer this over listing directories or reading files.",
+            obj(
+                json!({
+                    "query": {"type": "string", "description": "Symbol name or keyword (substring; exact and prefix names rank first)"},
+                    "limit": {"type": "integer", "description": "Maximum symbols (default 10, max 50)"}
+                }),
+                &["query"],
+            ),
+        ),
+        def(
+            "code_explore",
+            "Explore one symbol in the local Code Map: definition snippet, one-hop callers and callees, blast radius and covering tests. Use before opening a file.",
+            obj(
+                json!({"query": {"type": "string", "description": "Symbol name, id, or file:name"}}),
+                &["query"],
+            ),
+        ),
+        def(
+            "code_callers",
+            "Find callers of a symbol in the local Code Map, up to N hops, with file:line and whether each edge is compiler-verified.",
+            obj(
+                json!({
+                    "query": {"type": "string", "description": "Symbol name or id"},
+                    "hops": {"type": "integer", "description": "Reverse call depth (default 2, max 6)"}
+                }),
+                &["query"],
+            ),
+        ),
+        def(
+            "code_impact",
+            "Blast radius for a symbol or file: dependents by hop in the local Code Map plus affected tests and a filtered test command (or run_all when the map cannot decide).",
+            obj(
+                json!({
+                    "query": {"type": "string", "description": "Symbol name/id or workspace-relative file path"},
+                    "depth": {"type": "integer", "description": "Dependent depth (default 3, max 6)"}
+                }),
+                &["query"],
+            ),
+        ),
+        def(
+            "code_tests",
+            "Select the covering tests for a symbol or workspace-relative file using the local Code Map, with a filtered command. Falls back to run_all=true when manifests/build files or unknown files changed.",
+            obj(
+                json!({"query": {"type": "string", "description": "Symbol name/id or workspace-relative file path"}}),
+                &["query"],
+            ),
+        ),
+        def(
             "delegate",
             "Delegate a self-contained coding task to a child agent session in an isolated git worktree/branch. Uses the configured hierarchy worker model by default (if set), otherwise inherits the parent model. Returns evidence and changed files without modifying the parent workspace; merge later with `uh tasks merge <id>`.",
             obj(
@@ -692,6 +745,11 @@ pub fn mcp_read_tools() -> Vec<&'static str> {
         "recall",
         "load_skill",
         "mind_query",
+        "code_find",
+        "code_explore",
+        "code_callers",
+        "code_impact",
+        "code_tests",
     ]
 }
 
@@ -1807,6 +1865,92 @@ fn handle_report_gap_in(ctx: &ToolContext, args: &Value, dir: &Path) -> ToolResu
     }
 }
 
+fn codemap_opts(ctx: &ToolContext) -> Result<Option<crate::codemap::CodeMapOptions>, String> {
+    Ok(crate::codemap::options_for_paths(&ctx.paths))
+}
+
+fn codemap_tool(
+    ctx: &ToolContext,
+    _args: &Value,
+    run: impl FnOnce(&crate::codemap::CodeMap, &crate::codemap::CodeMapOptions) -> Result<Value, String>,
+) -> ToolResult {
+    let Some(opts) = (match codemap_opts(ctx) {
+        Ok(o) => o,
+        Err(e) => return ToolResult::err(e),
+    }) else {
+        return ToolResult::err(
+            "Code Map is disabled for this workspace (codemap.enabled=false). Enable it in .harness/config.json to use code_* tools.",
+        );
+    };
+    let (map, mut warnings) =
+        match crate::codemap::load_fresh_at(&crate::util::harness_home(), ctx.root(), &opts) {
+            Ok(v) => v,
+            Err(e) => return ToolResult::err(format!("code map unavailable: {e}")),
+        };
+    match run(&map, &opts) {
+        Ok(mut v) => {
+            if !warnings.is_empty() {
+                v["warnings"] = json!(std::mem::take(&mut warnings));
+            }
+            ToolResult::ok(serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()))
+        }
+        Err(e) => ToolResult::err(e),
+    }
+}
+
+fn handle_code_find(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let query = match require_str(args, "query") {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(e),
+    };
+    let limit = opt_usize(args, "limit").unwrap_or(10);
+    codemap_tool(ctx, args, |map, _| {
+        Ok(crate::codemap::query::find(map, query, limit))
+    })
+}
+
+fn handle_code_explore(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let query = match require_str(args, "query") {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(e),
+    };
+    codemap_tool(ctx, args, |map, _| {
+        Ok(crate::codemap::query::explore(map, ctx.root(), query))
+    })
+}
+
+fn handle_code_callers(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let query = match require_str(args, "query") {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(e),
+    };
+    let hops = opt_usize(args, "hops").unwrap_or(2);
+    codemap_tool(ctx, args, |map, _| {
+        Ok(crate::codemap::query::callers(map, query, hops))
+    })
+}
+
+fn handle_code_impact(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let query = match require_str(args, "query") {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(e),
+    };
+    let depth = opt_usize(args, "depth").unwrap_or(3);
+    codemap_tool(ctx, args, |map, _| {
+        Ok(crate::codemap::query::impact(map, ctx.root(), query, depth))
+    })
+}
+
+fn handle_code_tests(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let query = match require_str(args, "query") {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(e),
+    };
+    codemap_tool(ctx, args, |map, _| {
+        Ok(crate::codemap::query::tests(map, ctx.root(), query))
+    })
+}
+
 /// Execute one tool call. Never panics; all failures return a ToolResult error.
 pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
     let empty = json!({});
@@ -1848,6 +1992,11 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
         "load_skill" => handle_load_skill(ctx, args),
         "mind_query" => handle_mind_query(ctx, args),
         "report_gap" => handle_report_gap(ctx, args),
+        "code_find" => handle_code_find(ctx, args),
+        "code_explore" => handle_code_explore(ctx, args),
+        "code_callers" => handle_code_callers(ctx, args),
+        "code_impact" => handle_code_impact(ctx, args),
+        "code_tests" => handle_code_tests(ctx, args),
         other if other.starts_with("custom_") => handle_custom_tool(ctx, other, args),
         other => ToolResult::err(format!("Unknown tool `{other}`")).mark_unknown_tool(),
     }
@@ -2348,9 +2497,19 @@ mod mind_tool_tests {
     #[test]
     fn mind_tools_registered_schemas_and_mcp_lists() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 19);
+        assert_eq!(defs.len(), 24);
         assert!(defs.iter().any(|d| d.name == "mind_query"));
         assert!(defs.iter().any(|d| d.name == "report_gap"));
+        for name in [
+            "code_find",
+            "code_explore",
+            "code_callers",
+            "code_impact",
+            "code_tests",
+        ] {
+            assert!(defs.iter().any(|d| d.name == name), "missing {name}");
+            assert!(mcp_read_tools().contains(&name), "MCP missing {name}");
+        }
         assert!(mcp_read_tools().contains(&"mind_query"));
         assert!(mcp_write_tools().contains(&"report_gap"));
         assert!(!mcp_read_tools().contains(&"report_gap"));
