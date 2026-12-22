@@ -1340,9 +1340,24 @@ fn api(
             json_ok(json!({"ok": true, "state": st.clone()}))
         }
         ("POST", "/api/constructor/start") => {
-            let path = parsed
-                .get("path")
-                .and_then(|v| v.as_str())
+            // Builds → Update: always edit that build in place.
+            let update_target = {
+                let st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                st.update_target.clone().filter(|_| {
+                    st.plan
+                        .as_ref()
+                        .map(|p| p.goal.starts_with("Update the existing project"))
+                        .unwrap_or(false)
+                })
+            };
+            let path = update_target
+                .clone()
+                .or_else(|| {
+                    parsed
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
@@ -1645,6 +1660,7 @@ fn api(
                         st.selected.insert(0, b.dest.clone());
                     }
                     st.goal = goal.clone();
+                    st.update_target = Some(b.dest.clone());
                     crate::orchestrator::persist_locked(&st);
                     Ok(json!({"ok": true, "goal": goal, "dest": b.dest}))
                 }
@@ -3551,6 +3567,7 @@ function renderOrchPlan(plan){
   if(el('constructTasks'))el('constructTasks').innerHTML=tasks||'<span class="muted">No tasks in plan.</span>';
   const cr=el('constructPath');
   if(cr&&!cr.value.trim()&&orchData&&orchData.suggested_destination)cr.value=orchData.suggested_destination;
+  if(cr&&orchData&&orchData.state&&orchData.state.update_target&&orchData.state.plan&&String(orchData.state.plan.goal||'').startsWith('Update the existing project')){cr.value=orchData.state.update_target;cr.title='Updating this build in place (set by Builds → Update)';}
 }
 function taskStatusClass(st){st=(st||'pending').toLowerCase();if(st==='done'||st==='merged')return 'ok';if(st==='failed')return 'bad';if(st==='running'||st==='partial'||st==='no_changes'||st==='merged_unverified'||st==='needs_tests')return 'warn';return ''}
 function renderOrchChat(conv){

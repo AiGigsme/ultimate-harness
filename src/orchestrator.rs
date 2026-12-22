@@ -207,6 +207,10 @@ pub struct ControlState {
     pub constructor: Option<ConstructorJob>,
     #[serde(default)]
     pub updated_at: String,
+    /// Set by Builds → Update: the build folder the next construction must
+    /// edit in place (the destination box is ignored while this is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_target: Option<String>,
 }
 
 pub fn state_path() -> PathBuf {
