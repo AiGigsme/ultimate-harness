@@ -1587,6 +1587,7 @@ fn api(
             "/api/builds/run"
             | "/api/builds/build"
             | "/api/builds/schedule"
+            | "/api/builds/schedule-set"
             | "/api/builds/open"
             | "/api/builds/log"
             | "/api/builds/run-command"
@@ -1616,6 +1617,15 @@ fn api(
                     .map(|m| json!({"ok": true, "message": m}))
                 }
                 "/api/builds/open" => crate::builds::open_folder(&b).map(|_| json!({"ok": true})),
+                "/api/builds/schedule-set" => {
+                    match serde_json::from_value::<crate::builds::ScheduleSpec>(
+                        parsed.get("spec").cloned().unwrap_or(Value::Null),
+                    ) {
+                        Ok(spec) => crate::builds::set_schedule(&b, &spec)
+                            .map(|m| json!({"ok": true, "message": m})),
+                        Err(e) => Err(format!("bad schedule: {e}")),
+                    }
+                }
                 "/api/builds/log" => {
                     let run = parsed.get("run").and_then(|v| v.as_str()).unwrap_or("");
                     crate::builds::run_log(&dest, run).map(|log| json!({"ok": true, "log": log}))
@@ -3451,8 +3461,11 @@ async function loadCaps(){try{const c=await api('/api/capabilities');el('capsJso
 let sitePoll=null;
 let buildsPoll=null,buildsCache=[];
 function buildCard(b){const sch=b.schedule;const runs=b.runs||[];const running=runs.some(r=>r.status==='running');
-const schLine=sch?`<div class="kv"><span><b>When it runs:</b> ${esc(sch.when)} <span class="muted">(${esc(sch.label)})</span></span><span>${sch.loaded?'<span class="badge ok">schedule on</span>':sch.installed?'<span class="badge warn">installed, not loaded</span>':'<span class="badge">schedule off</span>'} <button class="btn" onclick="buildSchedule('${esc(b.id)}',${!sch.loaded})">${sch.loaded?'Turn schedule off':'Turn schedule on'}</button></span></div>`:'<div class="kv"><span><b>When it runs:</b> <span class="muted">no schedule file — runs when you click Run now</span></span></div>';
-const runRows=runs.map(r=>`<div class="kv"><span><span class="badge ${r.status==='ok'?'ok':r.status==='running'||r.status==='dry-run'?'warn':'bad'}">${esc(r.status==='dry-run'?'dry run — nothing sent':r.status)}</span> ${esc(r.label||r.kind)} · ${esc(r.started_at||'')}${r.exit_code!=null?' · exit '+esc(String(r.exit_code)):''}</span><button class="btn" onclick="buildLog('${esc(b.id)}','${esc(r.id)}')">Log</button></div>`).join('')||'<span class="muted">No runs from UH yet.</span>';
+const sp=(sch&&sch.spec)||{freq:'daily',hour:9,minute:0,weekday:1,day:1};const h12=((sp.hour%12)||12),ampm=sp.hour>=12?'PM':'AM';const bid=esc(b.id);
+const opt=(v,l,cur)=>`<option value="${v}" ${String(v)===String(cur)?'selected':''}>${l}</option>`;
+const editor=`<span class="row" style="gap:6px;flex-wrap:wrap"><select id="sf_${bid}" onchange="schedToggle('${bid}')">${[['daily','Every day'],['every2','Every other day'],['every3','Every 3 days'],['weekly','Once a week'],['monthly','Once a month']].map(([v,l])=>opt(v,l,sp.freq)).join('')}</select><select id="sw_${bid}" style="display:${sp.freq==='weekly'?'':'none'}">${['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'].map((l,i)=>opt(i,l,sp.weekday)).join('')}</select><select id="sd_${bid}" style="display:${sp.freq==='monthly'?'':'none'}">${Array.from({length:31},(_,i)=>opt(i+1,'day '+(i+1),sp.day)).join('')}</select> at <select id="sh_${bid}">${Array.from({length:12},(_,i)=>opt(i+1,i+1,h12)).join('')}</select>:<select id="sm_${bid}">${Array.from({length:12},(_,i)=>opt(i*5,String(i*5).padStart(2,'0'),sp.minute-(sp.minute%5))).join('')}</select><select id="sa_${bid}">${opt('AM','AM',ampm)}${opt('PM','PM',ampm)}</select><button class="btn" onclick="schedSave('${bid}')">${sch?'Save time':'Create schedule'}</button></span>`;
+const schLine=`<div class="kv"><span><b>When it runs:</b> ${sch?esc(sch.when):'<span class="muted">only when you click Run now</span>'}</span>${sch?`<span>${sch.loaded?'<span class="badge ok">schedule on</span>':sch.installed?'<span class="badge warn">installed, not loaded</span>':'<span class="badge">schedule off</span>'} <button class="btn" onclick="buildSchedule('${bid}',${!sch.loaded})">${sch.loaded?'Turn schedule off':'Turn schedule on'}</button></span>`:''}</div><div class="kv"><span><b>${sch?'Change to:':'Run it on a schedule:'}</b> ${editor}</span></div>`;
+const runRows=runs.map(r=>`<div class="kv"><span><span class="badge ${r.status==='ok'?'ok':r.status==='running'||r.status==='dry-run'?'warn':'bad'}">${esc(r.status==='dry-run'?'dry run — nothing sent':r.status)}</span> ${esc(r.label||r.kind)} · ${esc(r.started_at||'')}${r.exit_code!=null?' · exit '+esc(String(r.exit_code)):''}</span><span>${(r.status==='failed'||r.status==='dry-run'||r.status==='timeout')?`<button class="btn pri" onclick="buildFix('${esc(b.id)}','${esc(r.id)}')">Fix with UH</button> `:''}<button class="btn" onclick="buildLog('${esc(b.id)}','${esc(r.id)}')">Log</button></span></div>`).join('')||'<span class="muted">No runs from UH yet.</span>';
 const st=b.status==='found'?'':b.status;
 return `<div class="card"><h3>${esc(b.name)} ${st?`<span class="badge ${st==='done'?'ok':st==='failed'?'bad':'warn'}">${esc(st)}</span>`:''}${b.empty?' <span class="badge">empty project</span>':''}${b.exists?'':' <span class="badge bad">folder missing</span>'}</h3>
 <div>${esc(b.summary||'(no description yet)')}</div><div class="sp"></div>
@@ -3465,6 +3478,9 @@ ${b.scheduled_output?`<details><summary>Last scheduled output</summary><pre styl
 ${b.readme?`<details><summary>README</summary><pre style="white-space:pre-wrap">${esc(b.readme)}</pre></details>`:''}
 ${(b.history||[]).length?`<details><summary>History</summary>${(b.history||[]).map(h=>`<div class="muted">${esc(h)}</div>`).join('')}</details>`:''}
 <pre id="buildOut_${esc(b.id)}" style="display:none;white-space:pre-wrap;max-height:420px;overflow:auto"></pre></div><div class="sp"></div>`}
+function schedToggle(id){const f=el('sf_'+id).value;el('sw_'+id).style.display=f==='weekly'?'':'none';el('sd_'+id).style.display=f==='monthly'?'':'none'}
+async function schedSave(id){let h=parseInt(el('sh_'+id).value,10)%12;if(el('sa_'+id).value==='PM')h+=12;const spec={freq:el('sf_'+id).value,hour:h,minute:parseInt(el('sm_'+id).value,10),weekday:parseInt(el('sw_'+id).value,10),day:parseInt(el('sd_'+id).value,10)};try{const r=await api('/api/builds/schedule-set',{method:'POST',body:{id,spec}});toast(r.message)}catch(e){toast(e.message)}loadBuilds()}
+async function buildFix(id,run){let log='';try{log=(await api('/api/builds/log',{method:'POST',body:{id,run}})).log||''}catch(e){}const tail=log.split('\n').filter(l=>l.trim()).slice(-25).join('\n');const b=buildsCache.find(x=>x.id===id);const change=prompt('UH will plan a fix for '+(b?b.name:id)+' from this failure. Add anything you know (optional):','');if(change===null)return;const text='Fix this failure from Run now so the program does its job for real (no dry run). '+(change.trim()?'Note from the user: '+change.trim()+'. ':'')+'Last output:\n'+tail.slice(-3000);try{const r=await api('/api/builds/update',{method:'POST',body:{id,change:text}});const btn=document.querySelector('#nav button[data-tab=orchestrator]');showTab('orchestrator',btn);el('orchInput').value=r.goal;await generateOrchPlan();el('constructPath').value=r.dest;toast('Fix plan ready — open Constructor and click Start Construction (it edits '+(b?b.name:id)+' in place)')}catch(e){toast(e.message)}}
 async function loadBuilds(){try{const d=await api('/api/builds');buildsCache=d.builds||[];const main=buildsCache.filter(b=>b.usable||(b.runs||[]).length),rest=buildsCache.filter(b=>!(b.usable||(b.runs||[]).length));el('buildList').innerHTML=(main.map(buildCard).join('')+(rest.length?`<details class="card"><summary><b>Not runnable yet (${rest.length})</b> <span class="muted">— no run command or schedule detected. Open one and set a run command, or delete what you don't need.</span></summary><div class="sp"></div>${rest.map(buildCard).join('')}</details>`:''))||'<div class="card muted">No builds yet. Finish a Constructor job and it appears here.</div>';el('buildsStatus').textContent=buildsCache.length+' build(s)';const running=buildsCache.some(b=>(b.runs||[]).some(r=>r.status==='running'));if(running&&!buildsPoll)buildsPoll=setInterval(loadBuilds,2500);if(!running&&buildsPoll){clearInterval(buildsPoll);buildsPoll=null}}catch(e){toast('Builds: '+e.message)}}
 async function buildRun(id){const b=buildsCache.find(x=>x.id===id);if(!confirm('Run '+(b?b.name:id)+' now on this Mac?\n\n'+(b&&(b.run_command||b.run_display)||'')+'\n\nBots may spend credits (e.g. Suno) or post things.'))return;try{const r=await api('/api/builds/run',{method:'POST',body:{id}});toast('Started');await loadBuilds();buildLog(id,r.run)}catch(e){toast(e.message)}}
 async function buildBuild(id){try{const r=await api('/api/builds/build',{method:'POST',body:{id}});toast('Building…');await loadBuilds();buildLog(id,r.run)}catch(e){toast(e.message)}}

@@ -353,6 +353,125 @@ pub struct Schedule {
     pub stderr_path: String,
     pub installed: bool,
     pub loaded: bool,
+    /// Editable form of the timing (None when the plist uses something the
+    /// editor does not express, e.g. StartInterval).
+    pub spec: Option<ScheduleSpec>,
+    pub working_dir: String,
+}
+
+/// What the Builds schedule editor sets.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScheduleSpec {
+    /// daily | every2 | every3 | weekly | monthly
+    pub freq: String,
+    pub hour: u8,
+    pub minute: u8,
+    #[serde(default)]
+    pub weekday: u8,
+    #[serde(default = "one")]
+    pub day: u8,
+}
+
+fn one() -> u8 {
+    1
+}
+
+impl ScheduleSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(
+            self.freq.as_str(),
+            "daily" | "every2" | "every3" | "weekly" | "monthly"
+        ) {
+            return Err("frequency must be daily, every2, every3, weekly or monthly".into());
+        }
+        if self.hour > 23 || self.minute > 59 || self.weekday > 6 || !(1..=31).contains(&self.day) {
+            return Err("time or day out of range".into());
+        }
+        Ok(())
+    }
+
+    fn calendar_xml(&self) -> String {
+        let dict = |extra: &str| {
+            format!(
+                "\t<dict>\n{extra}\t\t<key>Hour</key>\n\t\t<integer>{}</integer>\n\t\t<key>Minute</key>\n\t\t<integer>{}</integer>\n\t</dict>\n",
+                self.hour, self.minute
+            )
+        };
+        match self.freq.as_str() {
+            "weekly" => dict(&format!(
+                "\t\t<key>Weekday</key>\n\t\t<integer>{}</integer>\n",
+                self.weekday
+            )),
+            "monthly" => dict(&format!(
+                "\t\t<key>Day</key>\n\t\t<integer>{}</integer>\n",
+                self.day
+            )),
+            "every2" | "every3" => {
+                let step = if self.freq == "every2" { 2 } else { 3 };
+                let mut out = String::from("\t<array>\n");
+                for d in (1..=31).step_by(step) {
+                    out.push_str(&dict(&format!(
+                        "\t\t<key>Day</key>\n\t\t<integer>{d}</integer>\n"
+                    )));
+                }
+                out.push_str("\t</array>\n");
+                out
+            }
+            _ => dict(""),
+        }
+    }
+}
+
+fn spec_from_dicts(dicts: &[Vec<(String, i64)>]) -> Option<ScheduleSpec> {
+    let g = |d: &Vec<(String, i64)>, k: &str| d.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
+    let first = dicts.first()?;
+    let hour = g(first, "Hour")? as u8;
+    let minute = g(first, "Minute").unwrap_or(0) as u8;
+    if dicts.len() > 1 {
+        let days: Vec<i64> = dicts.iter().filter_map(|d| g(d, "Day")).collect();
+        let step = if days.len() >= 2 {
+            days[1] - days[0]
+        } else {
+            0
+        };
+        let freq = match step {
+            2 => "every2",
+            3 => "every3",
+            _ => return None,
+        };
+        return Some(ScheduleSpec {
+            freq: freq.into(),
+            hour,
+            minute,
+            weekday: 0,
+            day: 1,
+        });
+    }
+    if let Some(w) = g(first, "Weekday") {
+        return Some(ScheduleSpec {
+            freq: "weekly".into(),
+            hour,
+            minute,
+            weekday: w.rem_euclid(7) as u8,
+            day: 1,
+        });
+    }
+    if let Some(d) = g(first, "Day") {
+        return Some(ScheduleSpec {
+            freq: "monthly".into(),
+            hour,
+            minute,
+            weekday: 0,
+            day: d as u8,
+        });
+    }
+    Some(ScheduleSpec {
+        freq: "daily".into(),
+        hour,
+        minute,
+        weekday: 0,
+        day: 1,
+    })
 }
 
 fn plist_string_after(text: &str, key: &str) -> Option<String> {
@@ -416,6 +535,16 @@ fn ints_in_dict(d: &str) -> Vec<(String, i64)> {
     out
 }
 
+fn hm(h: i64, m: i64) -> String {
+    let (h12, ap) = match h {
+        0 => (12, "AM"),
+        1..=11 => (h, "AM"),
+        12 => (12, "PM"),
+        _ => (h - 12, "PM"),
+    };
+    format!("{h12}:{m:02} {ap}")
+}
+
 fn describe_calendar(dicts: &[Vec<(String, i64)>]) -> String {
     const DAYS: [&str; 7] = [
         "Sunday",
@@ -431,8 +560,8 @@ fn describe_calendar(dicts: &[Vec<(String, i64)>]) -> String {
         .map(|d| {
             let g = |k: &str| d.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
             let time = match (g("Hour"), g("Minute")) {
-                (Some(h), Some(m)) => format!("at {h:02}:{m:02}"),
-                (Some(h), None) => format!("at {h:02}:00"),
+                (Some(h), Some(m)) => format!("at {}", hm(h, m)),
+                (Some(h), None) => format!("at {}", hm(h, 0)),
                 (None, Some(m)) => format!("at minute {m} of every hour"),
                 (None, None) => "every minute".into(),
             };
@@ -464,6 +593,7 @@ pub fn parse_plist(text: &str) -> Option<Schedule> {
     } else if let Some(p) = plist_string_after(text, "Program") {
         program.push(p);
     }
+    let mut spec = None;
     let when = if let Some(block) = plist_block_after(text, "StartCalendarInterval") {
         let dicts: Vec<Vec<(String, i64)>> = if text
             [text.find("<key>StartCalendarInterval</key>").unwrap_or(0)..]
@@ -479,7 +609,18 @@ pub fn parse_plist(text: &str) -> Option<Schedule> {
         } else {
             vec![ints_in_dict(block)]
         };
-        describe_calendar(&dicts)
+        spec = spec_from_dicts(&dicts);
+        match spec.as_ref().map(|s| s.freq.as_str()) {
+            Some("every2") | Some("every3") => {
+                let s = spec.as_ref().unwrap();
+                format!(
+                    "Every {} days at {}",
+                    if s.freq == "every2" { 2 } else { 3 },
+                    hm(s.hour as i64, s.minute as i64)
+                )
+            }
+            _ => describe_calendar(&dicts),
+        }
     } else if let Some(n) =
         plist_block_after(text, "StartInterval").and_then(|n| n.trim().parse::<u64>().ok())
     {
@@ -504,6 +645,8 @@ pub fn parse_plist(text: &str) -> Option<Schedule> {
         stderr_path: plist_string_after(text, "StandardErrorPath").unwrap_or_default(),
         installed: false,
         loaded: false,
+        spec,
+        working_dir: plist_string_after(text, "WorkingDirectory").unwrap_or_default(),
     })
 }
 
@@ -586,7 +729,12 @@ pub fn schedule_on(b: &Build) -> Result<String, String> {
     let prog = s.program.first().ok_or("plist has no ProgramArguments")?;
     let canon_dest = fs::canonicalize(&dest).unwrap_or(dest.clone());
     let prog_path = PathBuf::from(prog);
-    let in_project = prog_path.starts_with(&dest)
+    // Schedules UH wrote itself run the build's command from its folder.
+    let uh_generated = s.label.starts_with("com.uh.build.")
+        && prog == "/bin/sh"
+        && Path::new(&s.working_dir) == dest;
+    let in_project = uh_generated
+        || prog_path.starts_with(&dest)
         || fs::canonicalize(&prog_path)
             .map(|p| p.starts_with(&canon_dest))
             .unwrap_or(false);
@@ -623,6 +771,101 @@ pub fn schedule_on(b: &Build) -> Result<String, String> {
         ));
     }
     Ok(format!("Scheduled: {} ({})", s.when, s.label))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Replace the value element after `<key>KEY</key>` (dict/array/integer).
+fn replace_plist_value(text: &str, key: &str, new_value: &str) -> Option<String> {
+    let k = format!("<key>{key}</key>");
+    let i = text.find(&k)? + k.len();
+    let rest = &text[i..];
+    let t = rest.trim_start();
+    let lead = rest.len() - t.len();
+    let (open, close) = ["<dict>", "<array>", "<integer>"]
+        .iter()
+        .zip(["</dict>", "</array>", "</integer>"])
+        .find(|(o, _)| t.starts_with(**o))
+        .map(|(o, c)| (*o, c))?;
+    let _ = open;
+    let end = t.find(close)? + close.len();
+    Some(format!(
+        "{}\n{}{}",
+        &text[..i],
+        new_value.trim_end(),
+        &text[i + lead + end..]
+    ))
+}
+
+/// Set when a build runs. Edits its plist (or writes one under launchd/ if it
+/// has none) and reloads it when the schedule is on.
+pub fn set_schedule(b: &Build, spec: &ScheduleSpec) -> Result<String, String> {
+    spec.validate()?;
+    let dest = PathBuf::from(&b.dest);
+    let cal = spec.calendar_xml();
+    let existing = detect_schedule(&dest);
+    let (path, was_on) = match &existing {
+        Some(s) => {
+            let text = fs::read_to_string(&s.plist).map_err(|e| e.to_string())?;
+            let mut next = text.replace(
+                "<key>StartInterval</key>",
+                "<key>UHDisabledStartInterval</key>",
+            );
+            next = match replace_plist_value(&next, "StartCalendarInterval", &cal) {
+                Some(t) => t,
+                None => {
+                    let at = next
+                        .rfind("</dict>")
+                        .ok_or("plist has no closing </dict>")?;
+                    format!(
+                        "{}\t<key>StartCalendarInterval</key>\n{}{}",
+                        &next[..at],
+                        cal,
+                        &next[at..]
+                    )
+                }
+            };
+            fs::write(&s.plist, next).map_err(|e| e.to_string())?;
+            (PathBuf::from(&s.plist), s.loaded || s.installed)
+        }
+        None => {
+            let (argv, _) = run_argv(b)?;
+            let label = format!("com.uh.build.{}", b.id);
+            let cmd = shell_join(&argv);
+            let log = runs_dir(&dest).join("scheduled.log");
+            let _ = fs::create_dir_all(runs_dir(&dest));
+            let text = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{label}</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n\t\t<string>{}</string>\n\t</array>\n\t<key>WorkingDirectory</key>\n\t<string>{}</string>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>PATH</key>\n\t\t<string>{}</string>\n\t</dict>\n\t<key>StandardOutPath</key>\n\t<string>{}</string>\n\t<key>StandardErrorPath</key>\n\t<string>{}</string>\n\t<key>StartCalendarInterval</key>\n{cal}</dict>\n</plist>\n",
+                xml_escape(&cmd),
+                xml_escape(&b.dest),
+                xml_escape(&run_env_path()),
+                xml_escape(&log.to_string_lossy()),
+                xml_escape(&log.to_string_lossy()),
+            );
+            let dir = dest.join("launchd");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let p = dir.join(format!("{label}.plist"));
+            fs::write(&p, text).map_err(|e| e.to_string())?;
+            (p, false)
+        }
+    };
+    let parsed = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| parse_plist(&t))
+        .ok_or("could not read the schedule back")?;
+    if was_on {
+        schedule_on(b)?;
+        return Ok(format!("Schedule saved and reloaded: {}", parsed.when));
+    }
+    Ok(format!(
+        "Schedule saved: {} (turn it on to start)",
+        parsed.when
+    ))
 }
 
 pub fn schedule_off(b: &Build) -> Result<String, String> {
@@ -1042,12 +1285,70 @@ mod tests {
 </dict></plist>"#;
 
     #[test]
+    fn schedule_editor_round_trips_every_frequency() {
+        for (freq, want) in [
+            ("daily", "Every day at 6:30 PM"),
+            ("every2", "Every 2 days at 6:30 PM"),
+            ("every3", "Every 3 days at 6:30 PM"),
+            ("weekly", "Every Friday at 6:30 PM"),
+            ("monthly", "Monthly on day 15 at 6:30 PM"),
+        ] {
+            let spec = ScheduleSpec {
+                freq: freq.into(),
+                hour: 18,
+                minute: 30,
+                weekday: 5,
+                day: 15,
+            };
+            let text =
+                replace_plist_value(PLIST, "StartCalendarInterval", &spec.calendar_xml()).unwrap();
+            let s = parse_plist(&text).unwrap();
+            assert_eq!(s.when, want, "{freq}");
+            assert_eq!(s.spec.as_ref().unwrap().freq, freq);
+            assert_eq!(s.label, "com.uh.colombian-suno-daily", "rest of plist kept");
+        }
+        assert!(
+            ScheduleSpec {
+                freq: "hourly".into(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn set_schedule_writes_a_plist_when_there_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = Build {
+            id: "demo".into(),
+            name: "demo".into(),
+            dest: tmp.path().to_string_lossy().to_string(),
+            run_command: "echo hi".into(),
+            ..Default::default()
+        };
+        let spec = ScheduleSpec {
+            freq: "weekly".into(),
+            hour: 7,
+            minute: 5,
+            weekday: 1,
+            day: 1,
+        };
+        let msg = set_schedule(&b, &spec).unwrap();
+        assert!(msg.contains("Every Monday at 7:05 AM"), "{msg}");
+        let s = detect_schedule(tmp.path()).unwrap();
+        assert_eq!(s.label, "com.uh.build.demo");
+        assert_eq!(s.program[0], "/bin/sh");
+        assert_eq!(s.working_dir, b.dest);
+    }
+
+    #[test]
     fn finds_schedule_in_launchd_subfolder() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join("launchd")).unwrap();
         fs::write(tmp.path().join("launchd/com.x.plist"), PLIST).unwrap();
         let s = detect_schedule(tmp.path()).unwrap();
-        assert_eq!(s.when, "Every day at 09:00");
+        assert_eq!(s.when, "Every day at 9:00 AM");
         assert!(s.plist.ends_with("launchd/com.x.plist"));
     }
 
@@ -1055,7 +1356,7 @@ mod tests {
     fn parses_launchd_plist() {
         let s = parse_plist(PLIST).unwrap();
         assert_eq!(s.label, "com.uh.colombian-suno-daily");
-        assert_eq!(s.when, "Every day at 09:00");
+        assert_eq!(s.when, "Every day at 9:00 AM");
         assert_eq!(s.program.len(), 1);
         assert!(s.program[0].ends_with("colombian-suno-daily"));
         assert_eq!(s.stdout_path, "/tmp/x.out.log");
@@ -1063,7 +1364,10 @@ mod tests {
             "<key>Hour</key>",
             "<key>Weekday</key><integer>1</integer><key>Hour</key>",
         );
-        assert_eq!(parse_plist(&weekly).unwrap().when, "Every Monday at 09:00");
+        assert_eq!(
+            parse_plist(&weekly).unwrap().when,
+            "Every Monday at 9:00 AM"
+        );
         let interval = r#"<dict><key>Label</key><string>a.b</string><key>StartInterval</key><integer>1800</integer></dict>"#;
         assert_eq!(parse_plist(interval).unwrap().when, "Every 30 minute(s)");
     }
