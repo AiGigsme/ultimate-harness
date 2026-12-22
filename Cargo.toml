@@ -1,6 +1,6 @@
 [package]
 name = "ultimate-harness"
-version = "0.23.3"
+version = "0.23.4"
 edition = "2024"
 rust-version = "1.85"
 description = "Ultimate Harness — a universal, plug-and-play Rust agent harness that auto-scaffolds, understands, builds, launches, and updates around any project"

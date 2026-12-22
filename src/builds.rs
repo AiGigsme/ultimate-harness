@@ -1266,6 +1266,7 @@ pub fn view(b: &Build) -> Value {
     json!({
         "id": b.id, "name": b.name, "dest": b.dest, "exists": exists,
         "empty": empty, "usable": usable,
+        "is_self": crate::self_improve::is_self_dir(&dest),
         "summary": summary, "goal": b.goal, "stack": b.stack, "status": b.status,
         "created_at": b.created_at, "finished_at": b.finished_at, "tasks": b.tasks,
         "history": b.history, "run_command": b.run_command,
