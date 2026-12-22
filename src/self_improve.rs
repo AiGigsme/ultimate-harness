@@ -80,6 +80,40 @@ pub struct SelfState {
     pub installed: Option<InstallInfo>,
     #[serde(default)]
     pub last_research: String,
+    #[serde(default)]
+    pub last_push: Option<PushInfo>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PushInfo {
+    pub branch: String,
+    pub at: String,
+    pub url: String,
+    pub files: Vec<String>,
+}
+
+/// Paths a review branch may carry (never .harness/, AGENTS.md, HARNESS.md
+/// or other scaffolding the Constructor commits into the self copy).
+pub const SEND_PATHS: &[&str] = &[
+    "src",
+    "tests",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "docs",
+];
+
+fn github_web_url(remote: &str, branch: &str) -> String {
+    let r = remote.trim().trim_end_matches(".git");
+    let path = r
+        .strip_prefix("https://github.com/")
+        .or_else(|| r.strip_prefix("git@github.com:"))
+        .unwrap_or("");
+    if path.is_empty() {
+        String::new()
+    } else {
+        format!("https://github.com/{path}/tree/{branch}")
+    }
 }
 
 fn self_home() -> PathBuf {
@@ -348,20 +382,115 @@ pub fn rollback() -> Result<String, String> {
     Ok("Rolled back to the previous build. Click Restart UH.".into())
 }
 
-/// Push the self copy to GitHub as `uh-self/<date>-<sha>` for review.
+/// Push the improvements (code paths only, on top of the live repo's HEAD)
+/// to GitHub as `uh-self/<date>-<sha>` for review.
 pub fn push_to_github() -> Result<String, String> {
-    let st = require_state()?;
+    let mut st = require_state()?;
     let dir = PathBuf::from(&st.self_dir);
-    git(&dir, &["remote", "get-url", "github"])
+    let remote = git(&dir, &["remote", "get-url", "github"])
         .map_err(|_| "the live repo has no GitHub remote to push to".to_string())?;
-    let head = git(&dir, &["rev-parse", "HEAD"])?;
-    let day = utc_now_iso().chars().take(10).collect::<String>();
-    let branch = format!("uh-self/{day}-{}", short(&head));
+    let (branch, files) = build_review_branch(&st, &dir, |wt, branch| {
+        git(
+            wt,
+            &["push", "-q", "github", &format!("HEAD:refs/heads/{branch}")],
+        )
+        .map(|_| ())
+    })?;
+    let url = github_web_url(&remote, &branch);
+    st.last_push = Some(PushInfo {
+        branch: branch.clone(),
+        at: utc_now_iso(),
+        url: url.clone(),
+        files: files.clone(),
+    });
+    save_state(&st)?;
+    Ok(format!(
+        "Sent to GitHub: branch {branch} ({} file(s): {}){}",
+        files.len(),
+        files.join(", "),
+        if url.is_empty() {
+            String::new()
+        } else {
+            format!(" — {url}")
+        }
+    ))
+}
+
+/// Make a one-commit branch = live repo HEAD + the self copy's changes to
+/// [`SEND_PATHS`], in a temporary worktree, and hand it to `publish`.
+fn build_review_branch(
+    st: &SelfState,
+    dir: &Path,
+    publish: impl FnOnce(&Path, &str) -> Result<(), String>,
+) -> Result<(String, Vec<String>), String> {
+    git(dir, &["fetch", "-q", &st.repo, "HEAD"])?;
+    let base = git(dir, &["rev-parse", "FETCH_HEAD"])?;
+    let mut diff_args = vec!["diff", "--name-only", base.as_str(), "HEAD", "--"];
+    diff_args.extend(SEND_PATHS.iter().copied());
+    let files: Vec<String> = git(dir, &diff_args)?
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if files.is_empty() {
+        return Err("nothing to send: the self copy has no code changes beyond the live UH".into());
+    }
+    let mut patch_args = vec!["diff", "--binary", base.as_str(), "HEAD", "--"];
+    patch_args.extend(SEND_PATHS.iter().copied());
+    let patch = git(dir, &patch_args)?;
+    let tmp = self_home().join(format!("send-{}", crate::util::unix_millis()));
+    let _ = fs::create_dir_all(self_home());
     git(
-        &dir,
-        &["push", "-q", "github", &format!("HEAD:refs/heads/{branch}")],
+        dir,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &tmp.to_string_lossy(),
+            &base,
+        ],
     )?;
-    Ok(format!("Pushed to GitHub branch {branch}"))
+    let result = (|| {
+        let patch_file = tmp.join(".uh-send.patch");
+        fs::write(&patch_file, format!("{patch}\n")).map_err(|e| e.to_string())?;
+        git(&tmp, &["apply", "--index", ".uh-send.patch"])?;
+        let _ = fs::remove_file(&patch_file);
+        let titles: Vec<String> = git(
+            dir,
+            &[
+                "log",
+                "--no-merges",
+                "--format=%s",
+                &format!("{base}..HEAD"),
+            ],
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split(": Task: ").nth(1).map(str::to_string))
+        .collect();
+        let head = git(dir, &["rev-parse", "HEAD"])?;
+        let msg = format!(
+            "uh-self: {}\n\nBuilt and verified by Ultimate Harness's self-improvement loop (self copy {}).",
+            if titles.is_empty() {
+                "improvements".to_string()
+            } else {
+                titles.join("; ")
+            },
+            short(&head)
+        );
+        git(&tmp, &["commit", "-q", "-m", &msg])?;
+        let day = utc_now_iso().chars().take(10).collect::<String>();
+        let branch = format!("uh-self/{day}-{}", short(&head));
+        publish(&tmp, &branch)?;
+        Ok(branch)
+    })();
+    let _ = git(
+        dir,
+        &["worktree", "remove", "--force", &tmp.to_string_lossy()],
+    );
+    let _ = git(dir, &["worktree", "prune"]);
+    result.map(|b| (b, files))
 }
 
 // ------------------------------------------------------------- research
@@ -943,6 +1072,7 @@ pub fn status_view() -> Value {
             "ahead": ahead.trim().parse::<u64>().unwrap_or(0), "changes": changes,
             "verify": verify, "installed": st.installed, "last_research": st.last_research,
             "has_backup": live_binary(&st).with_file_name("uh.prev").is_file(),
+            "last_push": st.last_push,
         });
         v["self_build_id"] = json!(build_id);
     }
@@ -1057,6 +1187,38 @@ mod tests {
         git(&repo, &["commit", "-qm", "new"]).unwrap();
         sync().unwrap();
         assert!(self_dir.join("NEW.md").exists());
+        // A review branch carries code changes only, not harness scaffolding.
+        fs::create_dir_all(self_dir.join(".harness")).unwrap();
+        fs::write(self_dir.join(".harness/config.json"), "{}").unwrap();
+        fs::create_dir_all(self_dir.join("src")).unwrap();
+        fs::write(self_dir.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        git(&self_dir, &["add", "-A"]).unwrap();
+        git(&self_dir, &["commit", "-qm", "uh task t-1: Task: Add x"]).unwrap();
+        let st = load_state().unwrap();
+        let mut seen = Vec::new();
+        let (branch, files) = build_review_branch(&st, &self_dir, |wt, _b| {
+            seen = git(wt, &["show", "--name-only", "--format=%s", "HEAD"])
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            Ok(())
+        })
+        .unwrap();
+        assert!(branch.starts_with("uh-self/"));
+        assert_eq!(files, vec!["src/lib.rs".to_string()]);
+        assert_eq!(
+            seen,
+            vec![
+                "uh-self: Add x".to_string(),
+                String::new(),
+                "src/lib.rs".to_string()
+            ]
+        );
+        assert_eq!(
+            github_web_url("git@github.com:AiGigsme/ultimate-harness.git", "uh-self/x"),
+            "https://github.com/AiGigsme/ultimate-harness/tree/uh-self/x"
+        );
         HOME_OVERRIDE.with(|h| *h.borrow_mut() = None);
     }
 }
