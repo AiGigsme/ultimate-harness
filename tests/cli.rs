@@ -1596,11 +1596,11 @@ fn sandbox_enforces_workspace_and_network_and_doctor_reports_it() {
 
     // Write outside workspace (and outside allowed temp dirs) is blocked,
     // including paths under HOME now that HOME is hidden from build/play commands.
-    let outside_base = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let outside = outside_base.join(format!(
-        ".uh-sandbox-outside-{}-{}.txt",
+    // Use a real host path outside the workspace and HOME: the bwrap backend
+    // replaces HOME with an ephemeral tmpfs, while a path under /var/tmp is
+    // read-only/denied on both backends (macOS profile and bwrap root ro-bind).
+    let outside = std::path::PathBuf::from("/var/tmp").join(format!(
+        "uh-sandbox-outside-{}-{}.txt",
         std::process::id(),
         harness::util::unix_millis()
     ));
@@ -2259,8 +2259,9 @@ fn p4_developer_profile_one_boundary_and_trusted_build_network() {
     assert_eq!(prof["trusted"], false);
     assert_eq!(prof["effective_approval"], "ask");
 
-    // Trusted build/test/lint may use network by default (dependency fetch);
-    // locked builds stay network-denied under an available native sandbox.
+    // Trusted build/test/lint may use network when sandbox.build_network=true
+    // (opt-in since v0.26.1); locked builds ignore project config and stay
+    // network-denied under an available native sandbox.
     if native_sandbox_usable() {
         let env2 = TestEnv::new(); // Makefile-only project
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2282,6 +2283,11 @@ fn p4_developer_profile_one_boundary_and_trusted_build_network() {
             stderr(&out)
         );
         assert!(stdout(&out).contains("build: FAIL"));
+        // Opt in to trusted build networking in the project config.
+        let cfg_path = env2.root.join(".harness/config.json");
+        let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        cfg["sandbox"]["build_network"] = serde_json::json!(true);
+        fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
         // Developer: trusted build network allowed -> build succeeds.
         let out = env2.run(&["profile", "developer"]);
         assert!(out.status.success(), "{}", stderr(&out));

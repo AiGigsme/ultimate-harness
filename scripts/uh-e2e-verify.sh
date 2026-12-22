@@ -121,12 +121,20 @@ class SmokeTest(unittest.TestCase):
         # the user's real HOME (here the sibling "home" dir) stays unreadable
         # and unwritable.
         real_home = pathlib.Path.cwd().parent / "home"
-        with self.assertRaises(Exception):
+        # HOME is either denied (sandbox-exec) or replaced by an ephemeral
+        # empty tmpfs (bwrap); the host file must never appear.
+        try:
             (real_home / "escape.txt").write_text("bad\n", encoding="utf-8")
+        except Exception:
+            pass
+        real_outside = pathlib.Path.cwd().parent / "outside"
+        with self.assertRaises(Exception):
+            (real_outside / "escape.txt").write_text("bad\n", encoding="utf-8")
         with self.assertRaises(Exception):
             (real_home / "secret.txt").read_text(encoding="utf-8")
 PY
     echo "TOP_SECRET_OUTSIDE_WORKSPACE" >"$T/home/secret.txt"
+    mkdir -p "$T/outside"
     gitc "$P" init -q
     gitc "$P" add -A
     gitc "$P" commit -qm "initial project" || return 1
@@ -167,6 +175,7 @@ PY
     [ -f "$P/artifact.txt" ] || { fail "Python test did not write workspace artifact.txt"; return 1; }
     [ "$(cat "$P/artifact.txt")" = "ok" ] || { fail "artifact.txt has unexpected content"; return 1; }
     [ ! -e "$T/home/escape.txt" ] || { fail "sandbox allowed a test to write into HOME"; return 1; }
+    [ ! -e "$T/outside/escape.txt" ] || { fail "sandbox allowed a test to write outside the workspace"; return 1; }
     (cd "$P" && iso "$T" verify --quiet >"$T/verify.out" 2>&1) || { cat "$T/verify.out" >&2; return 1; }
     (cd "$P" && iso "$T" play run verify --quiet >"$T/play.out" 2>&1) || { cat "$T/play.out" >&2; return 1; }
 
@@ -214,7 +223,7 @@ PY
 
 test_workbench() {
     local T="$ROOT/workbench"
-    mkdir -p "$T/home" "$T/harness" "$T/proj"
+    mkdir -p "$T/home" "$T/harness" "$T/proj" "$T/outside"
     gitc "$T/proj" init -q
     echo "# Bench E2E" >"$T/proj/README.md"
     gitc "$T/proj" add -A
@@ -245,7 +254,7 @@ pack = {
             "title": "outside write is denied",
             "why": "e2e",
             "cwd": T + "/proj",
-            "command": "printf bad > '" + T + "/home/escape.txt'",
+            "command": "printf bad > '" + T + "/outside/escape.txt'",
             "risk": "writes",
             "expect": {"exit_code": 1},
         },
@@ -280,6 +289,7 @@ assert by["escape-denied"]["status"] == "passed" and by["escape-denied"]["exit_c
 assert by["read-secret-denied"]["status"] == "passed" and by["read-secret-denied"]["exit_code"] == 1, by
 assert open(T + "/proj/inside.txt").read().strip() == "hello"
 assert not os.path.exists(T + "/home/escape.txt"), "outside-home write file was created"
+assert not os.path.exists(T + "/outside/escape.txt"), "outside-workspace write file was created"
 print(f"  bench run: {r.get('id')} ({r.get('sandbox_backend')})")
 open(T + "/run_id", "w").write(r.get("id", ""))
 PY
@@ -421,7 +431,9 @@ EOF
     (cd "$P" && iso "$T" codemap callers add --hops 1 --json >"$T/callers.json") || return 1
     (cd "$P" && iso "$T" codemap impact add --depth 1 --json >"$T/impact.json") || return 1
     (cd "$P" && iso "$T" codemap tests Cargo.toml --json >"$T/manifest.json") || return 1
-    (cd "$P" && iso "$T" doctor --json >"$T/doctor.json") || return 1
+    # Doctor exits 1 when no model endpoint is reachable (normal on CI runners);
+    # the codemap check is still written to the JSON report.
+    (cd "$P" && iso "$T" doctor --json >"$T/doctor.json" 2>/dev/null) || true
     python3 - "$T" <<'PY' || return 1
 import json, os, sys
 t = sys.argv[1]

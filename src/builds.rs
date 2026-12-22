@@ -1171,13 +1171,17 @@ fn spawn_run_inner(
 }
 
 /// Poll a background run until it leaves `running`/`unknown` (or timeout).
+/// Reads the raw run metadata, not `list_runs`' dead-pid fallback: the monitor
+/// thread writes the final status right after the child exits, and a fast poll
+/// can briefly observe the child dead while the file still says `running`.
 pub fn wait_run(dest: &Path, run_id: &str, timeout: std::time::Duration) -> String {
     let deadline = Instant::now() + timeout;
+    let meta_path = runs_dir(dest).join(format!("{run_id}.json"));
     loop {
-        let status = list_runs(dest, 50)
-            .into_iter()
-            .find(|r| r["id"] == run_id)
-            .and_then(|r| r["status"].as_str().map(str::to_string))
+        let status = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|m| m["status"].as_str().map(str::to_string))
             .unwrap_or_else(|| "unknown".to_string());
         if status != "running" && status != "unknown" {
             return status;
@@ -1185,7 +1189,7 @@ pub fn wait_run(dest: &Path, run_id: &str, timeout: std::time::Duration) -> Stri
         if Instant::now() >= deadline {
             return status;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
