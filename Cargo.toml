@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "ultimate-harness"
 version = "0.27.3"
