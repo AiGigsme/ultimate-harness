@@ -19,9 +19,11 @@
   `UH_SITE_*`, and `SSH_AUTH_SOCK`; `builds::spawn_run` now applies it to Builds and self-verify.
 - **Self-improve verification hardened:** `uh self verify` rejects dirty source trees, runs
   `cargo test`/clippy/release build inside the sandbox, records a verified release-binary SHA-256,
-  and `install` refuses a binary changed after verification. `build.rs` and `.cargo/config.toml`
-  are protected files. `uh self sync` ignores `.harness/` runtime dirt; status reports only
-  surviving net-diff task changes (no reverted titles or duplicates).
+  and `install` refuses a binary changed after verification; `rollback` refuses when the live
+  binary was rebuilt/replaced and `has_backup` only reports a rollback target for an active
+  installed candidate. `build.rs` and `.cargo/config.toml` are protected files. `uh self sync`
+  ignores `.harness/` runtime dirt; status reports only surviving net-diff task changes (no
+  reverted titles or duplicates).
 - **Global state single-writer lock:** dashboard holds an advisory `orchestrator.lock` for its
   lifetime and `uh constructor resume` takes it for the run, preventing stale in-memory dashboard
   state and CLI jobs from overwriting each other. `load_state_recovering` can no longer mark

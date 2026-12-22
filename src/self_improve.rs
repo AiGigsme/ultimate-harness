@@ -501,6 +501,12 @@ pub fn install() -> Result<String, String> {
 
 pub fn rollback() -> Result<String, String> {
     let mut st = require_state()?;
+    if effective_install(&st).is_none() {
+        return Err(
+            "no active installed candidate to roll back (the live binary was rebuilt or replaced)"
+                .into(),
+        );
+    }
     let live = live_binary(&st);
     let prev = live.with_file_name("uh.prev");
     if !prev.is_file() {
@@ -1829,7 +1835,8 @@ pub fn status_view() -> Value {
             "ahead": ahead.trim().parse::<u64>().unwrap_or(0), "changes": changes,
             "verify": verify, "installed": effective_install(&st), "last_research": st.last_research,
             "install_replaced": st.installed.is_some() && effective_install(&st).is_none(),
-            "has_backup": live_binary(&st).with_file_name("uh.prev").is_file(),
+            "has_backup": effective_install(&st).is_some()
+                && live_binary(&st).with_file_name("uh.prev").is_file(),
             "last_push": st.last_push,
         });
         v["self_build_id"] = json!(build_id);
