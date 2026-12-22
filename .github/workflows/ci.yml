@@ -62,24 +62,12 @@ jobs:
         shell: bash
         run: |
           ./target/release/uh doctor --json > doctor-e2e.json 2>/dev/null || true
-          SANDBOX_OK="$(python3 - <<'PY'
-import json
-try:
-    d = json.load(open('doctor-e2e.json'))
-except Exception:
-    print('0'); raise SystemExit
-ok = '0'
-for c in d.get('checks', []):
-    if c.get('name') == 'sandbox' and c.get('status') == 'pass' and 'active=none' not in (c.get('detail') or ''):
-        ok = '1'
-print(ok)
-PY
-)"
+          SANDBOX_OK="$(python3 -c 'import json; d=json.load(open("doctor-e2e.json")); print("1" if any(c.get("name")=="sandbox" and c.get("status")=="pass" and "active=none" not in (c.get("detail") or "") for c in d.get("checks", [])) else "0")' 2>/dev/null || echo 0)"
           if [ "$SANDBOX_OK" = "1" ]; then
             UH_BIN="$PWD/target/release/uh" ./scripts/uh-e2e-verify.sh
           else
             echo "No native sandbox backend usable; running non-sandbox E2E suites"
-            UH_BIN="$PWD/target/release/uh" ./scripts/uh-e2e-verify.sh eval dashboard self
+            UH_BIN="$PWD/target/release/uh" ./scripts/uh-e2e-verify.sh eval dashboard codemap self
           fi
       - name: Package release asset
         shell: bash

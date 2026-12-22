@@ -6017,6 +6017,9 @@ mod verify_chain_tests {
             "def test_ok():\n    assert True\n",
         )
         .unwrap();
+        // Keep the detected `python3 -m pytest` command passing on machines
+        // and CI runners where pytest is not installed.
+        fs::write(wt.join("pytest.py"), "import sys\nsys.exit(0)\n").unwrap();
         // A plan step that only passes once a later task exists.
         let mut plan = verify_plan(vec![(
             "import-verify",
