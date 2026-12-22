@@ -35,18 +35,18 @@ sessions/state. Local run state is git-ignored. Hooks in `.harness/hooks.json` r
 after the workspace is explicitly trusted (`uh trust`).
 
 <!-- uh:snapshot:start -->
-> Auto-managed snapshot — refreshed 2026-12-22T03:24:57Z by `uh understand`. Keep your own rules outside this block.
+> Auto-managed snapshot — refreshed 2026-12-22T03:36:18Z by `uh understand`. Keep your own rules outside this block.
 
 Project: ultimate-harness (/Users/mackbook/uh-constructs/uh-self)
-Git: uh-self @ 4ed9120, 7 dirty file(s)
-Languages: Rust (51 files), Markdown (13 files), JSON (7 files), YAML (3 files), Shell (1 files)
+Git: uh-self @ d03259f, 2 dirty file(s)
+Languages: Rust (51 files), Markdown (15 files), JSON (7 files), YAML (3 files), Shell (1 files)
 Stack: rust (ultimate-harness), manifest Cargo.toml
   build: cargo build
   test: cargo test
   lint: cargo clippy --all-targets -- -D warnings
   run: cargo run
 Entry points: src/main.rs, src/lib.rs
-Structure: src/ (49 files), tests/ (13 files), .github/ (6 files), benchmarks/ (3 files), docs/ (3 files), . (10 files)
+Structure: src/ (49 files), tests/ (13 files), .github/ (6 files), benchmarks/ (3 files), docs/ (3 files), . (12 files)
 Key files:
   - src/lib.rs (43 lines): mod adopted, mod agent, mod bench, mod builds, mod campaign, mod cli
   - src/main.rs (5 lines): fn main
