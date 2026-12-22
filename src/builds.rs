@@ -8,7 +8,7 @@
 //! on/off, open, update (re-plan on the same folder) and delete (to Trash).
 //! Runs are logged under `<project>/.harness/runs/`.
 
-use crate::util::{harness_home, truncate_chars, unix_millis, utc_now_iso};
+use crate::util::{harness_home, truncate_chars, unix_millis, utc_now_iso, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
@@ -1066,7 +1066,7 @@ pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Resul
     let m = json!({"id": id, "kind": kind, "label": label, "command": argv.join(" "),
         "status": "running", "pid": child.id(), "exit_code": Value::Null,
         "started_at": utc_now_iso(), "finished_at": ""});
-    let _ = fs::write(&meta_path, m.to_string());
+    let _ = write_atomic(&meta_path, m.to_string().as_bytes());
     let meta_path2 = meta_path.clone();
     let log_path2 = log_path.clone();
     let id2 = id.clone();
@@ -1095,7 +1095,7 @@ pub fn spawn_run(dest: &Path, kind: &str, argv: &[String], label: &str) -> Resul
         m2["exit_code"] = json!(code);
         m2["finished_at"] = json!(utc_now_iso());
         m2["id"] = json!(id2);
-        let _ = fs::write(&meta_path2, m2.to_string());
+        let _ = write_atomic(&meta_path2, m2.to_string().as_bytes());
     });
     Ok(id)
 }
@@ -1517,7 +1517,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let runs = list_runs(&proj, 5);
-            if runs[0]["status"] == "ok" {
+            if runs.first().is_some_and(|r| r["status"] == "ok") {
                 break;
             }
             assert!(Instant::now() < deadline, "{runs:?}");
