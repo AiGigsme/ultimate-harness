@@ -3036,6 +3036,10 @@ fn handle_conn(ctx: &Arc<Ctx>, mut stream: TcpStream) {
             .get("x-uh-token")
             .map(|t| ct_eq(t, &ctx.token))
             .unwrap_or(false);
+    if !authed && method == "GET" && (path == "/" || path == "/index.html") {
+        send(&mut stream, 403, "text/html; charset=utf-8", REOPEN_HTML);
+        return;
+    }
     if !authed {
         send(
             &mut stream,
@@ -3109,6 +3113,15 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
     println!("Ultimate Harness v{VERSION} — Control Room");
     println!("Workspace: {}", root.display());
     println!("Dashboard: {url}");
+    // Private copy so `uh dashboard url` can print it again (0600).
+    let url_file = crate::util::harness_home().join("dashboard-url");
+    if crate::util::write_atomic(&url_file, format!("{url}\n").as_bytes()).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&url_file, std::fs::Permissions::from_mode(0o600));
+        }
+    }
     println!(
         "Press Ctrl-C to stop. Local loopback only; token required for every page/API request."
     );
@@ -3163,7 +3176,30 @@ pub fn serve(root: &std::path::Path, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// Served at / without a valid token: reuses the token this browser saved
+/// (reload, restored tab) once; if it is stale, explains how to get back in.
+const REOPEN_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Ultimate Harness</title>
+<style>body{background:#0d1117;color:#e6edf3;font:16px -apple-system,system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}div{max-width:560px;padding:24px;border:1px solid #30363d;border-radius:10px;background:#161b22}code{background:#0d1117;padding:2px 6px;border-radius:4px}</style></head>
+<body><div id="m">Reconnecting…</div><script>
+var t=null;try{t=localStorage.getItem('uh_token')}catch(e){}
+if(t&&location.hash!=='#retried'){location.replace('/?token='+encodeURIComponent(t)+'#retried')}
+else{try{localStorage.removeItem('uh_token')}catch(e){}
+document.getElementById('m').innerHTML='<h3>Ultimate Harness is running</h3><p>This tab lost its sign-in (UH was started again, or the link had no token).</p><p>In Terminal run <code>uh dashboard url</code> and open the address it prints, or use the address UH printed when it started.</p>'}
+</script></body></html>"#;
+
 pub fn run_cli(args: &[String]) -> i32 {
+    if args.first().map(|a| a == "url").unwrap_or(false) {
+        return match std::fs::read_to_string(crate::util::harness_home().join("dashboard-url")) {
+            Ok(u) => {
+                println!("{}", u.trim());
+                0
+            }
+            Err(_) => {
+                ui::err("no dashboard address saved yet; start it with `uh dashboard`");
+                1
+            }
+        };
+    }
     let mut port: u16 = 7788;
     let mut workspace: Option<String> = None;
     let mut i = 0;
@@ -3171,7 +3207,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "USAGE: uh dashboard [--port PORT] [--workspace PATH]\n\nStart the local Control Room (loopback-only web admin panel + token-protected JSON API): Overview, Orchestrator (director chat + project plan), Constructor (worker build of plan into a fresh git project), PC Mind Map (interactive project constellation + target selection), Sandbox (resources + safe/real presets + policy switches), Live Trace, Controls (profile/model/keys/hierarchy/config), Connections (MCP/hooks), Campaigns, Workbench, Memory & Skills, Diagnostics. Open the printed URL; token required. Secrets/API keys are shown only as set/unset, never returned."
+                    "USAGE: uh dashboard [--port PORT] [--workspace PATH]\n       uh dashboard url   print the current dashboard address (with its token)\n\nStart the local Control Room (loopback-only web admin panel + token-protected JSON API): Overview, Orchestrator (director chat + project plan), Constructor (worker build of plan into a fresh git project), PC Mind Map (interactive project constellation + target selection), Sandbox (resources + safe/real presets + policy switches), Live Trace, Controls (profile/model/keys/hierarchy/config), Connections (MCP/hooks), Campaigns, Workbench, Memory & Skills, Diagnostics. Open the printed URL; token required. Secrets/API keys are shown only as set/unset, never returned."
                 );
                 return 0;
             }
@@ -3384,7 +3420,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 </div></main><div id="toast"></div>
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
-if(TOKEN){history.replaceState(null,'',location.pathname);}
+if(TOKEN){try{localStorage.setItem('uh_token',TOKEN)}catch(e){}history.replaceState(null,'',location.pathname);}
 const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['builds','Builds'],['selfimprove','Self-improve'],['bench','Workbench'],['sites','Sites'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Controls'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
