@@ -1230,6 +1230,12 @@ pub fn render_report(info: &ProjectInfo) -> String {
             out.push_str(&format!("- {n}\n"));
         }
     }
+    let design_summary = info.design_md_summary();
+    if !design_summary.is_empty() {
+        out.push_str("\n## Design System\n\n");
+        out.push_str(&design_summary);
+        out.push('\n');
+    }
     out
 }
 
@@ -1327,6 +1333,12 @@ pub fn render_context(info: &ProjectInfo) -> String {
         for n in &info.notes {
             out.push_str(&format!("- {n}\n"));
         }
+    }
+    let design_summary = info.design_md_summary();
+    if !design_summary.is_empty() {
+        out.push_str("\n## Design System\n\n");
+        out.push_str(&design_summary);
+        out.push('\n');
     }
     out.trim_end().to_string()
 }
@@ -1578,6 +1590,17 @@ mod tests {
         // Only the first 5 paragraphs/headings are included.
         assert!(!summary.contains("Extra paragraph six."));
         assert!(!summary.contains("Extra paragraph seven."));
+        // The understand report and the HARNESS.md snapshot surface the
+        // summary under a "Design System" heading.
+        let report = render_report(&info);
+        assert!(report.contains("## Design System"), "report: {report}");
+        assert!(report.contains("# Brand Colors"));
+        let snapshot = rules_snapshot(&info);
+        assert!(
+            snapshot.contains("## Design System"),
+            "snapshot: {snapshot}"
+        );
+        assert!(snapshot.contains("Primary palette is deep teal."));
     }
 
     #[test]
