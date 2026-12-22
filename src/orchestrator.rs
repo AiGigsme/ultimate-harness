@@ -3200,6 +3200,14 @@ fn run_constructor_job(
                 },
                 last_feedback.as_deref().unwrap_or("(none)")
             );
+            let brief = if crate::self_improve::is_self_dir(&dest) {
+                format!(
+                    "{brief}\n\nThis is Ultimate Harness's own source. Do NOT run `cargo fmt` on the whole crate and do not edit these protected files (the change is rejected if you do): {}. Format only the files you change (`rustfmt --edition 2021 <file>`).",
+                    crate::self_improve::PROTECTED.join(", ")
+                )
+            } else {
+                brief
+            };
             let brief = format!(
                 "{brief}{}",
                 site_tool_schemas(
@@ -3448,7 +3456,32 @@ fn run_constructor_job(
                             // (not a dry-run stub or a raw endpoint env var).
                             // Self-improvement may never touch UH's safety files.
                             let protected_hit = if crate::self_improve::is_self_dir(&dest) {
+                                // Formatting-only edits (a crate-wide cargo fmt) are not
+                                // changes to what a protected file does.
                                 crate::self_improve::protected_changes(&changed)
+                                    .into_iter()
+                                    .filter(|f| {
+                                        tasks::git(
+                                            &dest,
+                                            &[
+                                                "diff",
+                                                "--ignore-all-space",
+                                                "--ignore-blank-lines",
+                                                &format!("HEAD...{}", ct.branch),
+                                                "--",
+                                                f,
+                                            ],
+                                        )
+                                        .map(|d| {
+                                            d.lines().any(|l| {
+                                                (l.starts_with('+') || l.starts_with('-'))
+                                                    && !l.starts_with("+++")
+                                                    && !l.starts_with("---")
+                                            })
+                                        })
+                                        .unwrap_or(true)
+                                    })
+                                    .collect::<Vec<_>>()
                             } else {
                                 Vec::new()
                             };
