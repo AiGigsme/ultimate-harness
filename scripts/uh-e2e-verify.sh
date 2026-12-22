@@ -254,7 +254,7 @@ pack = {
             "title": "outside write is denied",
             "why": "e2e",
             "cwd": T + "/proj",
-            "command": "printf bad > '" + T + "/outside/escape.txt'",
+            "command": "printf bad > '" + T + "/outside/escape.txt' || exit 1",
             "risk": "writes",
             "expect": {"exit_code": 1},
         },
@@ -364,7 +364,7 @@ PY
     (cd "$T/proj" && iso "$T" dashboard url >"$T/url.out" 2>&1) || return 1
     [ "$(head -n 1 "$T/url.out")" = "$url" ] || { fail "uh dashboard url does not match stdout URL"; return 1; }
     local mode
-    mode="$(stat -f '%Lp' "$T/harness/dashboard-url" 2>/dev/null || stat -c '%a' "$T/harness/dashboard-url" 2>/dev/null || echo "")"
+    mode="$(stat -c '%a' "$T/harness/dashboard-url" 2>/dev/null || stat -f '%Lp' "$T/harness/dashboard-url" 2>/dev/null || echo "")"
     [ "$mode" = "600" ] || { fail "dashboard-url permissions are '$mode' (expected 600)"; return 1; }
 
     # Restart UH: same port, same token, same PID (exec) comes back.

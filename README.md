@@ -1318,7 +1318,7 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 - **E2E operation check:** `scripts/uh-e2e-verify.sh` runs six isolated end-to-end suites against
   the built binary (`eval`, `project`, `workbench`, `dashboard`, `codemap`, `self`); CI runs it after the release build.
-- **Latest release:** [`v0.27.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.27.0)
+- **Latest release:** [`v0.27.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.27.1)
   — **Code Map:** local code graph (Lite + SCIP verified edges), `uh codemap` CLI, `code_*` agent &
   MCP tools, Constructor context packs + post-merge syncs, affected-tests verification with
   full-suite fallback, Orchestrator blast radius, dashboard/Builds/Mind Map/Self-improve surfaces,

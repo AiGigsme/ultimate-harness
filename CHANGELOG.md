@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.27.1 — 2026-12-22 (CI/workflow repair, self-verify run-wait race, cross-platform tests/E2E)
+
+- **Self-verify run wait race:** `builds::wait_run` now polls the raw run metadata
+  file until the monitor thread writes the final status. `list_runs` marks a
+  `running` record `stopped` when its PID is gone; on slow CI runners that
+  fallback could win the race between child exit and the monitor's final write,
+  making `uh self verify` report `status=stopped`. `wait_run` no longer uses the
+  dead-pid view; `list_runs` keeps it for UI recovery.
+- **CI workflow repaired:** the v0.26.1 E2E workflow step had an unindented
+  heredoc that broke `.github/workflows/ci.yml` parsing (GitHub Actions runs
+  failed at 0s with no jobs and `workflow_dispatch` was not registered). Replaced
+  with a one-line Python check; the no-sandbox E2E fallback now includes the
+  `codemap` suite.
+- **Linux runner compatibility:** the plan-verify-chain test seeds a local
+  `pytest.py` module so `python3 -m pytest` passes where pytest is not installed;
+  the sandbox outside-write test targets `/var/tmp` (bwrap replaces HOME with an
+  ephemeral tmpfs); the trusted-build-network test opts in with
+  `sandbox.build_network=true`; E2E write-escape checks use an outside-workspace
+  dir; E2E dashboard-url permissions use portable `stat`; E2E workbench escape
+  command normalizes nonzero exit to 1; Code Map E2E tolerates `doctor` exiting 1
+  when no model endpoint is reachable.
+- **Release:** v0.27.1 supersedes v0.27.0 (same Code Map features plus the
+  `wait_run` fix and CI/test repairs); README/EVALS version references updated.
+
 ## v0.27.0 — 2026-12-22 (Code Map: local code graph, verified edges, agent + Constructor integration)
 
 - **Local Code Map (`src/codemap/`)**: new code graph of symbols, references,
