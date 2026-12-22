@@ -25,21 +25,24 @@ use crate::util::{harness_home, unix_millis, utc_now_iso, write_atomic};
 pub const LOG_CAP_BYTES: usize = 2 * 1024 * 1024;
 
 /// Neutralize git's repo-config-driven code execution (core.fsmonitor, hooks,
-/// diff.external, pager, upload-pack hooks) for every bench item and
-/// Constructor verify-chain step. Command-line config overrides repo config.
+/// pager, upload-pack hooks) for every bench item and Constructor verify-chain
+/// step. Command-line config overrides repo config.
+///
+/// `diff.external` is deliberately not overridden here: an empty value makes
+/// git try to execute the empty program name and fail ordinary `git diff`
+/// (`error: cannot run : No such file or directory`). UH's own diff callers
+/// pass `--no-ext-diff` explicitly.
 pub const HARDENED_GIT_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_CONFIG_COUNT", "5"),
+    ("GIT_CONFIG_COUNT", "4"),
     ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
     ("GIT_CONFIG_VALUE_0", "false"),
     ("GIT_CONFIG_KEY_1", "core.hooksPath"),
     ("GIT_CONFIG_VALUE_1", "/dev/null"),
-    ("GIT_CONFIG_KEY_2", "diff.external"),
-    ("GIT_CONFIG_VALUE_2", ""),
-    ("GIT_CONFIG_KEY_3", "core.pager"),
-    ("GIT_CONFIG_VALUE_3", "cat"),
-    ("GIT_CONFIG_KEY_4", "uploadpack.packObjectsHook"),
-    ("GIT_CONFIG_VALUE_4", ""),
+    ("GIT_CONFIG_KEY_2", "core.pager"),
+    ("GIT_CONFIG_VALUE_2", "cat"),
+    ("GIT_CONFIG_KEY_3", "uploadpack.packObjectsHook"),
+    ("GIT_CONFIG_VALUE_3", ""),
     ("GIT_PAGER", "cat"),
     ("PAGER", "cat"),
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -2137,6 +2140,49 @@ mod tests {
         assert!(
             !sentinel.exists(),
             "repo core.fsmonitor executed despite HARDENED_GIT_ENV"
+        );
+    }
+
+    #[test]
+    fn hardened_git_env_keeps_plain_git_diff_working() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .envs(HARDENED_GIT_ENV.iter().copied())
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        assert!(git(&["add", "-A"]).status.success());
+        assert!(
+            git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "one"
+            ])
+            .status
+            .success()
+        );
+        fs::write(root.join("a.txt"), "two\n").unwrap();
+        let out = git(&["diff", "HEAD", "--", "a.txt"]);
+        assert!(
+            out.status.success(),
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("-one") && text.contains("+two"),
+            "unexpected diff: {text:?}"
         );
     }
 

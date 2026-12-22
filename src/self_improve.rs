@@ -497,7 +497,14 @@ fn build_review_branch(
 ) -> Result<(String, Vec<String>), String> {
     git(dir, &["fetch", "-q", &st.repo, "HEAD"])?;
     let base = git(dir, &["rev-parse", "FETCH_HEAD"])?;
-    let mut diff_args = vec!["diff", "--name-only", base.as_str(), "HEAD", "--"];
+    let mut diff_args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--name-only",
+        base.as_str(),
+        "HEAD",
+        "--",
+    ];
     diff_args.extend(SEND_PATHS.iter().copied());
     let files: Vec<String> = git(dir, &diff_args)?
         .lines()
@@ -507,7 +514,14 @@ fn build_review_branch(
     if files.is_empty() {
         return Err("nothing to send: the self copy has no code changes beyond the live UH".into());
     }
-    let mut patch_args = vec!["diff", "--binary", base.as_str(), "HEAD", "--"];
+    let mut patch_args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--binary",
+        base.as_str(),
+        "HEAD",
+        "--",
+    ];
     patch_args.extend(SEND_PATHS.iter().copied());
     let patch = git(dir, &patch_args)?;
     let tmp = self_home().join(format!("send-{}", crate::util::unix_millis()));
