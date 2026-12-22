@@ -63,6 +63,9 @@ pub struct RunOptions {
     /// True when the caller attempted --approve-safe while no sandbox backend
     /// was active (R-4): safe items are refused with a specific reason.
     pub batch_approve_safe_attempted: bool,
+    /// Seconds to wait for another active run to finish (0 = fail at once,
+    /// the Workbench default; the Constructor's verify steps wait).
+    pub lock_wait_secs: u64,
 }
 
 impl RunOptions {
@@ -84,6 +87,7 @@ impl RunOptions {
                 .map(PathBuf::from),
             repair: RepairHooks::default(),
             batch_approve_safe_attempted: false,
+            lock_wait_secs: 0,
         }
     }
 }
@@ -616,24 +620,90 @@ impl Drop for LockGuard {
     }
 }
 
+/// Identifies this process image: Restart UH re-execs with the same pid, so
+/// a lock left by the previous image must not look alive.
+fn process_nonce() -> &'static str {
+    static NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NONCE.get_or_init(|| format!("{}-{}", std::process::id(), unix_millis()))
+}
+
+fn pid_alive(pid: u64) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// A lock whose owner is gone: unreadable, dead pid, an earlier image of this
+/// process (before a restart), or older than 6 hours.
+fn lock_is_stale(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    let pid = v["pid"].as_u64().unwrap_or(0);
+    if pid == 0 || !pid_alive(pid) {
+        return true;
+    }
+    if pid == std::process::id() as u64 && v["nonce"].as_str() != Some(process_nonce()) {
+        return true;
+    }
+    let age = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    age > 6 * 3600
+}
+
+#[cfg(test)]
 fn acquire_lock(home: &Path, run_id: &str) -> Result<LockGuard, String> {
+    acquire_lock_waiting(home, run_id, std::time::Duration::from_secs(0))
+}
+
+fn acquire_lock_waiting(
+    home: &Path,
+    run_id: &str,
+    wait: std::time::Duration,
+) -> Result<LockGuard, String> {
     let dir = runs_dir_at(home);
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let path = dir.join(".lock");
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut f) => {
-            let _ = write!(
-                f,
-                "{}",
-                json!({"run_id": run_id, "pid": std::process::id(), "at": utc_now_iso()})
-            );
-            let _ = f.flush();
-            Ok(LockGuard { path })
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let _ = write!(
+                    f,
+                    "{}",
+                    json!({"run_id": run_id, "pid": std::process::id(), "nonce": process_nonce(), "at": utc_now_iso()})
+                );
+                let _ = f.flush();
+                return Ok(LockGuard { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if lock_is_stale(&path) {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let owner = fs::read_to_string(&path).unwrap_or_default();
+                    return Err(format!(
+                        "another bench run is already active for this harness home (waited {}s; {})",
+                        wait.as_secs(),
+                        crate::util::truncate_chars(owner.trim(), 160)
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(e) => return Err(format!("create bench run lock: {e}")),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err("another bench run is already active for this harness home".to_string())
-        }
-        Err(e) => Err(format!("create bench run lock: {e}")),
     }
 }
 
@@ -704,7 +774,11 @@ pub fn run_items_named(
         }
         None => new_run_id(&run_base),
     };
-    let lock = acquire_lock(&opts.home, &run_id)?;
+    let lock = acquire_lock_waiting(
+        &opts.home,
+        &run_id,
+        std::time::Duration::from_secs(opts.lock_wait_secs),
+    )?;
     let run_dir = run_base.join(&run_id);
     if run_id_override.is_some() && run_dir.exists() {
         let _ = fs::remove_dir_all(&run_dir);
@@ -1387,6 +1461,7 @@ mod tests {
             user_home: None,
             repair: RepairHooks::default(),
             batch_approve_safe_attempted: false,
+            lock_wait_secs: 0,
         }
     }
 
@@ -2063,5 +2138,38 @@ mod tests {
             !sentinel.exists(),
             "repo core.fsmonitor executed despite HARDENED_GIT_ENV"
         );
+    }
+
+    #[test]
+    fn stale_bench_locks_are_cleared_and_live_ones_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = runs_dir_at(home);
+        fs::create_dir_all(&dir).unwrap();
+        // Left by a dead process.
+        fs::write(
+            dir.join(".lock"),
+            r#"{"run_id":"old","pid":999999999,"at":"x"}"#,
+        )
+        .unwrap();
+        let g = acquire_lock(home, "r1").expect("dead owner's lock is cleared");
+        drop(g);
+        // Left by this pid before a restart (different image nonce).
+        fs::write(
+            dir.join(".lock"),
+            format!(
+                r#"{{"run_id":"old","pid":{},"nonce":"before-restart"}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let g = acquire_lock(home, "r2").expect("pre-restart lock is cleared");
+        // Held by a live run: a second caller waits, then reports it.
+        let err = acquire_lock_waiting(home, "r3", std::time::Duration::from_millis(600))
+            .err()
+            .unwrap();
+        assert!(err.contains("already active"), "{err}");
+        drop(g);
+        assert!(acquire_lock_waiting(home, "r4", std::time::Duration::from_millis(10)).is_ok());
     }
 }

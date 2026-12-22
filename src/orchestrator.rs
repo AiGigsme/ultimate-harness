@@ -1667,6 +1667,7 @@ fn verify_dir_at(
             .map(PathBuf::from),
         repair: crate::bench::repair::RepairHooks::default(),
         batch_approve_safe_attempted: false,
+        lock_wait_secs: 600,
     };
     match crate::bench::run::run_items_named(&pack, &[], &approvals, opts, Some(run_id)) {
         Ok(handle) => match handle.wait() {
@@ -2085,7 +2086,33 @@ fn ensure_dependency_git_exclude(root: &Path) {
     let _ = fs::write(&path, text);
 }
 
-pub fn run_dependency_install(
+/// Package-manager download caches the dependency install may write to.
+/// Only existing paths (sandbox binds need them to exist).
+pub fn package_cache_dirs() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let cargo = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cargo"));
+    let _ = fs::create_dir_all(cargo.join("registry"));
+    [
+        cargo.join("registry"),
+        cargo.join("git"),
+        cargo.join(".package-cache"),
+        cargo.join(".package-cache-mutate"),
+        cargo.join(".global-cache"),
+        home.join(".npm"),
+        home.join("Library/Caches/pip"),
+        home.join(".cache/pip"),
+        home.join(".cache/uv"),
+    ]
+    .into_iter()
+    .filter(|p| p.exists())
+    .collect()
+}
+
+fn run_dependency_install(
     state: &Arc<Mutex<ControlState>>,
     dest: &Path,
     root_cfg: &Config,
@@ -2103,7 +2130,7 @@ pub fn run_dependency_install(
     }
     let policy = root_cfg.sandbox.clone();
     let requested = sandbox_mode.unwrap_or(policy.mode);
-    let sandbox = match ResolvedSandbox::resolve(&policy, sandbox_mode, Some(true), dest) {
+    let mut sandbox = match ResolvedSandbox::resolve(&policy, sandbox_mode, Some(true), dest) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("Dependency install skipped: sandbox could not be resolved ({e})");
@@ -2111,6 +2138,9 @@ pub fn run_dependency_install(
             return Some(msg);
         }
     };
+    // Downloads land in the package managers' caches under $HOME, which the
+    // sandbox otherwise keeps read-only (cargo fetch: "Operation not permitted").
+    sandbox.writable.extend(package_cache_dirs());
     if let Err(e) = crate::tools::unattended_unsandboxed_error(requested, sandbox.backend) {
         let msg = format!("Dependency install skipped: {e}");
         log_job(state, msg.clone());
@@ -4727,6 +4757,7 @@ pub fn run_promotion_verify(
     bench_cfg.auto_repair = false;
     let mut opts = crate::bench::run::RunOptions::new(root, &bench_cfg, sandbox, requested);
     opts.home = home.clone();
+    opts.lock_wait_secs = 600;
     opts.user_home = std::env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())

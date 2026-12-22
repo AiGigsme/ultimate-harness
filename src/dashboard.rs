@@ -1736,9 +1736,9 @@ fn api(
                         "Update the existing project `{}` at {} (already built by UH and working; keep what works). Change requested: {}. Tasks must edit the project's existing files in place — do not re-scaffold or create a new project; keep its tests passing and add a test for the change.",
                         b.name, b.dest, change
                     );
-                    if !st.selected.iter().any(|s| s == &b.dest) {
-                        st.selected.insert(0, b.dest.clone());
-                    }
+                    // Only the build itself: other Mind Map picks would be
+                    // mounted as unrelated sources.
+                    st.selected = vec![b.dest.clone()];
                     st.goal = goal.clone();
                     st.update_target = Some(b.dest.clone());
                     crate::orchestrator::persist_locked(&st);
