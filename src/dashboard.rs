@@ -3881,12 +3881,12 @@ function renderOrchState(d){
   if(status&&job&&(job.status==='done'||job.status==='partial')&&(job.merged||job.merged_unverified))status.innerHTML+=` <button class="btn pri" onclick="showTab('builds',document.querySelector('#nav button[data-tab=builds]'))">Build ready — open in Builds</button>`;
   if(log&&job)log.textContent=(job.log||[]).join('\n')||'(no log yet)';
   if(btn)btn.disabled=!st.plan||(job&&job.status==='running');
-  if(st.plan&&el('constructDestNote'))el('constructDestNote').textContent='Default destination: '+(d.suggested_destination||'');
+  if(st.plan&&el('constructDestNote'))el('constructDestNote').textContent='Default destination (new folder): '+(d.suggested_destination||'');
   if(job&&job.status==='running'&&!orchPollId){orchPollId=setInterval(()=>loadOrchestrator(true),2000)}
   if((!job||job.status!=='running')&&orchPollId){clearInterval(orchPollId);orchPollId=null}
 }
 async function loadOrchestrator(silent){
-  try{const d=await api('/api/orchestrator');orchData=d;routeProbes={};renderOrchState(d);renderConstructSources();if(silent!==true&&document.getElementById('sandbox').classList.contains('on'))loadSandbox();}
+  try{const d=await api('/api/orchestrator');orchData=d;routeProbes={};renderOrchState(d);renderConstructSources();if(silent!==true&&document.getElementById('sandbox').classList.contains('on'))loadSandbox();return d}
   catch(e){if(silent!==true)toast('Orchestrator: '+e.message)}
 }
 async function sendOrchChat(){
@@ -3902,15 +3902,15 @@ async function generateOrchPlan(){
   if(!goal){toast('Enter a design brief first');return}
   const b1=el('orchChatBtn'),b2=el('orchPlanBtn');if(b1)b1.disabled=true;if(b2)b2.disabled=true;
   el('orchStatus').textContent='Designing plan with director model… this can take a moment';
-  try{const r=await api('/api/orchestrator/plan',{method:'POST',body:{goal}});routeProbes={};el('orchStatus').textContent='Plan created — open Constructor to build';await loadOrchestrator();toast('Plan created: '+r.plan.project_name)}
+  try{const r=await api('/api/orchestrator/plan',{method:'POST',body:{goal}});routeProbes={};el('orchStatus').textContent='Plan created — open Constructor to build';const d=await loadOrchestrator();const st=(d&&d.state)||{};const isUpdate=st.update_target&&st.plan&&String(st.plan.goal||'').startsWith('Update the existing project');if(!isUpdate&&d&&d.suggested_destination)el('constructPath').value=d.suggested_destination;toast('Plan created: '+r.plan.project_name)}
   catch(e){toast('Plan failed: '+e.message);el('orchStatus').textContent=e.message}
   finally{if(b1)b1.disabled=false;if(b2)b2.disabled=false}
 }
 async function resetOrchestrator(){
   if(!confirm('Clear the current conversation, plan and constructor job? Selected map targets stay.'))return;
-  try{await api('/api/orchestrator/reset',{method:'POST',body:{}});el('orchInput').value='';routeProbes={};await loadOrchestrator();toast('Orchestrator cleared')}catch(e){toast(e.message)}
+  try{await api('/api/orchestrator/reset',{method:'POST',body:{}});el('orchInput').value='';el('constructPath').value='';routeProbes={};await loadOrchestrator();toast('Orchestrator cleared')}catch(e){toast(e.message)}
 }
-function resetConstructPath(){if(orchData&&orchData.suggested_destination)el('constructPath').value=orchData.suggested_destination;else el('constructPath').value='';}
+function resetConstructPath(){if(orchData&&orchData.suggested_destination)el('constructPath').value=orchData.suggested_destination;else el('constructPath').value='';if(orchData&&orchData.suggested_destination)toast('Using fresh folder '+orchData.suggested_destination);}
 let constructSourceList=[];
 function renderConstructSources(){
   const box=el('constructSourceList');if(!box)return;

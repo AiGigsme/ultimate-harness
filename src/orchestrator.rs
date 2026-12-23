@@ -1280,11 +1280,34 @@ fn attach_plan_blast_radius(plan: &mut Plan, home: &Path) {
 
 pub fn suggested_destination(plan: &Plan) -> String {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!(
-        "{}/uh-constructs/{}",
-        home.trim_end_matches('/'),
-        plan.project_name
+    suggested_destination_in(
+        &PathBuf::from(home).join("uh-constructs"),
+        &plan.project_name,
     )
+}
+
+/// First unused destination under `constructs`: `<name>`, then `<name>-v2`,
+/// `<name>-v3`, … so a new plan never silently targets an existing build.
+pub fn suggested_destination_in(constructs: &Path, project_name: &str) -> String {
+    let name = if project_name.trim().is_empty() {
+        "uh-project"
+    } else {
+        project_name.trim()
+    };
+    let base = constructs.join(name);
+    if !base.exists() {
+        return base.to_string_lossy().to_string();
+    }
+    for n in 2..1000 {
+        let cand = constructs.join(format!("{name}-v{n}"));
+        if !cand.exists() {
+            return cand.to_string_lossy().to_string();
+        }
+    }
+    constructs
+        .join(format!("{name}-{}", crate::util::unix_millis()))
+        .to_string_lossy()
+        .to_string()
 }
 
 pub fn expand_destination(raw: &str) -> Result<PathBuf, String> {
@@ -4409,11 +4432,21 @@ pub fn start_constructor_with_options(
             name: s.name.clone(),
         })
         .collect();
-    // Updating a build in place: allowed only for projects UH built and lists.
-    let updating = dest.exists()
-        && crate::builds::is_registered(&harness_home(), &dest)
-        && crate::builds::is_uh_build(&dest);
+    // Updating a build in place is explicit: only Builds → Update / modify
+    // (whose plan goal starts with "Update the existing project") may edit an
+    // existing UH build. A new-project plan must never overwrite one by accident.
+    let known_build =
+        crate::builds::is_registered(&harness_home(), &dest) && crate::builds::is_uh_build(&dest);
+    let updating =
+        dest.exists() && known_build && plan.goal.starts_with("Update the existing project");
     if dest.exists() && !updating {
+        if known_build {
+            return Err(format!(
+                "destination {} is an existing UH build. Use Builds → Update / modify to edit it in place, or choose a fresh folder such as {}-v2",
+                dest.display(),
+                dest.display()
+            ));
+        }
         let non_empty = fs::read_dir(&dest)
             .map(|mut rd| rd.next().is_some())
             .unwrap_or(true);
@@ -5352,6 +5385,20 @@ mod constructor_path_tests {
         let got = sources_from_targets(&plan, &dest, &home);
         let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["c0fi", "My-App"], "{got:?}");
+    }
+
+    #[test]
+    fn suggested_destination_uses_v2_when_folder_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let constructs = tmp.path().join("uh-constructs");
+        fs::create_dir_all(constructs.join("klondike-solitaire")).unwrap();
+        let first = suggested_destination_in(&constructs, "klondike-solitaire");
+        assert!(first.ends_with("klondike-solitaire-v2"), "{first}");
+        fs::create_dir_all(&first).unwrap();
+        let second = suggested_destination_in(&constructs, "klondike-solitaire");
+        assert!(second.ends_with("klondike-solitaire-v3"), "{second}");
+        let fresh = suggested_destination_in(&constructs, "brand-new");
+        assert!(fresh.ends_with("brand-new"), "{fresh}");
     }
 
     #[test]

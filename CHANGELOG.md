@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.27.10 — New builds get a fresh folder (`-v2`, `-v3`, …); in-place update is explicit
+
+- **No more accidental in-place updates:** a new-project plan previously defaulted
+  to `~/uh-constructs/<project-name>` and, if that folder already existed and was a
+  UH build, the Constructor silently ran as "Updating existing build" and edited
+  the original project in place. Now `suggested_destination` returns the first
+  unused folder (`name`, `name-v2`, `name-v3`, …), the New-plan flow sets the
+  Destination field to that fresh path, and `Start Construction` refuses an
+  existing UH build unless the plan is an explicit **Builds → Update / modify**
+  plan ("Update the existing project ..."), telling you to use Update or pick a
+  fresh path such as `-v2`.
+- **UI clarity:** Destination note now says "Default destination (new folder)";
+  Use default path jumps to the unique fresh folder; Reset clears the stale path.
+- **Tests/docs:** unit test for `suggested_destination_in` (`name` → `name-v2` →
+  `name-v3`), dashboard HTML assertions for the new wording, CHANGELOG entry.
+
 ## v0.27.9 — Fix with UH only on the newest failed run
 
 - **Stale failures no longer offer Fix with UH:** previously every failed,

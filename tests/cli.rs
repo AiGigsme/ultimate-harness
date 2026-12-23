@@ -2713,6 +2713,8 @@ fn p7_dashboard_control_room_api_and_ui() {
         "The build also updates CHANGELOG.md, README.md and docs/",
         "function canFixRun(r,rk){return rk===0&&",
         "Nothing changes until you review the plan and click Start Construction",
+        "Default destination (new folder):",
+        "isUpdate&&d&&d.suggested_destination",
     ] {
         assert!(
             html.contains(needle),

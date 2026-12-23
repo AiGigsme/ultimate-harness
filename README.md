@@ -1055,6 +1055,11 @@ changes nothing until you review it and click **Start Construction** — and **D
 editor sets *every day / every other day / every 3 days / once a week / once a month* at an AM/PM
 time, writes or edits the plist and reloads it.
 
+New-project plans always get a fresh destination folder under `~/uh-constructs` (`name`, then
+`name-v2`, `name-v3`, … when earlier copies exist). **Start Construction** will not overwrite an
+existing UH build unless you opened it with **Update / modify** — otherwise it asks you to pick a
+new folder (for example `-v2`).
+
 ## Self-improve — UH researches and upgrades itself (v0.23–v0.26)
 
 A daily launchd job (`uh self research`, time set on the tab) runs one research pass:
