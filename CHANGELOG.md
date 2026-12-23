@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.27.8 — Stuck running build after closing its window (zombie PIDs)
+
+- **Zombie processes no longer count as running:** `builds::pid_alive` now
+  checks the process state with `ps -o stat=` after `kill -0`. A closed GUI
+  program that became a zombie (`Z`/`Z+`) used to look alive forever, leaving
+  its Run now record stuck at `running` and disabling the Run now button.
+  `list_runs` now marks dead/zombie PIDs as `stopped` and persists the status.
+- **Restart guard:** `POST /api/restart` refuses with 409 while any build run is
+  still alive, so a dashboard restart cannot orphan an active build's monitor
+  thread and leave stale `running` metadata.
+- **Tests/docs:** unit test for `process_stat_alive` (S/R alive, Z/Z+ dead);
+  CHANGELOG entry.
+
 ## v0.27.7 — Constructor verify test selection fixes (Python helpers, mixed stacks)
 
 - **Python affected tests only include real tests:** the Lite indexer and Code

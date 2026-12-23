@@ -816,6 +816,20 @@ fn api(
                     json!({"ok": false, "error": "a Constructor job is running; wait for it to stop before restarting"}),
                 );
             }
+            let active_run = crate::builds::load_at(&harness_home())
+                .into_iter()
+                .any(|b| {
+                    PathBuf::from(&b.dest).is_dir()
+                        && crate::builds::list_runs(&PathBuf::from(&b.dest), 8)
+                            .iter()
+                            .any(|r| r["status"] == "running")
+                });
+            if active_run {
+                return (
+                    409,
+                    json!({"ok": false, "error": "a build is still running; close it before restarting UH"}),
+                );
+            }
             let token = ctx.token.clone();
             let port = ctx.port;
             std::thread::spawn(move || {

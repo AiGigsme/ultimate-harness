@@ -956,14 +956,33 @@ pub fn runs_dir(dest: &Path) -> PathBuf {
     dest.join(".harness").join("runs")
 }
 
+fn process_stat_alive(stat: &str) -> bool {
+    let s = stat.trim();
+    // Zombies (`Z`, `Z+`) still answer `kill -0` but have already exited;
+    // treating them as alive leaves a Run now permanently stuck.
+    !s.is_empty() && !s.starts_with('Z')
+}
+
 fn pid_alive(pid: u32) -> bool {
-    Command::new("kill")
+    let ok = Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !ok {
+        return false;
+    }
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        Ok(o) => process_stat_alive(&String::from_utf8_lossy(&o.stdout)),
+        Err(_) => true,
+    }
 }
 
 pub fn list_runs(dest: &Path, limit: usize) -> Vec<Value> {
@@ -1443,6 +1462,15 @@ mod tests {
 		<integer>0</integer>
 	</dict>
 </dict></plist>"#;
+
+    #[test]
+    fn zombie_process_stat_is_not_alive() {
+        assert!(process_stat_alive("S+"));
+        assert!(process_stat_alive("R"));
+        assert!(!process_stat_alive("Z"));
+        assert!(!process_stat_alive("Z+"));
+        assert!(!process_stat_alive("  "));
+    }
 
     #[test]
     fn schedule_editor_round_trips_every_frequency() {
