@@ -1002,6 +1002,62 @@ mod tests {
     }
 
     #[test]
+    fn python_affected_tests_skip_fixtures_and_helper_class_methods() {
+        let home = temp_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "requirements.txt", "pytest\n");
+        write(
+            &root,
+            "tests/test_render.py",
+            r#"import pytest
+
+class _FakeRect:
+    def __init__(self, x):
+        self.x = x
+    def collidepoint(self, pos):
+        return True
+
+@pytest.fixture
+def main_mod():
+    yield 1
+
+def helper():
+    return 2
+
+class TestUI:
+    def test_click(self):
+        assert _FakeRect(1).collidepoint((0, 0))
+
+def test_layout():
+    assert helper() == 2
+"#,
+        );
+        let opts = CodeMapOptions {
+            scip: false,
+            ..Default::default()
+        };
+        let map = index_at(home.path(), &root, &opts).unwrap();
+        let res = query::affected_tests(&map, &root, &["tests/test_render.py".to_string()]);
+        assert!(!res.run_all, "{res:?}");
+        let cmd = res.command.unwrap_or_default();
+        assert!(cmd.contains("tests/test_render.py::test_layout"), "{cmd}");
+        assert!(
+            cmd.contains("tests/test_render.py::TestUI::test_click"),
+            "{cmd}"
+        );
+        for bogus in [
+            "collidepoint",
+            "main_mod",
+            "helper",
+            "__init__",
+            "test_render.py::test_render",
+        ] {
+            assert!(!cmd.contains(bogus), "unexpected {bogus} in {cmd}");
+        }
+    }
+
+    #[test]
     fn sync_reindexes_only_changed_files_and_removes_deleted_ones() {
         let home = temp_home();
         let tmp = tempfile::tempdir().unwrap();

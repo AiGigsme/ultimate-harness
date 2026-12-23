@@ -1112,7 +1112,10 @@ text copied into the store**.
   syncs after every merge. Per-task verification runs only the affected tests
   selected by `code_tests`; manifest/build-file changes, new files, unknown
   files, or missing tests fall back to the full suite, and the final task/merge
-  gate always runs the full verify chain.
+  gate always runs the full verify chain. Python selections include only real `test_*`/`Test*` tests
+  (not fixtures, helper classes, or `__init__`), and a mixed-language repo keeps
+  its detected runner (for example `cargo test` is not replaced by pytest when a
+  Python helper file changes — the full original command runs instead).
 - **Surfaces:** dashboard Overview **Code Map** card + Rebuild (`GET /api/codemap`,
   `POST /api/codemap/rebuild`), Builds cards show map status, PC Mind Map project
   nodes show map stats, Orchestrator plans show a **blast radius** estimate per

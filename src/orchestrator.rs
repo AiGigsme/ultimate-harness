@@ -1661,7 +1661,36 @@ fn codemap_test_command_filter(home: &Path, dir: &Path, command: &str) -> Option
     if res.run_all {
         return None;
     }
-    res.command
+    let filtered = res.command?;
+    // Mixed-stack repos (e.g. Rust crate with a Python helper) must not have
+    // their detected test command swapped for another language's runner.
+    let original_family = test_command_family(&lower)?;
+    let filtered_lower = filtered.to_ascii_lowercase();
+    let families: Vec<&str> = filtered_lower
+        .split(" && ")
+        .filter_map(test_command_family)
+        .collect();
+    if families.is_empty() || families.iter().any(|f| *f != original_family) {
+        return None;
+    }
+    Some(filtered)
+}
+
+fn test_command_family(command_lower: &str) -> Option<&'static str> {
+    if command_lower.contains("cargo test") {
+        Some("rust")
+    } else if command_lower.contains("pytest") || command_lower.contains("unittest") {
+        Some("python")
+    } else if command_lower.contains("npm test")
+        || command_lower.contains("jest")
+        || command_lower.contains("vitest")
+    {
+        Some("js")
+    } else if command_lower.contains("go test") {
+        Some("go")
+    } else {
+        None
+    }
 }
 
 /// Run the resolved verify chain through the bench runner inside `dir`.
@@ -5683,6 +5712,58 @@ mod constructor_path_tests {
         git(&["add", "-A"]);
         git(&["commit", "-qm", "manifest"]);
         assert!(codemap_test_command_filter(home.path(), &root, "cargo test").is_none());
+    }
+
+    #[test]
+    fn codemap_filter_keeps_original_test_runner_in_mixed_repo() {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname=\"p\"\n").unwrap();
+        fs::write(root.join("requirements.txt"), "pytest\n").unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/add_test.rs"),
+            "#[test]\nfn tests_add() {}\n",
+        )
+        .unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        fs::write(
+            root.join("tests/test_render.py"),
+            "class _Fake:\n    def collidepoint(self):\n        return True\n\ndef test_layout():\n    assert True\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "add python test"]);
+        // The Rust verify command must not be swapped for pytest just because a
+        // Python test file changed in a mixed Rust/Python repo.
+        assert!(codemap_test_command_filter(home.path(), &root, "cargo test").is_none());
+        assert_eq!(test_command_family("cargo test --workspace"), Some("rust"));
+        assert_eq!(
+            test_command_family("python3 -m pytest -q tests/x.py"),
+            Some("python")
+        );
     }
 
     #[test]

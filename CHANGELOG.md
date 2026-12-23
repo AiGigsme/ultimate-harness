@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.27.7 — Constructor verify test selection fixes (Python helpers, mixed stacks)
+
+- **Python affected tests only include real tests:** the Lite indexer and Code
+  Map query used to treat every function/method in a Python test file as a
+  test, including fixtures (`@pytest.fixture`), helper classes such as
+  `_FakeRect`/`_FakeSurface`, and `__init__` methods. The filtered verify
+  command then passed bogus pytest node IDs like
+  `tests/test_pygame_rendering.py::_FakeRect::collidepoint`, pytest exited 4
+  with `ERROR: not found`, and the Constructor reverted an otherwise good task
+  and stopped as `base_failing`. Python symbols are now tests only when named
+  `test_*`/`test` (or inside a `Test*` class); `@pytest.fixture` decorators no
+  longer mark fixtures as tests.
+- **Mixed-stack repos keep their runner:** the Code Map verify filter no longer
+  replaces the project's detected test command (e.g. `cargo test` in UH's own
+  Rust/Python self copy) with another language's test command (e.g. pytest).
+  If the filtered command's language family differs from the original, the
+  full original command runs instead.
+- **Whole-file Python fallback:** a Python test-file target now runs the file
+  itself rather than an invalid `file.py::stem` node ID.
+- **Tests/docs:** Code Map unit test for Python fixture/helper-class
+  exclusion; Orchestrator test for the mixed-stack command-family guard;
+  CHANGELOG entry.
+
 ## v0.27.6 — Self-improvements document themselves
 
 - **Docs are part of every self-improvement:** when UH builds an improvement on

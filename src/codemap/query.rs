@@ -464,6 +464,12 @@ fn is_manifest_or_build_file(path: &str) -> bool {
 }
 
 fn test_symbol(s: &Symbol) -> bool {
+    if s.file.ends_with(".py") {
+        // Python test files contain fixtures and helper classes/methods too;
+        // only pytest/unittest test functions (marked by the indexer) are
+        // real pytest node IDs.
+        return s.is_test && matches!(s.kind.as_str(), "function" | "method");
+    }
     s.is_test || (lite::is_test_file(&s.file) && matches!(s.kind.as_str(), "function" | "method"))
 }
 
@@ -702,7 +708,13 @@ fn python_test_command(root: &Path, tests: &[TestTarget]) -> Option<String> {
     }
     let mut nodes: Vec<String> = Vec::new();
     for t in tests {
-        let node = if !t.container.is_empty() && !t.name.starts_with("file:") {
+        if !t.file.ends_with(".py") {
+            continue;
+        }
+        let node = if t.id.starts_with("file:") {
+            // Whole-file target: run the file itself, never `file.py::stem`.
+            t.file.clone()
+        } else if !t.container.is_empty() {
             format!("{}::{}::{}", t.file, t.container, t.name)
         } else {
             format!("{}::{}", t.file, t.name)
@@ -712,7 +724,7 @@ fn python_test_command(root: &Path, tests: &[TestTarget]) -> Option<String> {
         }
     }
     nodes.sort();
-    if nodes.len() > 50 {
+    if nodes.is_empty() || nodes.len() > 50 {
         return None;
     }
     Some(format!("python3 -m pytest -q {}", nodes.join(" ")))

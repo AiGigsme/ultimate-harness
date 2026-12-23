@@ -433,20 +433,20 @@ fn python_block_end(lines: &[&str], start: usize, indent: usize) -> usize {
     last
 }
 
-fn parse_python(file: &str, content: &str, test_file: bool) -> Vec<Symbol> {
+fn parse_python(file: &str, content: &str, _test_file: bool) -> Vec<Symbol> {
     let lines: Vec<&str> = content.lines().collect();
     let mut out = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut pending_test = false;
     for (idx, raw) in lines.iter().enumerate() {
         let trim = raw.trim();
         if trim.is_empty() || trim.starts_with('#') {
             continue;
         }
         if trim.starts_with('@') {
-            if trim.contains("test") {
-                pending_test = true;
-            }
+            // Decorators like @pytest.fixture / @pytest.mark are not tests
+            // themselves; pytest/unittest tests are named test_* (or live in
+            // Test* classes). Ignoring the decorator avoids turning fixtures
+            // and helper class methods into bogus pytest node IDs.
             continue;
         }
         let ind = indent_of(raw);
@@ -460,7 +460,6 @@ fn parse_python(file: &str, content: &str, test_file: bool) -> Vec<Symbol> {
         } else if let Some(r) = trim.strip_prefix("class ") {
             ("class", r)
         } else {
-            pending_test = false;
             continue;
         };
         let Some((name, _)) = ident_at(rest, 0) else {
@@ -475,10 +474,9 @@ fn parse_python(file: &str, content: &str, test_file: bool) -> Vec<Symbol> {
             "method"
         };
         let end = python_block_end(&lines, idx, ind);
-        let is_test = pending_test
-            || name.starts_with("test_")
-            || (kind == "class" && name.starts_with("Test"))
-            || (test_file && matches!(kind, "function" | "method"));
+        let is_test = (matches!(kind, "function" | "method")
+            && (name.starts_with("test_") || name == "test"))
+            || (kind == "class" && name.starts_with("Test"));
         out.push(sym(
             &name,
             kind,
@@ -491,7 +489,6 @@ fn parse_python(file: &str, content: &str, test_file: bool) -> Vec<Symbol> {
             is_test,
         ));
         stack.push((ind, name));
-        pending_test = false;
     }
     out
 }
