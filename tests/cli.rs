@@ -2709,6 +2709,8 @@ fn p7_dashboard_control_room_api_and_ui() {
         "p.already_added",
         "Already added",
         "No need to build it again",
+        "Self-improvements also document themselves",
+        "The build also updates CHANGELOG.md, README.md and docs/",
     ] {
         assert!(
             html.contains(needle),

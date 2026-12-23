@@ -1080,6 +1080,10 @@ The Self-improve card labels the post-build order **Sync with live UH → Verify
 GitHub** is optional review and **Roll back** only restores the previous live binary.
 Research proposals and **UH's pick today** whose requested symbols already exist in the self copy
 (or live source) are marked **already added** with a note and cannot be built a second time.
+Every self-improvement documents itself: Constructor worker briefs and update goals on the self copy
+require updating `CHANGELOG.md` (a new entry at the top) and `README.md` / the matching `docs/*.md`
+files together with the code, and **Send to GitHub** review branches include those docs (`CHANGELOG.md`,
+`README.md`, `docs/`).
 
 ## Code Map — local, sovereign code graph (v0.27.0)
 

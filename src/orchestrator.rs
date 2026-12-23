@@ -2426,6 +2426,15 @@ fn normalize_task_kind(raw: &str) -> String {
 }
 
 /// The task's routing kind: the plan's tag, else inferred from its text.
+/// Rules appended to every Constructor worker brief on UH's self copy.
+pub fn self_brief_rules() -> String {
+    format!(
+        "{}\n\nThis is Ultimate Harness's own source. Do NOT run `cargo fmt` on the whole crate and do not edit these protected files (the change is rejected if you do): {}. Format only the files you change (`rustfmt --edition 2021 <file>`).",
+        crate::self_improve::SELF_DOC_GUIDANCE,
+        crate::self_improve::PROTECTED.join(", ")
+    )
+}
+
 fn task_kind(task: &PlanTask) -> String {
     let tagged = normalize_task_kind(&task.kind);
     if !tagged.is_empty() {
@@ -3342,10 +3351,7 @@ fn run_constructor_job(
                 }
             }
             let brief = if crate::self_improve::is_self_dir(&dest) {
-                format!(
-                    "{brief}\n\nThis is Ultimate Harness's own source. Do NOT run `cargo fmt` on the whole crate and do not edit these protected files (the change is rejected if you do): {}. Format only the files you change (`rustfmt --edition 2021 <file>`).",
-                    crate::self_improve::PROTECTED.join(", ")
-                )
+                format!("{brief}\n\n{}", self_brief_rules())
             } else {
                 brief
             };
@@ -6273,6 +6279,20 @@ mod verify_chain_tests {
         assert!(out.contains("\"lyrics\""), "{out}");
         assert!(!out.contains("audio-wait"), "{out}");
         assert!(site_tool_schemas(h, "write a README").is_empty());
+    }
+
+    #[test]
+    fn self_worker_brief_requires_documentation_updates() {
+        let rules = self_brief_rules();
+        assert!(
+            rules.contains(crate::self_improve::SELF_DOC_GUIDANCE),
+            "{rules}"
+        );
+        assert!(rules.contains("CHANGELOG.md"), "{rules}");
+        assert!(rules.contains("README.md"), "{rules}");
+        assert!(rules.contains("docs/"), "{rules}");
+        assert!(rules.contains("src/sandbox.rs"), "{rules}");
+        assert!(crate::self_improve::SEND_PATHS.contains(&"CHANGELOG.md"));
     }
 
     #[test]

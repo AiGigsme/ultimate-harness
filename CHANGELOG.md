@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.27.6 — Self-improvements document themselves
+
+- **Docs are part of every self-improvement:** when UH builds an improvement on
+  its self copy (`~/uh-constructs/uh-self`), the Constructor worker brief and
+  the Builds → Update / Build this goal now require updating `CHANGELOG.md`
+  (a new entry at the top) and `README.md` / the matching `docs/*.md` files
+  with the code change. The rule applies only to UH's own self copy.
+- **Review branches carry the docs:** `Send to GitHub` (`SEND_PATHS`) now
+  includes `CHANGELOG.md` alongside `README.md` and `docs/`, so documentation
+  updates are part of the pushed `uh-self/<date>-<sha>` review branch.
+- **Dashboard:** the Self-improve tab explains that builds document
+  themselves, and the Build this info tip names the updated docs.
+- **Tests/docs:** unit tests for the doc guidance and send paths, the
+  orchestrator self-brief rules, and the dashboard HTML; README Self-improve
+  section updated.
+
 ## v0.27.5 — Evaluate proposals
 
 - **Evaluate** button on every proposed improvement (and on UH's pick). The

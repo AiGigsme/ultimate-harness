@@ -104,8 +104,13 @@ pub const SEND_PATHS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "README.md",
+    "CHANGELOG.md",
     "docs",
 ];
+
+/// Rule appended to Constructor worker briefs on the self copy: a
+/// self-improvement added to UH must document itself (changelog, README/docs).
+pub const SELF_DOC_GUIDANCE: &str = "Documentation is part of this change: update CHANGELOG.md (add a new entry at the top) and README.md and/or the matching docs/*.md file wherever behavior, commands, or configuration changed. Commit the documentation together with the code — a self-improvement without its docs update is incomplete.";
 
 fn github_web_url(remote: &str, branch: &str) -> String {
     let r = remote.trim().trim_end_matches(".git");
@@ -2468,6 +2473,16 @@ pub fn status_view() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_doc_guidance_and_send_paths_cover_docs() {
+        assert!(SELF_DOC_GUIDANCE.contains("CHANGELOG.md"));
+        assert!(SELF_DOC_GUIDANCE.contains("README.md"));
+        assert!(SELF_DOC_GUIDANCE.contains("docs/"));
+        for p in ["README.md", "CHANGELOG.md", "docs", "src", "tests"] {
+            assert!(SEND_PATHS.contains(&p), "SEND_PATHS missing {p}");
+        }
+    }
 
     #[test]
     fn parses_sources() {
