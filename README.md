@@ -1049,7 +1049,9 @@ Every finished Constructor job lands on the **Builds** tab (earlier projects in 
 are picked up too): what it does, when it runs (read from its launchd plist), **Run now** (builds
 first when needed; dry runs are flagged), **Build**, run logs, **Open folder**, **Update / modify**
 (the Orchestrator re-plans for that folder and the Constructor edits it in place), **Fix with UH**
-on a failed run (the error output becomes the fix plan) and **Delete** (to the Trash). The schedule
+on a failed run — only when it is the newest run, so stale failures that were already fixed do not
+offer a needless fix; it designs an in-place fix plan from the error output in the Orchestrator and
+changes nothing until you review it and click **Start Construction** — and **Delete** (to the Trash). The schedule
 editor sets *every day / every other day / every 3 days / once a week / once a month* at an AM/PM
 time, writes or edits the plist and reloads it.
 

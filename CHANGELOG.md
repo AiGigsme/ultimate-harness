@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.27.9 — Fix with UH only on the newest failed run
+
+- **Stale failures no longer offer Fix with UH:** previously every failed,
+  dry-run, or timeout run in a build's history showed the blue Fix with UH
+  button, even when a newer run had already succeeded (for example a working
+  daily bot with one old failure). The button now appears only on the newest
+  run (`rk === 0`) when that run failed, timed out, or was a dry run, so an
+  old resolved failure cannot trigger an unnecessary in-place edit plan.
+- **Clearer intent:** the button has a tooltip and the prompt explains that
+  Fix with UH only designs an in-place fix plan in the Orchestrator — nothing
+  changes until you review the plan and click Start Construction.
+- **Tests/docs:** dashboard HTML test asserts the `canFixRun` gate and prompt
+  wording; README Builds section updated; CHANGELOG entry.
+
 ## v0.27.8 — Stuck running build after closing its window (zombie PIDs)
 
 - **Zombie processes no longer count as running:** `builds::pid_alive` now

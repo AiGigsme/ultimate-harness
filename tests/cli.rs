@@ -2711,6 +2711,8 @@ fn p7_dashboard_control_room_api_and_ui() {
         "No need to build it again",
         "Self-improvements also document themselves",
         "The build also updates CHANGELOG.md, README.md and docs/",
+        "function canFixRun(r,rk){return rk===0&&",
+        "Nothing changes until you review the plan and click Start Construction",
     ] {
         assert!(
             html.contains(needle),
