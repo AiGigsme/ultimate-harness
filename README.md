@@ -1376,18 +1376,21 @@ blocking + doctor reporting), MCP stdio side-effect checks, REPL slash commands,
 memory/skills/hooks/trust/status, doctor checks, and the offline `uh eval` suite.
 
 Architecture details and design decisions are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-Evaluations and benchmark adapter notes are in [`docs/EVALS.md`](docs/EVALS.md). The prioritized
+Evaluations and benchmark adapter notes are in [`docs/EVALS.md`](docs/EVALS.md). Three copy-paste
+feature smoke tests you can run are in [`docs/QUICK_TESTS.md`](docs/QUICK_TESTS.md). The prioritized
 action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 ## Status
 
 - **E2E operation check:** `scripts/uh-e2e-verify.sh` runs six isolated end-to-end suites against
   the built binary (`eval`, `project`, `workbench`, `dashboard`, `codemap`, `self`); CI runs it after the release build.
-- **Latest release:** [`v0.28.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.28.0)
-  — **Proof hygiene & Phase B:** `Proof:`/`Not checked:` final-answer contract, weak-test
-  verification gate, corrections log (`uh correct`/`uh corrections`), read-only Monday audit
-  (`uh audit`), structured skills (`when/steps/never/proof`, `uh skill add/remove`, `save_skill`
-  tool, built-in `redteam`), trust ladder (`uh ladder`), goal-restatement plan intake
+- **Latest release:** [`v0.28.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.28.1)
+  — stabilization patch for the flaky lock test that caused Constructor `base_failing` on macOS,
+  plus orchestrator unit-test state isolation (tests never overwrite `~/.ultimate-harness/orchestrator.json`).
+  Includes all **v0.28.0 / Proof hygiene & Phase B** features: `Proof:`/`Not checked:` final-answer
+  contract, weak-test verification gate, corrections log (`uh correct`/`uh corrections`), read-only
+  Monday audit (`uh audit`), structured skills (`when/steps/never/proof`, `uh skill add/remove`,
+  `save_skill` tool, built-in `redteam`), trust ladder (`uh ladder`), goal-restatement plan intake
   (`restatement`/`limits`/`assumptions`), and shared-model verifier-diversity audit.
   Also: **Code Map (v0.27.3):** local code graph (Lite + SCIP verified edges), `uh codemap` CLI, `code_*` agent &
   MCP tools, Constructor context packs + post-merge syncs, affected-tests verification with

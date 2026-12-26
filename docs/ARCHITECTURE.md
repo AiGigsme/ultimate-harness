@@ -1526,3 +1526,19 @@ Surfaces and wiring:
   `skills-ladder-and-redteam` (29 scenarios / 166 checks); full suite 383 tests
   (301 unit + 75 CLI + 1 integration + 6 property). Plan and rationale:
   [`docs/PHASE_B_BUILD_PLAN.md`](PHASE_B_BUILD_PLAN.md).
+
+## 37. Test hardening — lock-test retry + orchestrator test-state isolation (v0.28.1)
+
+- **Flaky lock test** (`src/util.rs`): `state_file_lock_is_exclusive_and_released_on_drop` re-tries
+  the post-`drop` acquire for up to 100 × 5ms. Background: a sibling test forking while the lock fd
+  is open lets the child inherit the open file description until exec closes its CLOEXEC fd; the
+  parent `Drop` closes its descriptor but an immediate re-acquire can briefly return `EWOULDBLOCK`
+  (error 35), which previously caused intermittent Constructor `base_failing` after merge. A real
+  `Drop` leak still fails after the retry window.
+- **Orchestrator test-state isolation** (`src/orchestrator.rs`): `cfg(test)` thread-local
+  `TEST_STATE_HOME` backs `state_home()` for `state_path`, `acquire_state_lock`, and `save_state`;
+  `dependency_install_fails_closed_on_resolve_error_and_auto_none_guard` runs with a temp state
+  home so `cargo test` never overwrites the live `~/.ultimate-harness/orchestrator.json`.
+- **Verification:** 12/12 repeated full `cargo test --lib` runs plus full 383-test suite green;
+  offline eval 29/29 scenarios (166 checks); E2E 6/6; `docs/QUICK_TESTS.md` added with three
+  copy-paste smoke checks.

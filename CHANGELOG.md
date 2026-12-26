@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.28.1 — Stabilize flaky lock test + isolate orchestrator test state
+
+Fixes the test flake that caused Constructor `base_failing` (exit 101) after merging a task on
+macOS, plus a test-isolation leak found while reproducing it:
+
+- **Flaky `state_file_lock_is_exclusive_and_released_on_drop` fixed:** under parallel `cargo test`
+  a sibling test forking/spawning while the lock fd was open let the child inherit the open file
+  description until exec closed its CLOEXEC fd. `Drop` released the parent's descriptor, but the
+  immediate re-acquire in the test briefly got `EWOULDBLOCK` (error 35) and panicked at
+  `src/util.rs:657`. The test now retries the post-drop re-acquire (100 × 5ms) so transient
+  forked-child inheritance passes while a real `Drop` leak still fails. Verified with repeated
+  full-suite runs (no failures).
+- **Orchestrator unit-test state isolation:** `dependency_install_fails_closed_on_resolve_error_and_auto_none_guard`
+  calls `log_job` → `persist_locked` → `save_state(harness_home())` and was overwriting the live
+  `~/.ultimate-harness/orchestrator.json` (with a test `job-h2`) during `cargo test`. Added a
+  `cfg(test)` thread-local `TEST_STATE_HOME` used by `state_path`/`acquire_state_lock`/`save_state`
+  and pointed the test at a temp home; the user's real orchestrator state stays untouched.
+- **Docs/tests:** added [`docs/QUICK_TESTS.md`](docs/QUICK_TESTS.md) with three copy-paste feature
+  checks (corrections/audit, structured skills + redteam, trust ladder); README/ARCHITECTURE/EVALS
+  updated. Full suite 383 tests (301 unit + 75 CLI + 1 integration + 6 property); offline eval
+  29 scenarios / 166 checks; E2E 6/6.
+
 ## v0.28.0 — Proof hygiene, structured skills, trust ladder, and adversarial verification
 
 Inspired by the GrokBot rules and the OSM security-agent thread's lesson that an agent must not mark
