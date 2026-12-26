@@ -38,6 +38,7 @@ use crate::util::{
 struct Parsed {
     flags: HashSet<String>,
     values: HashMap<String, String>,
+    multi_values: HashMap<String, Vec<String>>,
     positionals: Vec<String>,
 }
 
@@ -47,6 +48,12 @@ impl Parsed {
     }
     fn value(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(|s| s.as_str())
+    }
+    fn values(&self, name: &str) -> Vec<&str> {
+        self.multi_values
+            .get(name)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default()
     }
     fn workspace(&self) -> Option<&str> {
         self.value("--workspace")
@@ -60,6 +67,7 @@ fn parse_args(
 ) -> Result<Parsed, String> {
     let mut flags = HashSet::new();
     let mut vals = HashMap::new();
+    let mut multi_vals: HashMap<String, Vec<String>> = HashMap::new();
     let mut positionals = Vec::new();
     let mut i = 0usize;
     let mut after_dd = false;
@@ -89,6 +97,10 @@ fn parse_args(
                 .find(|(c, al)| k == *c || (!al.is_empty() && k == *al))
             {
                 vals.insert(canon.to_string(), v.to_string());
+                multi_vals
+                    .entry(canon.to_string())
+                    .or_default()
+                    .push(v.to_string());
                 i += 1;
                 continue;
             }
@@ -108,6 +120,10 @@ fn parse_args(
                 return Err(format!("option `{a}` requires a value"));
             }
             vals.insert(canon.to_string(), args[i + 1].clone());
+            multi_vals
+                .entry(canon.to_string())
+                .or_default()
+                .push(args[i + 1].clone());
             i += 2;
             continue;
         }
@@ -120,6 +136,7 @@ fn parse_args(
     Ok(Parsed {
         flags,
         values: vals,
+        multi_values: multi_vals,
         positionals,
     })
 }
@@ -192,7 +209,7 @@ MEMORY & SKILLS
   gc [--days N] [--dry-run] [--yes]  Apply retention policy to sessions/checkpoints
   restore [--session S] [--list] [--yes] <file>
                                   List or restore pre-edit file checkpoints
-  skill list | show <name>        List or print skills (built-ins + .harness/skills/*.md)
+  skill list|show|add|remove        Skills (built-ins + .harness/skills/*.md with when/steps/never/proof)
 
 INTEGRATIONS & OPS
   mcp [--allow-write] [--allow-exec] [--sandbox MODE] [--print-config]
@@ -202,6 +219,7 @@ INTEGRATIONS & OPS
   profile [plan|developer|locked] Show/set per-workspace autonomy profile
   status [--json]                 Show harness/project/session status
   audit [--json]                  Read-only Monday report: Broke/Fixed/Noisy/Merge/Ask
+  ladder [promote|reset] <play>   Trust ladder: clean-run streaks (watch → let go)
   doctor [--json]                 Audit config, endpoint, model, tools, trust, detection
   trace [session] [--limit N]     List sessions or inspect a session event trace
   update [--check] [--apply] [--force] [--json]
@@ -5602,7 +5620,19 @@ fn cmd_tasks(args: &[String]) -> i32 {
 }
 
 fn cmd_skill(args: &[String]) -> i32 {
-    let p = match parse_args(args, &[("--help", "-h")], &[("--workspace", "-C")]) {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", ""), ("--yes", "-y")],
+        &[
+            ("--workspace", "-C"),
+            ("--description", ""),
+            ("--when", ""),
+            ("--step", ""),
+            ("--never", ""),
+            ("--proof", ""),
+            ("--body", ""),
+        ],
+    ) {
         Ok(p) => p,
         Err(e) => {
             ui::err(&e);
@@ -5611,7 +5641,7 @@ fn cmd_skill(args: &[String]) -> i32 {
     };
     if p.flag("--help") {
         println!(
-            "USAGE: uh skill list | show <name> [--workspace PATH]\n\nSkills are procedural instructions: built-ins (plan, debug, verify, review, refactor, ship, onboard) plus project skills in .harness/skills/*.md (YAML-ish frontmatter: name, description)."
+            "USAGE: uh skill list | show <name> [--json] | add <name> --description TEXT --when TEXT --step TEXT [--step TEXT ...] [--never TEXT] [--proof TEXT] [--body TEXT] [--json] | remove <name> [--yes] [--json] [--workspace PATH]\n\nSkills are procedural instructions: built-ins (plan, debug, verify, redteam, review, refactor, ship, onboard) plus project skills in .harness/skills/*.md. `add` writes structured when/steps/never/proof metadata (project cap 100, secrets refused, overlapping descriptions warned); `remove` deletes only project skills."
         );
         return 0;
     }
@@ -5632,7 +5662,16 @@ fn cmd_skill(args: &[String]) -> i32 {
     let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("list");
     match sub {
         "list" | "ls" => {
-            println!("{}", skills::render_index(&skills::list_skills(&paths)));
+            let skills = skills::list_skills(&paths);
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"count": skills.len(), "skills": skills}))
+                        .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("{}", skills::render_index(&skills));
+            }
             0
         }
         "show" => {
@@ -5642,7 +5681,14 @@ fn cmd_skill(args: &[String]) -> i32 {
             };
             match skills::load_skill(&paths, name) {
                 Some(s) => {
-                    println!("{}", skills::render_skill(&s));
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&s).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!("{}", skills::render_skill(&s));
+                    }
                     0
                 }
                 None => {
@@ -5651,9 +5697,99 @@ fn cmd_skill(args: &[String]) -> i32 {
                 }
             }
         }
+        "add" => {
+            let Some(name) = p.positionals.get(1) else {
+                ui::err(
+                    "usage: uh skill add <name> --description TEXT --when TEXT --step TEXT [--step TEXT ...] [--never TEXT] [--proof TEXT] [--body TEXT]",
+                );
+                return 2;
+            };
+            let steps: Vec<String> = p
+                .values("--step")
+                .into_iter()
+                .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let input = skills::SaveSkillInput {
+                name: name.to_string(),
+                description: p.value("--description").unwrap_or("").to_string(),
+                when: p.value("--when").unwrap_or("").to_string(),
+                steps,
+                never: p.value("--never").unwrap_or("").to_string(),
+                proof: p.value("--proof").unwrap_or("").to_string(),
+                body: p.value("--body").unwrap_or("").to_string(),
+            };
+            match skills::save_skill(&paths, &input) {
+                Ok(out) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!(
+                            "{} skill `{}` → {}",
+                            if out.overwritten { "Updated" } else { "Saved" },
+                            out.skill.name,
+                            out.path
+                        ));
+                        ui::info(&format!(
+                            "when: {} · steps: {} · proof: {}",
+                            out.skill.when,
+                            out.skill.steps.len(),
+                            if out.skill.proof.is_empty() {
+                                "(none)"
+                            } else {
+                                out.skill.proof.as_str()
+                            }
+                        ));
+                        if !out.overlapping.is_empty() {
+                            ui::warn(&format!(
+                                "overlaps with {} — consider merging or removing one",
+                                out.overlapping.join(", ")
+                            ));
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "remove" | "rm" => {
+            let Some(name) = p.positionals.get(1) else {
+                ui::err("usage: uh skill remove <name> [--yes]");
+                return 2;
+            };
+            if !p.flag("--yes") && !ui::confirm(&format!("Remove project skill `{name}`?")) {
+                ui::err("not removed");
+                return 1;
+            }
+            match skills::remove_skill(&paths, name) {
+                Ok(removed) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({"removed": removed}))
+                                .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!("Removed project skill `{}`", removed.name));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
         other => {
             ui::err(&format!(
-                "unknown skill subcommand `{other}` (use list or show)"
+                "unknown skill subcommand `{other}` (use list, show, add, or remove)"
             ));
             2
         }
@@ -6044,6 +6180,108 @@ fn resolve_target_for(
         },
         &get,
     )
+}
+
+fn cmd_ladder(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh ladder [--json] [--workspace PATH]\n       uh ladder promote <play>\n       uh ladder reset <play>\n\nThe trust ladder tracks consecutive clean runs per play in .harness/state/trust_ladder.json (watch → correct → save → let go). After 3 clean runs a play is flagged as ready in `uh audit`; `promote` marks it accepted (let go), `reset` clears tracking. Failures reset the streak. Nothing schedules automatically."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let sub = p.positionals.first().map(|s| s.as_str()).unwrap_or("list");
+    match sub {
+        "list" | "ls" | "status" => {
+            let state = crate::trust_ladder::load(&paths);
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("{}", crate::trust_ladder::render(&state));
+            }
+            0
+        }
+        "promote" => {
+            let Some(name) = p.positionals.get(1) else {
+                ui::err("usage: uh ladder promote <play>");
+                return 2;
+            };
+            match crate::trust_ladder::promote(&paths, name) {
+                Ok(rec) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rec).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        ui::ok(&format!(
+                            "Play `{name}` marked let-go — remember to actually schedule or run it via your chosen mechanism."
+                        ));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        "reset" => {
+            let Some(name) = p.positionals.get(1) else {
+                ui::err("usage: uh ladder reset <play>");
+                return 2;
+            };
+            match crate::trust_ladder::reset(&paths, name) {
+                Ok(removed) => {
+                    if p.flag("--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"play": name, "removed": removed})
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if removed {
+                        ui::ok(&format!("Cleared trust-ladder tracking for `{name}`"));
+                    } else {
+                        ui::info(&format!("No tracked ladder entry for `{name}`"));
+                    }
+                    0
+                }
+                Err(e) => {
+                    ui::err(&e);
+                    1
+                }
+            }
+        }
+        other => {
+            ui::err(&format!(
+                "unknown ladder subcommand `{other}` (use list, promote, or reset)"
+            ));
+            2
+        }
+    }
 }
 
 fn cmd_audit(args: &[String]) -> i32 {
@@ -8763,6 +9001,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "mcp",
     "status",
     "audit",
+    "ladder",
     "doctor",
     "update",
     "trace",
@@ -8964,6 +9203,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "mcp" => cmd_mcp(rest),
         "status" => cmd_status(rest),
         "audit" => cmd_audit(rest),
+        "ladder" => cmd_ladder(rest),
         "doctor" => cmd_doctor(rest),
         "update" => cmd_update(rest),
         "trace" | "sessions" => cmd_trace(rest),

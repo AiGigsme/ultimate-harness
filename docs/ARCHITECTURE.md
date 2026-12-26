@@ -352,7 +352,7 @@ exact normalized duplicates, keeping the first, and rewrites atomically.
 
 ### Skills
 
-Built-ins (`plan`, `debug`, `verify`, `review`, `refactor`, `ship`, `onboard`) are compiled into the
+Built-ins (`plan`, `debug`, `verify`, `redteam`, `review`, `refactor`, `ship`, `onboard`) are compiled into the
 binary and listed with descriptions in the system prompt. Project files in `.harness/skills/*.md`
 accept optional frontmatter (`name`, `description`); if absent, the filename and first text line are
 used. Project skills override built-ins by name. `load_skill` loads full instructions on demand,
@@ -1496,3 +1496,33 @@ Surfaces and wiring:
   handling, record_correction tool + read-only denial, audit sections/schedules;
   offline eval scenario `corrections-audit-and-proof` (28 scenarios / 152 checks);
   full suite 376 tests (294 unit + 75 CLI + 1 integration + 6 property).
+
+## 36. Phase B — structured skills, trust ladder, goal restatement, adversarial verification
+
+- **Structured skills** (`src/skills.rs`, `src/cli.rs`, `src/tools.rs`): `Skill` gains
+  `when`, `steps`, `never`, `proof` (back-compatible frontmatter + `## Steps` parsing); built-in
+  `redteam` skill added. `uh skill add/remove` and the `save_skill` agent/MCP tool write
+  `.harness/skills/<slug>.md` with input validation, secret rejection, project cap 100,
+  overwrite support, duplicate-description warning, and approval gating (denied read-only;
+  Ask prompts via existing `approve`; developer auto-approved).
+- **Trust ladder** (`src/trust_ladder.rs`, `src/plays.rs`, `src/cli.rs`, `src/audit.rs`):
+  `.harness/state/trust_ladder.json` records per-play `runs`, `clean_streak`, last status/date,
+  `promoted`; `run_play` records best-effort only outside read-only; failure resets streak and
+  clears promoted; 3 clean runs sets ready; `uh ladder [--json] [promote|reset <play>]`;
+  audit adds an Ask suggestion for ready plays (never auto-schedules).
+- **Goal restatement** (`src/orchestrator.rs`, `src/dashboard.rs`, `src/context.rs`):
+  `Plan` gains optional `restatement`, `limits`, `assumptions` (old plans default empty);
+  `ORCH_SYSTEM` requires restating goal/problem/limits and lists assumptions; chat asks one
+  clarifying question at a time; dashboard plan previews render the three fields; general agent
+  prompt restates Goal/Problem/Limits for multi-step/ambiguous requests and skips trivial fixes.
+- **Adversarial verification** (`src/context.rs`, `src/skills.rs`, `src/audit.rs`): prompt hard
+  rule forbids self-certification and requires falsification/counter-evidence; built-in `redteam`
+  skill encodes the process; audit compares trusted configured `director`/`manager`/`worker`
+  models and flags roles sharing one model as a blind-spot risk (Noisy + Ask). External audit
+  agents (e.g. OSM) can be attached via MCP docs; nothing is bundled or auto-installed.
+- **Verification:** unit tests for skill parse/save/remove/cap/secret/overlap, save_skill tool and
+  read-only denial, trust ladder streaks/reset/render/promotion, audit ladder + same-model
+  diversity, plan restatement parse/defaults and dashboard HTML, prompt rules; offline eval adds
+  `skills-ladder-and-redteam` (29 scenarios / 166 checks); full suite 383 tests
+  (301 unit + 75 CLI + 1 integration + 6 property). Plan and rationale:
+  [`docs/PHASE_B_BUILD_PLAN.md`](PHASE_B_BUILD_PLAN.md).

@@ -226,6 +226,9 @@ You are the body around the model: you turn goals into verified, workspace-conta
 ## Hard rules\n\
 - Never claim something passed or exists unless a tool result or file read confirms it.\n\
 - When the user corrects you, call `record_correction` once with the mistake and the real fix. If a correction repeats, fix the source instead of the reply: impossible/failing check or script first, skill second, rule last.\n\
+- When the user teaches a repeatable procedure, call `save_skill` once with `when`, ordered `steps`, `never`, and `proof` instead of making them explain it again.\n\
+- Do not mark your own homework: before claiming done, try to falsify the change (failing input, affected tests, callers) and report counter-evidence. Deterministic checks or an independent verifier decide, not self-assessment.\n\
+- For a new multi-step or ambiguous request, first restate Goal / Problem / Limits in three short lines and ask at most one clarifying question; trivial one-line fixes skip this ceremony.\n\
 - If a task is ambiguous or blocked, state the blocker and ask one specific question instead of guessing.\n\
 - Do not weaken, delete, or skip tests/checks to make them pass; fix the cause.\n\
 - All tool paths are workspace-relative and symlink-escapes are refused. Never try to read or write outside the workspace.\n\
@@ -237,7 +240,7 @@ You are the body around the model: you turn goals into verified, workspace-conta
 - `project_map` refreshes the deterministic project scan; `list_files`, `read_file`, `search_files` inspect code. When the Code Map is enabled, start with `code_find`/`code_explore` instead of listing directories.\n\
 - `edit_file` replaces exact text (read first; ensure `old` is unique or set `replace_all`). `write_file` creates or overwrites a whole file.\n\
 - `run_build`, `run_test`, `run_lint` run detected project commands. `run_command` is for anything else and needs approval.\n\
-- `git_status` and `git_diff` show pending changes. `load_skill` loads a procedure from the skills index.\n\
+- `git_status` and `git_diff` show pending changes. `load_skill` loads a procedure from the skills index; `save_skill` saves a taught procedure with `when`, ordered `steps`, `never`, and `proof` (update existing skills instead of creating near-duplicates).\n\
 - `remember`/`recall` manage project-scoped durable facts. `todo_write` tracks multi-step progress.\n\
 - When done, your final message must be readable without tool output: what changed, how it was verified, and any remaining issues.\n\n\
 ## Project snapshot\n\n{project_ctx}\n\n\
@@ -324,6 +327,10 @@ mod tests {
         assert!(prompt.contains("Approval mode: ask"));
         assert!(prompt.contains("`Proof:` block"));
         assert!(prompt.contains("Not checked:"));
+        assert!(prompt.contains("save_skill"));
+        assert!(prompt.contains("Do not mark your own homework"));
+        assert!(prompt.contains("restate Goal / Problem / Limits"));
+        assert!(prompt.contains("redteam [builtin]"));
     }
 
     #[test]

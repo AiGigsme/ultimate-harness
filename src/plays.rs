@@ -911,6 +911,18 @@ pub fn run_play(
             .map_err(|e| format!("create {}: {e}", paths.state.display()))?;
         let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         write_atomic(&paths.last_play, format!("{json}\n").as_bytes())?;
+        // Trust ladder: watch → correct → save → let go. Best effort, advisory.
+        match crate::trust_ladder::record_play_run(paths, &play.name, success) {
+            Ok(ladder) if ladder.promotion_ready && !opts.quiet => {
+                ui::info(&ladder.message);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if !opts.quiet {
+                    ui::warn(&format!("trust ladder: {e}"));
+                }
+            }
+        }
     }
     if !opts.quiet {
         if success {

@@ -40,6 +40,7 @@ pub mod skills;
 pub mod tasks;
 pub mod testquality;
 pub mod tools;
+pub mod trust_ladder;
 pub mod ui;
 pub mod update;
 pub mod util;

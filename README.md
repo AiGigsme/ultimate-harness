@@ -203,7 +203,7 @@ or output.
 | `uh scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json]` | Research top Mind Gaps into **Candidates + Sheets** via allowlisted HTTPS GET sources and a tool-free strict-JSON model route; `--dry-run` fetches/researches and logs the run without mind writes or cooldowns; live runs require trusted `mind.scout.enabled=true`; never executes commands, clones, or downloads code |
 | `uh scout status [--json]` | Recent scout runs (last 10), next eligible gaps/cooldowns, source health/exhaustion, GitHub token presence (never the value), model route |
 | `uh scout schedule --print [--hour H]` | Print (never install) a launchd plist (macOS) or crontab line (Linux) for daily `uh scout --json` at `--hour` (default 4) with log path `~/.ultimate-harness/mind/scout/scout.log` |
-| `uh skill list` / `uh skill show <name>` | Built-in skills (`plan`, `debug`, `verify`, `review`, `refactor`, `ship`, `onboard`) plus `.harness/skills/*.md` with frontmatter |
+| `uh skill list\|show\|add\|remove` | Built-in skills (`plan`, `debug`, `verify`, `redteam`, `review`, `refactor`, `ship`, `onboard`) plus `.harness/skills/*.md`. `add <name> --description TEXT --when TEXT --step TEXT ... [--never TEXT] [--proof TEXT] [--body TEXT] [--json]` writes structured metadata (project cap 100, secrets refused, overlapping descriptions warned); `remove <name> [--yes]` deletes only project skills |
 | `uh providers [--json]` | List built-in provider profiles: API adapter, base URL, env key (set/unset), context window, local/hosted |
 | `uh model [name] [--provider ID] [--base-url URL] [--reset] [--json]` | Show active resolution or persist a user-level provider/model selection in `~/.ultimate-harness/model.json` |
 | `uh keys\|secrets [list\|set <provider>\|remove <provider>]` | Store provider API keys outside project/Git: macOS Keychain by default, or 0600 `~/.ultimate-harness/secrets.json`; hidden prompt; aliases `grok`/`claude`/`chatgpt`/`gemini` |
@@ -226,7 +226,8 @@ or output.
 | `uh trust [--revoke] [--list]` | One consent boundary: trust workspace → `developer` profile (unlocks project config/hooks/plays/tools/roles + sandboxed auto edits); `--revoke` returns to `locked` |
 | `uh profile [plan\|developer\|locked] [--json]` | Show/set the per-workspace autonomy profile and effective capabilities (`auto-edits`, build network, run_command network) |
 | `uh status [--json]` | Effective profile/trust/approval/auto-edits, provider/model/endpoint provenance, context window, sandbox policy, stack, counts, latest session |
-| `uh audit [--json]` | Read-only Monday report from local artifacts: **Broke** (repeated corrections, weak/trivial tests), **Fixed** (recorded fixes), **Noisy** (sub-hourly schedules, learned-skill bloat), **Merge** (overlapping skills), **Ask** (one decision each), plus 7-day session/token summary. Suggests only; never changes files or schedules |
+| `uh audit [--json]` | Read-only Monday report from local artifacts: **Broke** (repeated corrections, weak/trivial tests), **Fixed** (recorded fixes), **Noisy** (sub-hourly schedules, learned-skill bloat, roles sharing one model), **Merge** (overlapping skills), **Ask** (one decision each — ready trust-ladder plays, repeated corrections, verifier diversity), plus 7-day session/token summary. Suggests only; never changes files or schedules |
+| `uh ladder [promote\|reset] <play> [--json]` | Trust ladder: tracks clean-run streaks per play in `.harness/state/trust_ladder.json` (`watch → correct → save → let go`); after 3 clean runs `uh audit` asks to schedule or let go; `promote` marks let-go, `reset` clears tracking; failures reset the streak; nothing schedules automatically |
 | `uh doctor [--json]` | Audit config, git/curl, detection, provider/endpoint reachability and model choice, sandbox backend/policy, trust, memory, plays, hooks, Code Map coverage |
 | `uh trace [session\|latest] [--limit N] [--json]` | List sessions or inspect a session event trace |
 | `uh tasks [list\|show\|add\|set\|merge] [--json]` | Durable campaign board (`.harness/tasks.jsonl`) and worktree merge gate |
@@ -1142,9 +1143,9 @@ text copied into the store**.
 - Full guide, storage/queries, Phase 0 baseline, A/B protocol, and bridge
   instructions: [`docs/CODEMAP.md`](docs/CODEMAP.md).
 
-## Proof hygiene, corrections, and audit
+## Proof hygiene, skills, trust ladder, and audit
 
-Three additive guardrails (no new approval prompts, no extra model calls):
+Additive guardrails (no new approval prompts in `developer`, no extra model calls):
 
 - **Proof contract (rule 11):** the agent system prompt requires a `Proof:` block in the final
   answer (exact commands/checks and actual results) and `Not checked: <what and why>` for anything
@@ -1157,16 +1158,38 @@ Three additive guardrails (no new approval prompts, no extra model calls):
   `record_correction` tool appends `.harness/corrections.jsonl` (secret-checked). Repeats increment
   the count and return the source-fix escalation (check/test/script → skill → rule). Recent
   corrections are injected into the system prompt so sessions do not repeat known mistakes.
+- **Structured skills (rule 3–4):** `uh skill add` and the `save_skill` tool persist a procedure as
+  `.harness/skills/<name>.md` with `when`, ordered `steps`, `never`, and `proof` (secret-checked,
+  project cap 100, duplicate-description warning, overwrite support; `uh skill remove` deletes only
+  project skills). The prompt tells the agent to save taught procedures once and shows the fields
+  on `uh skill show`. Built-in `redteam` skill encodes adversarial verification.
+- **Trust ladder (rule 5):** `uh ladder` tracks clean-run streaks for plays (`watch → correct → save
+  → let go`). Run plays normally to earn the streak; after 3 clean runs `uh audit` asks whether to
+  schedule/let go (`uh ladder promote <play>` marks it accepted), and failures reset the streak.
+- **Goal-restatement intake (rule 2):** plans from the Orchestrator now carry `restatement`,
+  `limits`, and `assumptions` fields (backward-compatible; shown in the dashboard plan preview),
+  and the Orchestrator chat prompt restates goal/problem/limits and asks one question at a time.
+  General agent sessions restate Goal/Problem/Limits for multi-step or ambiguous work only —
+  trivial one-line fixes skip the ceremony.
+- **Adversarial verification / no self-certification (OSM-thread guardrails):** hard rules forbid
+  marking your own homework — try to falsify the change, report counter-evidence, and let
+  deterministic checks or an independent verifier decide. The built-in `redteam` skill walks that
+  process. `uh audit` flags when the configured Orchestrator/Manager/Worker roles share one model
+  and suggests a different/fresh-context verifier (deterministic checks remain the oracle). Any
+  external audit agent (for example OSM) can be attached as an MCP server in
+  `.harness/mcp_servers.json` (or supervised over `uh mcp`); external tools stay approval-gated and
+  nothing is bundled or auto-installed.
 - **Monday audit (rule 12):** `uh audit` is a read-only report over local files — repeated
   corrections, recorded fixes, weak tests, schedules faster than hourly (workspace and build
-  plists), auto-learned skill bloat / overlapping skills, and a 7-day session + token summary.
-  It only suggests; schedule/token findings never auto-edit or auto-disable anything.
+  plists), auto-learned skill bloat / overlapping skills, ready trust-ladder plays, shared-model
+  roles, and a 7-day session + token summary. It only suggests; findings never auto-edit or
+  auto-disable anything.
 
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **28 scenarios / 152 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **29 scenarios / 166 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
 `compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
 `scout-gap-to-candidate`, `scout-thinking-model`, `scout-injection`,
@@ -1174,7 +1197,7 @@ Current suite `core` has **28 scenarios / 152 checks**: `read-only`, `untrusted-
 `attractor-edges-propose-decay-reject`, `attractor-promote-handoff`, `bench-run-and-expect`,
 `bench-repair-guard`, `bench-pack-hostile`, `promote-goal-fenced`, `lifecycle-start-guards`,
 `lifecycle-adopt`, `lifecycle-retire-restores-demand`, `adopted-sandbox-and-tamper`,
-`codemap-lite-store-and-tools`, `corrections-audit-and-proof`. `--json` emits a stable report
+`codemap-lite-store-and-tools`, `corrections-audit-and-proof`, `skills-ladder-and-redteam`. `--json` emits a stable report
 (version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
@@ -1374,8 +1397,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 294 unit + 75 end-to-end CLI + 1 integration + 6 property tests (**376 total**); offline `uh eval` =
-  **28 scenarios / 152 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+- **Tests:** 301 unit + 75 end-to-end CLI + 1 integration + 6 property tests (**383 total**); offline `uh eval` =
+  **29 scenarios / 166 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native

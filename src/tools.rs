@@ -659,6 +659,22 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
         ),
         def(
+            "save_skill",
+            "Save a reusable project skill from a procedure the user taught: when to use it, ordered steps, what it must never do, and what proof counts. Creates/updates .harness/skills/<name>.md; prefer updating an existing skill over near-duplicates. Never store secrets.",
+            obj(
+                json!({
+                    "name": {"type": "string", "description": "kebab-case skill name (max 64 chars)"},
+                    "description": {"type": "string", "description": "One-line description for the skills index (max 200 chars)"},
+                    "when": {"type": "string", "description": "When to use this skill (trigger, phrase, or time)"},
+                    "steps": {"type": "array", "items": {"type": "string"}, "description": "Ordered steps (1-20); a newline-separated string is also accepted"},
+                    "never": {"type": "string", "description": "What the skill must never do"},
+                    "proof": {"type": "string", "description": "What counts as proof the task is done"},
+                    "body": {"type": "string", "description": "Optional extra notes/instructions"}
+                }),
+                &["name", "description", "when", "steps"],
+            ),
+        ),
+        def(
             "mind_query",
             "Search the persistent user-level Mind graph (capabilities, skills, gaps, project notes) for relevant nodes. Read-only: never writes to the Mind.",
             obj(
@@ -771,6 +787,7 @@ pub fn mcp_write_tools() -> Vec<&'static str> {
         "edit_file",
         "remember",
         "record_correction",
+        "save_skill",
         "report_gap",
     ]
 }
@@ -1695,6 +1712,87 @@ fn handle_load_skill(ctx: &ToolContext, args: &Value) -> ToolResult {
 
 const MIND_QUERY_MAX_CHARS: usize = 4000;
 
+fn handle_save_skill(ctx: &ToolContext, args: &Value) -> ToolResult {
+    if ctx.approval == ApprovalMode::ReadOnly {
+        return ToolResult::err("save_skill is disabled in read-only mode");
+    }
+    let name = match require_str(args, "name") {
+        Ok(n) => n,
+        Err(e) => return ToolResult::err(e),
+    };
+    let description = match require_str(args, "description") {
+        Ok(d) => d,
+        Err(e) => return ToolResult::err(e),
+    };
+    let when = match require_str(args, "when") {
+        Ok(w) => w,
+        Err(e) => return ToolResult::err(e),
+    };
+    let mut steps: Vec<String> = Vec::new();
+    match args.get("steps") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return ToolResult::err("`steps` entries must be strings");
+                };
+                steps.push(s.to_string());
+            }
+        }
+        Some(Value::String(s)) => {
+            for line in s.lines().flat_map(|l| l.split(';')) {
+                let line = line.trim();
+                if !line.is_empty() {
+                    steps.push(line.to_string());
+                }
+            }
+        }
+        _ => return ToolResult::err("`steps` must be an array of strings"),
+    }
+    let never = opt_str(args, "never").unwrap_or("");
+    let proof = opt_str(args, "proof").unwrap_or("");
+    let body = opt_str(args, "body").unwrap_or("");
+    let detail = format!(
+        "save skill `{name}`: {description}\nwhen: {when}\nsteps: {}\nnever: {}\nproof: {}",
+        steps.len(),
+        if never.is_empty() { "(none)" } else { never },
+        if proof.is_empty() { "(none)" } else { proof }
+    );
+    if let Err(e) = approve(ctx, &format!("save skill `{name}`"), &detail, "save_skill") {
+        return ToolResult::err(e);
+    }
+    let input = crate::skills::SaveSkillInput {
+        name: name.to_string(),
+        description: description.to_string(),
+        when: when.to_string(),
+        steps,
+        never: never.to_string(),
+        proof: proof.to_string(),
+        body: body.to_string(),
+    };
+    match crate::skills::save_skill(&ctx.paths, &input) {
+        Ok(out) => {
+            let mut msg = format!(
+                "Saved skill `{}` → {}{}",
+                out.skill.name,
+                out.path,
+                if out.overwritten {
+                    " (updated existing)"
+                } else {
+                    ""
+                }
+            );
+            if !out.overlapping.is_empty() {
+                msg.push_str(&format!(
+                    "\nOverlaps with: {} — consider merging or removing one.",
+                    out.overlapping.join(", ")
+                ));
+            }
+            ToolResult::ok(msg).mutated()
+        }
+        Err(e) => ToolResult::err(e),
+    }
+}
+
 fn handle_mind_query(ctx: &ToolContext, args: &Value) -> ToolResult {
     let dir = crate::util::harness_home().join("mind");
     handle_mind_query_in(ctx, args, &dir)
@@ -2041,6 +2139,7 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
         "recall" => handle_recall(ctx, args),
         "todo_write" => handle_todo_write(ctx, args),
         "load_skill" => handle_load_skill(ctx, args),
+        "save_skill" => handle_save_skill(ctx, args),
         "mind_query" => handle_mind_query(ctx, args),
         "report_gap" => handle_report_gap(ctx, args),
         "code_find" => handle_code_find(ctx, args),
@@ -2548,11 +2647,13 @@ mod mind_tool_tests {
     #[test]
     fn mind_tools_registered_schemas_and_mcp_lists() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 25);
+        assert_eq!(defs.len(), 26);
         assert!(defs.iter().any(|d| d.name == "mind_query"));
         assert!(defs.iter().any(|d| d.name == "report_gap"));
         assert!(defs.iter().any(|d| d.name == "record_correction"));
+        assert!(defs.iter().any(|d| d.name == "save_skill"));
         assert!(mcp_write_tools().contains(&"record_correction"));
+        assert!(mcp_write_tools().contains(&"save_skill"));
         for name in [
             "code_find",
             "code_explore",
@@ -2688,6 +2789,65 @@ mod mind_tool_tests {
         let r = handle_mind_query_in(&ctx, &json!({"query": "bulk", "limit": 20}), &dir);
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.chars().count() <= 4000);
+    }
+}
+
+#[cfg(test)]
+mod skill_tool_tests {
+    use super::*;
+    use crate::init;
+
+    fn ctx(approval: ApprovalMode) -> (tempfile::TempDir, ToolContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        let ctx = ToolContext {
+            paths,
+            approval,
+            trusted: false,
+            session_id: "skill-tool-test".into(),
+            sandbox: ResolvedSandbox::unsandboxed(),
+        };
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn save_skill_tool_writes_structured_skill_and_respects_read_only() {
+        let (_tmp, auto) = ctx(ApprovalMode::Auto);
+        let r = execute_tool(
+            &auto,
+            "save_skill",
+            &json!({
+                "name": "weekly-report",
+                "description": "Friday weekly metrics report",
+                "when": "Friday 16:00",
+                "steps": ["Pull numbers", "Show draft"],
+                "never": "Never guess a missing number",
+                "proof": "Link to the sheet"
+            }),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content.contains("Saved skill `weekly-report`"),
+            "{}",
+            r.content
+        );
+        let loaded = crate::skills::load_skill(&auto.paths, "weekly-report").unwrap();
+        assert_eq!(loaded.when, "Friday 16:00");
+        assert_eq!(loaded.steps, vec!["Pull numbers", "Show draft"]);
+        assert_eq!(loaded.never, "Never guess a missing number");
+        assert_eq!(loaded.proof, "Link to the sheet");
+
+        let (_ro_tmp, ro) = ctx(ApprovalMode::ReadOnly);
+        let denied = execute_tool(
+            &ro,
+            "save_skill",
+            &json!({"name": "x", "description": "d", "when": "w", "steps": ["s"]}),
+        );
+        assert!(denied.is_error);
+        assert!(denied.content.contains("read-only"));
+        assert!(crate::skills::load_skill(&ro.paths, "x").is_none());
     }
 }
 

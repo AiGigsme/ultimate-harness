@@ -1,6 +1,34 @@
 # Changelog
 
-## Unreleased — Proof hygiene, corrections log, and Monday audit
+## Unreleased (Phase B) — Structured skills, trust ladder, goal restatement, adversarial verification
+
+Inspired by Phase B of the GrokBot-rules integration and the OSM security-agent thread's lesson that
+an agent must not mark its own homework:
+
+- **Structured skills:** built-in `redteam` skill (adversarial verification) plus `when / steps /
+  never / proof` metadata on skills. New `uh skill add <name> --description ... --when ... --step
+  ... [--never ...] [--proof ...] [--body ...] [--json]`, `uh skill remove <name> [--yes] [--json]`,
+  `uh skill list|show --json`, and the `save_skill` agent tool (approved like writes, denied in
+  read-only, secret-checked, project cap 100, duplicate-description overlap warning, overwrite
+  support). Prompt now tells agents to save taught procedures once and prefer updating over
+  near-duplicates.
+- **Trust ladder:** new `src/trust_ladder.rs` records per-play clean-run streaks in
+  `.harness/state/trust_ladder.json` (read-only runs never write; failure resets). After 3 clean
+  runs `uh audit` asks whether to schedule/let go; new `uh ladder [--json] [promote|reset <play>]`.
+  Nothing auto-schedules.
+- **Goal-restatement intake:** Orchestrator plans now carry `restatement`, `limits`, and
+  `assumptions` (backward-compatible; rendered in the dashboard plan preview) and the prompt asks
+  for them before planning; chat asks one question at a time. General agents restate
+  Goal/Problem/Limits for multi-step/ambiguous work only; trivial fixes skip the ceremony.
+- **Adversarial verification (OSM-thread guardrails):** prompt hard rule forbids self-certification
+  (try to falsify, report counter-evidence, deterministic/independent evidence decides); `uh audit`
+  flags configured roles that share one model and suggests a different/fresh-context verifier.
+  External audit agents (e.g. OSM) remain an MCP-level option; nothing is bundled.
+- **Tests/docs:** new unit tests and offline eval scenario `skills-ladder-and-redteam` (29
+  scenarios / 166 checks); full suite 383 tests (301 unit + 75 CLI + 1 integration + 6 property);
+  README/EVALS/ARCHITECTURE §36 and `docs/PHASE_B_BUILD_PLAN.md` updated.
+
+## Unreleased (Phase A) — Proof hygiene, corrections log, and Monday audit
 
 - **Proof contract:** agent system prompts now require a `Proof:` block with the exact commands/
   checks and actual results, plus `Not checked: <what and why>` for anything unverified.

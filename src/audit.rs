@@ -27,6 +27,8 @@ pub struct AuditStats {
     pub schedules: usize,
     pub sessions_last_7d: usize,
     pub tokens_last_7d: u64,
+    pub plays_tracked: usize,
+    pub plays_ready: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -58,7 +60,74 @@ pub fn run_audit_at(paths: &HarnessPaths, home: &Path) -> AuditReport {
     audit_weak_tests(paths, &mut report);
     audit_schedules(paths, home, &mut report);
     audit_sessions(paths, &mut report);
+    audit_trust_ladder(paths, &mut report);
+    audit_model_diversity(paths, home, &mut report);
     report
+}
+
+/// Advisory: flag configured roles that share one model. A single model both
+/// doing the work and judging it can miss the same blind spots; deterministic
+/// checks remain the oracle, but a fresh-context/different verifier helps.
+fn audit_model_diversity(paths: &HarnessPaths, home: &Path, report: &mut AuditReport) {
+    let trusted = crate::config::is_trusted_at(home, &paths.root);
+    let (cfg, _) = paths.load_config().effective_for_trust(trusted);
+    let roles = [
+        ("director", &cfg.hierarchy.director),
+        ("manager", &cfg.hierarchy.manager),
+        ("worker", &cfg.hierarchy.worker),
+    ];
+    let configured: Vec<(&str, String, String)> = roles
+        .into_iter()
+        .filter_map(|(label, role)| {
+            let model = role.model.trim();
+            if model.is_empty() {
+                return None;
+            }
+            Some((label, role.provider.trim().to_string(), model.to_string()))
+        })
+        .collect();
+    let mut already_reported: Vec<String> = Vec::new();
+    for i in 0..configured.len() {
+        for j in (i + 1)..configured.len() {
+            let (a, ap, am) = &configured[i];
+            let (b, bp, bm) = &configured[j];
+            if !am.eq_ignore_ascii_case(bm) {
+                continue;
+            }
+            if !ap.is_empty() && !bp.is_empty() && !ap.eq_ignore_ascii_case(bp) {
+                continue;
+            }
+            let key = format!("{}|{}|{}|{}", a, b, ap, am);
+            if already_reported.contains(&key) {
+                continue;
+            }
+            already_reported.push(key);
+            let label = if ap.is_empty() && bp.is_empty() {
+                am.clone()
+            } else {
+                format!("{}:{}", if !ap.is_empty() { ap } else { bp }, am)
+            };
+            report.noisy.push(format!(
+                "Roles `{a}` and `{b}` share model `{label}` — consider a different or fresh-context verifier to reduce shared blind spots"
+            ));
+            report.ask.push(format!(
+                "Use a different/fresh-context verifier model instead of sharing `{am}` across `{a}` and `{b}`?"
+            ));
+        }
+    }
+}
+
+fn audit_trust_ladder(paths: &HarnessPaths, report: &mut AuditReport) {
+    let state = crate::trust_ladder::load(paths);
+    report.stats.plays_tracked = state.plays.len();
+    let ready = crate::trust_ladder::ready(paths);
+    report.stats.plays_ready = ready.len();
+    for (name, rec) in ready {
+        report.ask.push(format!(
+            "Play `{name}` has {} clean runs in a row — schedule/let go or keep watching? (`uh ladder promote {name}`)",
+            rec.clean_streak
+        ));
+    }
 }
 
 fn audit_corrections(paths: &HarnessPaths, report: &mut AuditReport) {
@@ -334,13 +403,15 @@ pub fn render_report(r: &AuditReport) -> String {
     out.push_str(&format!("Ultimate Harness audit — {}\n", r.workspace));
     out.push_str(&format!("{}\n", r.generated_at));
     out.push_str(&format!(
-        "Scanned: {} skills ({} learned) · {} corrections ({} repeated) · {} weak test file(s) · {} schedule(s) · {} session(s), {} token(s) in {}d\n\n",
+        "Scanned: {} skills ({} learned) · {} corrections ({} repeated) · {} weak test file(s) · {} schedule(s) · {} play(s) tracked ({} ready) · {} session(s), {} token(s) in {}d\n\n",
         r.stats.skills,
         r.stats.learned_skills,
         r.stats.corrections,
         r.stats.repeated_corrections,
         r.stats.weak_test_files,
         r.stats.schedules,
+        r.stats.plays_tracked,
+        r.stats.plays_ready,
         r.stats.sessions_last_7d,
         r.stats.tokens_last_7d,
         TOKEN_WINDOW_DAYS
@@ -428,6 +499,11 @@ mod tests {
         )
         .unwrap();
 
+        // Trust ladder: three clean runs make a play ready.
+        for _ in 0..3 {
+            crate::trust_ladder::record_play_run(&paths, "understand", true).unwrap();
+        }
+
         let report = run_audit_at(&paths, &home);
         assert!(
             report
@@ -450,8 +526,72 @@ mod tests {
                 .any(|b| b.contains("Skills share the same description"))
         );
         assert!(report.ask.iter().any(|a| a.contains("repeated correction")));
+        assert!(report.ask.iter().any(|a| a.contains("Play `understand`")));
+        assert_eq!(report.stats.plays_tracked, 1);
+        assert_eq!(report.stats.plays_ready, 1);
         assert!(report.stats.tokens_last_7d >= 1234);
         assert!(report.stats.sessions_last_7d >= 1);
         assert_eq!(report.stats.schedules, 1);
+
+        // Same model for director + worker is flagged once (trusted config).
+        let cfg = crate::config::Config {
+            hierarchy: crate::config::HierarchyConfig {
+                director: crate::config::RoleConfig {
+                    provider: "xai".into(),
+                    model: "grok-4".into(),
+                    ..Default::default()
+                },
+                worker: crate::config::RoleConfig {
+                    provider: "xai".into(),
+                    model: "grok-4".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        paths.save_config(&cfg).unwrap();
+        crate::config::set_trusted_at(&home, &root, true).unwrap();
+        let report = run_audit_at(&paths, &home);
+        assert!(
+            report
+                .noisy
+                .iter()
+                .any(|n| n.contains("share model `xai:grok-4`")),
+            "{:?}",
+            report.noisy
+        );
+        assert!(
+            report
+                .ask
+                .iter()
+                .any(|a| a.contains("fresh-context verifier")),
+            "{:?}",
+            report.ask
+        );
+        // Distinct models produce no diversity warning.
+        let cfg2 = crate::config::Config {
+            hierarchy: crate::config::HierarchyConfig {
+                director: crate::config::RoleConfig {
+                    provider: "xai".into(),
+                    model: "grok-4".into(),
+                    ..Default::default()
+                },
+                worker: crate::config::RoleConfig {
+                    provider: "ollama".into(),
+                    model: "qwen3-coder:30b".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        paths.save_config(&cfg2).unwrap();
+        let report = run_audit_at(&paths, &home);
+        assert!(
+            !report.noisy.iter().any(|n| n.contains("share model")),
+            "{:?}",
+            report.noisy
+        );
     }
 }

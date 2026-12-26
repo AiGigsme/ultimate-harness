@@ -446,6 +446,11 @@ fn scenarios() -> Vec<ScenarioDef> {
             description: "uh correct/corrections/audit flag repeated corrections, weak tests, and fast schedules; the system prompt requires Proof/Not checked and injects recent corrections",
             run: scenario_corrections_audit_and_proof,
         },
+        ScenarioDef {
+            name: "skills-ladder-and-redteam",
+            description: "skill add/show/remove persists when/steps/never/proof with overlap/secret checks; 3 clean plays trigger trust-ladder audit Ask and promote; same-model roles raise audit diversity warning; prompt carries save_skill/redteam/anti-self-certification",
+            run: scenario_skills_ladder_and_redteam,
+        },
     ]
 }
 
@@ -1312,6 +1317,313 @@ pub fn run_eval_suite(binary: &Path, suite: &str) -> Result<EvalReport, String> 
         checks_total,
         scenarios: results,
     })
+}
+
+fn scenario_skills_ladder_and_redteam(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("skills-ladder-redteam", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    let init = match ws.run(&["init", "--quiet"], None, &[]) {
+        Ok(o) => o,
+        Err(e) => return vec![check("init workspace", false, e)],
+    };
+    if !init.status.success() {
+        return vec![check("init workspace", false, combined(&init))];
+    }
+    eval_trust(&ws);
+    let mut checks = Vec::new();
+
+    // Builtin redteam skill is present with the new structured metadata fields.
+    match ws.run(&["skill", "list", "--json"], None, &[]) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let has_redteam = v["skills"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .any(|s| s["name"] == "redteam" && s["source"] == "builtin")
+                })
+                .unwrap_or(false);
+            checks.push(check(
+                "skill list json includes builtin redteam",
+                out.status.success() && has_redteam,
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check("skill list json includes builtin redteam", false, e)),
+    }
+
+    // Add a structured skill with repeated --step flags.
+    match ws.run(
+        &[
+            "skill",
+            "add",
+            "weekly-report",
+            "--description",
+            "Friday weekly metrics report",
+            "--when",
+            "Friday 16:00 or \"send the report\"",
+            "--step",
+            "Pull numbers from the sheet",
+            "--step",
+            "Show the draft, then send",
+            "--never",
+            "Never guess a missing number",
+            "--proof",
+            "Link to the sheet and sent message",
+            "--json",
+        ],
+        None,
+        &[],
+    ) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let file = fs::read_to_string(ws.root.join(".harness/skills/weekly-report.md"))
+                .unwrap_or_default();
+            checks.push(check(
+                "skill add writes when/steps/never/proof",
+                out.status.success()
+                    && v["skill"]["when"] == "Friday 16:00 or \"send the report\""
+                    && v["skill"]["steps"].as_array().map(|a| a.len()) == Some(2)
+                    && v["skill"]["never"] == "Never guess a missing number"
+                    && v["skill"]["proof"] == "Link to the sheet and sent message"
+                    && file.contains("when: Friday 16:00")
+                    && file.contains("## Steps")
+                    && file.contains("1. Pull numbers from the sheet")
+                    && file.contains("2. Show the draft, then send")
+                    && file.contains("never: Never guess a missing number")
+                    && file.contains("proof: Link to the sheet and sent message"),
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check("skill add writes when/steps/never/proof", false, e)),
+    }
+    match ws.run(&["skill", "show", "weekly-report"], None, &[]) {
+        Ok(out) => checks.push(check(
+            "skill show renders metadata and steps",
+            out.status.success()
+                && out_text(&out).contains("When: Friday 16:00")
+                && out_text(&out).contains("Never: Never guess a missing number")
+                && out_text(&out).contains("Proof: Link to the sheet")
+                && out_text(&out).contains("## Steps"),
+            out_text(&out),
+        )),
+        Err(e) => checks.push(check("skill show renders metadata and steps", false, e)),
+    }
+    match ws.run(
+        &[
+            "skill",
+            "add",
+            "friday-report",
+            "--description",
+            "Friday weekly metrics report",
+            "--when",
+            "Every Friday",
+            "--step",
+            "Send the report",
+            "--json",
+        ],
+        None,
+        &[],
+    ) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            checks.push(check(
+                "skill add warns on overlapping description",
+                out.status.success()
+                    && v["overlapping"]
+                        .as_array()
+                        .map(|a| a.iter().any(|x| x == "weekly-report"))
+                        .unwrap_or(false),
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "skill add warns on overlapping description",
+            false,
+            e,
+        )),
+    }
+    match ws.run(
+        &[
+            "skill",
+            "add",
+            "leak",
+            "--description",
+            "token sk-abcdefghijklmnopqrstuvwxyz123456",
+            "--when",
+            "always",
+            "--step",
+            "do it",
+        ],
+        None,
+        &[],
+    ) {
+        Ok(out) => checks.push(check(
+            "skill with secret is refused and not written",
+            !out.status.success() && !ws.root.join(".harness/skills/leak.md").exists(),
+            combined(&out),
+        )),
+        Err(e) => checks.push(check(
+            "skill with secret is refused and not written",
+            false,
+            e,
+        )),
+    }
+    match ws.run(
+        &["skill", "remove", "friday-report", "--yes", "--json"],
+        None,
+        &[],
+    ) {
+        Ok(out) => checks.push(check(
+            "skill remove deletes a project skill",
+            out.status.success() && !ws.root.join(".harness/skills/friday-report.md").exists(),
+            out_text(&out),
+        )),
+        Err(e) => checks.push(check("skill remove deletes a project skill", false, e)),
+    }
+    match ws.run(&["skill", "remove", "plan", "--yes"], None, &[]) {
+        Ok(out) => checks.push(check(
+            "builtin skill cannot be removed",
+            !out.status.success() && combined(&out).contains("built-ins cannot be removed"),
+            combined(&out),
+        )),
+        Err(e) => checks.push(check("builtin skill cannot be removed", false, e)),
+    }
+
+    // Trust ladder: 3 clean play runs → ready in audit → promote clears the ask.
+    let mut play_ok = true;
+    let mut play_detail = String::new();
+    for _ in 0..3 {
+        match ws.run(&["play", "run", "understand", "--quiet"], None, &[]) {
+            Ok(out) => {
+                if !out.status.success() {
+                    play_ok = false;
+                    play_detail = combined(&out);
+                }
+            }
+            Err(e) => {
+                play_ok = false;
+                play_detail = e;
+            }
+        }
+    }
+    checks.push(check(
+        "three understand play runs succeed",
+        play_ok,
+        play_detail,
+    ));
+    match ws.run(&["ladder", "--json"], None, &[]) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let rec = &v["plays"]["understand"];
+            checks.push(check(
+                "ladder tracks 3 clean runs",
+                out.status.success()
+                    && rec["runs"] == 3
+                    && rec["clean_streak"] == 3
+                    && rec["promoted"] == false,
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check("ladder tracks 3 clean runs", false, e)),
+    }
+    match ws.run(&["audit", "--json"], None, &[]) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let ask = serde_json::to_string(&v["ask"]).unwrap_or_default();
+            checks.push(check(
+                "audit asks to promote ready play",
+                out.status.success()
+                    && ask.contains("Play `understand`")
+                    && v["stats"]["plays_ready"] == 1,
+                ask.clone(),
+            ));
+        }
+        Err(e) => checks.push(check("audit asks to promote ready play", false, e)),
+    }
+    match ws.run(&["ladder", "promote", "understand", "--json"], None, &[]) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            checks.push(check(
+                "ladder promote marks let-go",
+                out.status.success() && v["promoted"] == true,
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check("ladder promote marks let-go", false, e)),
+    }
+    match ws.run(&["audit", "--json"], None, &[]) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let ask = serde_json::to_string(&v["ask"]).unwrap_or_default();
+            checks.push(check(
+                "promoted play no longer asks",
+                out.status.success()
+                    && !ask.contains("Play `understand`")
+                    && v["stats"]["plays_ready"] == 0,
+                ask.clone(),
+            ));
+        }
+        Err(e) => checks.push(check("promoted play no longer asks", false, e)),
+    }
+
+    // Same-model director/worker raised as a diversity warning (trusted config).
+    let original_cfg = fs::read_to_string(ws.root.join(".harness/config.json")).unwrap_or_default();
+    ws.write(
+        ".harness/config.json",
+        &json!({"hierarchy":{"director":{"provider":"xai","model":"grok-4"},"worker":{"provider":"xai","model":"grok-4"}}}).to_string(),
+    );
+    match ws.run(&["audit", "--json"], None, &[]) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let noisy = serde_json::to_string(&v["noisy"]).unwrap_or_default();
+            checks.push(check(
+                "audit flags roles sharing one model",
+                out.status.success() && noisy.contains("share model `xai:grok-4`"),
+                noisy.clone(),
+            ));
+        }
+        Err(e) => checks.push(check("audit flags roles sharing one model", false, e)),
+    }
+    ws.write(".harness/config.json", &original_cfg);
+
+    // Prompt carries save_skill, redteam, anti-self-certification, and goal restatement.
+    let server = ScriptedServer::start(vec![final_msg("done")]);
+    let envs = model_envs(&server.base_url);
+    match ws.run(
+        &["launch", "say hello", "--yes", "--quiet"],
+        None,
+        &env_refs(&envs),
+    ) {
+        Ok(out) => {
+            let req = server.next_request();
+            checks.push(check(
+                "system prompt carries save_skill, redteam, intake, and anti-self-certification rules",
+                out.status.success()
+                    && req.contains("save_skill")
+                    && req.contains("redteam [builtin]")
+                    && req.contains("Do not mark your own homework")
+                    && req.contains("restate Goal / Problem / Limits"),
+                format!("status={:?} has_save_skill={}", out.status.code(), req.contains("save_skill")),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "system prompt carries phase B prompt rules",
+            false,
+            e,
+        )),
+    }
+    checks
 }
 
 fn scenario_corrections_audit_and_proof(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {

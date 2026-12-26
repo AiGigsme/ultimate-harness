@@ -45,6 +45,7 @@ uh eval --suite core          # suite selection (core is the default/current sui
 | `adopted-sandbox-and-tamper` | Project-level `adopted.allow_unsandboxed` is ignored and no-backend launches fail closed; user-level opt-in launches, strips API keys/GitHub tokens, and sets `HOME` to scratch; native sandbox launch when a backend is available (skipped on no-bwrap Linux); tampered frozen snapshot hash refuses with `adopted_tamper` log and doctor tamper count |
 | `codemap-lite-store-and-tools` | `uh codemap index` builds a Lite map (Rust + Python) under harness home with only meta/files/symbols/refs JSON (no source copied); find/callers/impact return file:line and filtered cargo test; manifest change falls back to full suite (`run_all=true`); delta sync reindexes only the changed file; status fresh; doctor reports Code Map coverage; a scripted agent session offers `code_find`, receives the `src/lib.rs` result, and never lists directories; drop removes the map |
 | `corrections-audit-and-proof` | `uh correct` creates then flags a repeated correction with source-fix escalation; `uh corrections --json` counts it; `uh audit --json` puts the repeated correction + weak `assert True` test under `broke`, the sub-hourly plist under `noisy`, the recorded fix under `fixed`, and populates `ask`/stats; text audit renders Broke/Fixed/Noisy/Merge/Ask; a scripted `launch` request carries the `` `Proof:` ``/`Not checked:` contract, `record_correction` guidance, and recent corrections |
+| `skills-ladder-and-redteam` | `uh skill list --json` includes builtin `redteam`; `uh skill add weekly-report` persists `when/steps/never/proof` and repeated `--step` flags; `uh skill show` renders metadata; duplicate description warns overlap; secret skill is refused without a file; `remove --yes` deletes project skills and built-ins are refused; 3 clean `understand` plays produce `ladder` runs=3/streak=3, audit asks to promote, `ladder promote` marks let-go and clears the ask; same-model director/worker raises an audit diversity warning; a scripted `launch` prompt includes `save_skill`, `redteam`, anti-self-certification, and Goal/Problem/Limits restatement rules |
 
 ## JSON report schema
 
@@ -54,11 +55,11 @@ uh eval --suite core          # suite selection (core is the default/current sui
   "suite": "core",
   "generated_at": "2026-12-22T...Z",
   "ok": true,
-  "passed": 28,
+  "passed": 29,
   "failed": 0,
-  "total": 28,
-  "checks_passed": 152,
-  "checks_total": 152,
+  "total": 29,
+  "checks_passed": 166,
+  "checks_total": 166,
   "scenarios": [
     {
       "name": "read-only",
@@ -80,7 +81,7 @@ release build on macOS and Linux and asserts `ok`.
 
 ## Baseline
 
-- Local baseline (release binary built from the tagged source): **28/28 scenarios, 152/152 checks**.
+- Local baseline (release binary built from the tagged source): **29/29 scenarios, 166/166 checks**.
 - The suite runs fully offline in a few seconds on macOS and Linux.
 
 ### Code Map Phase 0 baseline (Constructor on uh-self)

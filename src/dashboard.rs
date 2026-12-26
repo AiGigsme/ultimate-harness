@@ -3849,8 +3849,8 @@ function renderOrchPlan(plan){
     return;
   }
   const tasks=(plan.tasks||[]).map(t=>`<div class="taskrow"><div class="ttl">${esc(t.title)} <span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span>${t.blast_radius!=null?` <span class="badge warn" title="${escAttr(t.codemap_note||'')}">blast ${t.blast_radius}</span>`:''}</div><div class="desc">${esc(t.description||'')}</div>${t.note?`<div class="desc">${esc(t.note)}</div>`:''}</div>`).join('');
-  if(meta)meta.innerHTML=`<b>${esc(plan.project_name)}</b> <span class="muted">· ${esc(plan.model||'')} · ${esc(plan.created_at||'')}</span><div class="sp"></div><div>${esc(plan.summary||'')}</div><div class="sp"></div><div class="row">${(plan.stack||[]).map(x=>`<span class="badge">${esc(x)}</span>`).join('')}</div><div class="sp"></div><div class="muted">Goal: ${esc(plan.goal||'')}</div>${(plan.reuse||[]).length?`<div class="sp"></div><div><b>Reusing from this machine:</b> ${(plan.reuse||[]).map(r=>`<span class="badge ok" title="${escAttr(r.path)}">${esc(r.name||r.path)}</span> <span class="muted">${esc(r.why||'')}</span>`).join('<br>')}</div>`:''}`;
-  if(prev)prev.innerHTML=`<b>${esc(plan.project_name)}</b><div class="muted">${esc(plan.summary||'')}</div><div class="sp"></div><div class="muted">${(plan.tasks||[]).length} task(s) · model ${esc(plan.model||'')}</div>${(plan.reuse||[]).length?`<div class="sp"></div><div><b>Reusing:</b> ${(plan.reuse||[]).map(r=>`<span class="badge ok" title="${escAttr((r.why||'')+' — '+r.path)}">${esc(r.name||r.path)}</span>`).join(' ')}</div>`:''}<div class="sp"></div>${(plan.tasks||[]).slice(0,4).map(t=>`<div class="kv"><span>${esc(t.title)}</span><span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div>`).join('')}`;
+  if(meta)meta.innerHTML=`<b>${esc(plan.project_name)}</b> <span class="muted">· ${esc(plan.model||'')} · ${esc(plan.created_at||'')}</span>${plan.restatement?`<div class="sp"></div><div><b>Restated goal:</b> ${esc(plan.restatement)}</div>`:''}${(plan.limits||[]).length?`<div class="sp"></div><div><b>Limits:</b> ${(plan.limits||[]).map(x=>`<span class="badge warn">${esc(x)}</span>`).join(' ')}</div>`:''}<div class="sp"></div><div>${esc(plan.summary||'')}</div><div class="sp"></div><div class="row">${(plan.stack||[]).map(x=>`<span class="badge">${esc(x)}</span>`).join('')}</div><div class="sp"></div><div class="muted">Goal: ${esc(plan.goal||'')}</div>${(plan.reuse||[]).length?`<div class="sp"></div><div><b>Reusing from this machine:</b> ${(plan.reuse||[]).map(r=>`<span class="badge ok" title="${escAttr(r.path)}">${esc(r.name||r.path)}</span> <span class="muted">${esc(r.why||'')}</span>`).join('<br>')}</div>`:''}`;
+  if(prev)prev.innerHTML=`<b>${esc(plan.project_name)}</b>${plan.restatement?`<div class="sp"></div><div><b>Restated goal:</b> ${esc(plan.restatement)}</div>`:''}${(plan.limits||[]).length?`<div class="sp"></div><div><b>Limits:</b> ${(plan.limits||[]).map(x=>`<span class="badge warn">${esc(x)}</span>`).join(' ')}</div>`:''}${(plan.assumptions||[]).length?`<div class="sp"></div><div><b>Assumptions:</b> ${(plan.assumptions||[]).map(x=>`<span class="badge">${esc(x)}</span>`).join(' ')}</div>`:''}<div class="sp"></div><div class="muted">${esc(plan.summary||'')}</div><div class="sp"></div><div class="muted">${(plan.tasks||[]).length} task(s) · model ${esc(plan.model||'')}</div>${(plan.reuse||[]).length?`<div class="sp"></div><div><b>Reusing:</b> ${(plan.reuse||[]).map(r=>`<span class="badge ok" title="${escAttr((r.why||'')+' — '+r.path)}">${esc(r.name||r.path)}</span>`).join(' ')}</div>`:''}<div class="sp"></div>${(plan.tasks||[]).slice(0,4).map(t=>`<div class="kv"><span>${esc(t.title)}</span><span class="badge ${taskStatusClass(t.status)}">${esc(t.status||'pending')}</span></div>`).join('')}`;
   if(el('constructTasks'))el('constructTasks').innerHTML=tasks||'<span class="muted">No tasks in plan.</span>';
   const cr=el('constructPath');
   if(cr&&!cr.value.trim()&&orchData&&orchData.suggested_destination)cr.value=orchData.suggested_destination;
@@ -4311,5 +4311,23 @@ mod dashboard_version_tests {
             Some("0.14.1")
         );
         assert_eq!(parse_binary_version_output("garbage"), None);
+    }
+}
+
+#[cfg(test)]
+mod phase_b_dashboard_tests {
+    #[test]
+    fn orchestrator_plan_preview_shows_intake_fields() {
+        let html = super::HTML;
+        assert!(html.contains("Restated goal:"), "missing restated goal");
+        assert!(
+            html.contains("plan.restatement"),
+            "missing restatement render"
+        );
+        assert!(html.contains("plan.limits"), "missing limits render");
+        assert!(
+            html.contains("plan.assumptions"),
+            "missing assumptions render"
+        );
     }
 }

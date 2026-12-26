@@ -77,8 +77,17 @@ pub struct Plan {
     pub project_name: String,
     #[serde(default)]
     pub goal: String,
-    #[serde(default)]
+    /// One-sentence restatement of the goal/problem the Orchestrator understood.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub restatement: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+    /// Non-negotiable constraints/limits the plan must respect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<String>,
+    /// Assumptions the Orchestrator made instead of blocking on a question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<String>,
     #[serde(default)]
     pub stack: Vec<String>,
     #[serde(default)]
@@ -889,9 +898,13 @@ fn selected_context(selected: &[String]) -> String {
 const ORCH_SYSTEM: &str = "You are the Orchestrator for Ultimate Harness on the user's computer. \
 You analyze the selected PC Mind Map targets and help design a new project plan. \
 Be concise and practical. When asked for a plan, return ONLY strict JSON with this shape: \
-{\"project_name\":\"short-kebab-name\",\"summary\":\"2-4 sentences\",\"stack\":[\"language/tools\"],\
+{\"project_name\":\"short-kebab-name\",\"restatement\":\"one sentence: what the user asked for and the problem it solves\",\
+\"summary\":\"2-4 sentences\",\"limits\":[\"non-negotiable limit/constraint from the user or stack\"],\
+\"assumptions\":[\"assumption you made instead of blocking\"],\"stack\":[\"language/tools\"],\
 \"tasks\":[{\"title\":\"short task title\",\"description\":\"self-contained coding task for a worker agent\",\"kind\":\"setup|code|analyze|test|docs\"}],\
 \"verify\":[{\"name\":\"optional extra check name\",\"command\":\"one-line command\",\"risk\":\"build\"}]}. \
+Before designing, restate the user's goal and the problem it solves in `restatement`; list non-negotiable limits in `limits` and safest assumptions in `assumptions` instead of inventing details or blocking. \
+In chat, ask at most one clarifying question at a time and do not start building until the user asks for a plan or says go. \
 Before designing, check \"Other capabilities on this machine\": if an existing project or MCP server already does part of the goal \
 (for example it already integrates the service the goal needs), reuse or learn from it instead of re-inventing it, and never invent an API \
 an existing project already shows how to reach. List each one you rely on in \"use_existing\":[{\"path\":\"exact path from that list\",\"why\":\"one sentence\"}] \
@@ -923,7 +936,7 @@ pub fn chat(
         selected_context(selected)
     );
     let user = format!(
-        "User goal/message: {}\nTalk through architecture/design or ask clarifying questions. If the user wants a buildable plan, remind them to click Analyze & Design Plan.",
+        "User goal/message: {}\nTalk through architecture/design or ask clarifying questions (one question at a time). First restate the goal, problem, and limits briefly so the user can correct a wrong guess before work starts. If the user wants a buildable plan, remind them to click Analyze & Design Plan.",
         message.trim()
     );
     let comp = simple_complete(&route, &system, history, &user, 1200)?;
@@ -953,7 +966,13 @@ struct RawPlan {
     #[serde(default)]
     project_name: String,
     #[serde(default)]
+    restatement: String,
+    #[serde(default)]
     summary: String,
+    #[serde(default)]
+    limits: Vec<String>,
+    #[serde(default)]
+    assumptions: Vec<String>,
     #[serde(default)]
     stack: Vec<String>,
     #[serde(default)]
@@ -1182,6 +1201,21 @@ fn generate_plan_inner(
     } else {
         raw.summary.trim().to_string()
     };
+    let restatement = raw.restatement.trim().to_string();
+    let limits: Vec<String> = raw
+        .limits
+        .iter()
+        .map(|s| crate::util::truncate_chars(s.trim(), 300).to_string())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
+    let assumptions: Vec<String> = raw
+        .assumptions
+        .iter()
+        .map(|s| crate::util::truncate_chars(s.trim(), 300).to_string())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
     let mut tasks_out: Vec<PlanTask> = Vec::new();
     for (i, t) in raw.tasks.into_iter().enumerate().take(8) {
         let title = if t.title.trim().is_empty() {
@@ -1233,7 +1267,10 @@ fn generate_plan_inner(
         id: format!("plan-{}", unix_millis()),
         project_name,
         goal: goal.to_string(),
+        restatement,
         summary,
+        limits,
+        assumptions,
         stack,
         targets: selected.to_vec(),
         tasks: tasks_out,
@@ -6522,5 +6559,30 @@ mod verify_chain_tests {
         );
         fs::write(d.join("src/main.rs"), "fn main(){ std::process::Command::new(\"uh\").args([\"site\",\"call\",\"suno\",\"audio-create\"]); }").unwrap();
         assert!(missing_site_calls(d, task).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod phase_b_intake_tests {
+    use super::*;
+
+    #[test]
+    fn parse_plan_restatement_limits_assumptions_and_old_plans_default_empty() {
+        let raw = parse_plan(
+            r#"{"project_name":"demo","restatement":"Build a CLI that sorts CSV rows","summary":"s","limits":["no network","keep Rust stdlib"],"assumptions":["input is UTF-8"],"stack":["rust"],"tasks":[{"title":"T1","description":"do it","kind":"code"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(raw.restatement, "Build a CLI that sorts CSV rows");
+        assert_eq!(raw.limits, vec!["no network", "keep Rust stdlib"]);
+        assert_eq!(raw.assumptions, vec!["input is UTF-8"]);
+        // Older/scripted plans without the intake fields remain valid.
+        let old = parse_plan(r#"{"project_name":"old","summary":"s","tasks":[]}"#).unwrap();
+        assert!(old.restatement.is_empty());
+        assert!(old.limits.is_empty());
+        assert!(old.assumptions.is_empty());
+        assert!(ORCH_SYSTEM.contains("restatement"));
+        assert!(ORCH_SYSTEM.contains("limits"));
+        assert!(ORCH_SYSTEM.contains("assumptions"));
+        assert!(ORCH_SYSTEM.contains("one clarifying question at a time"));
     }
 }
