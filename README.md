@@ -1383,8 +1383,13 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 - **E2E operation check:** `scripts/uh-e2e-verify.sh` runs six isolated end-to-end suites against
   the built binary (`eval`, `project`, `workbench`, `dashboard`, `codemap`, `self`); CI runs it after the release build.
-- **Latest release:** [`v0.27.3`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.27.3)
-  — **Code Map:** local code graph (Lite + SCIP verified edges), `uh codemap` CLI, `code_*` agent &
+- **Latest release:** [`v0.28.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.28.0)
+  — **Proof hygiene & Phase B:** `Proof:`/`Not checked:` final-answer contract, weak-test
+  verification gate, corrections log (`uh correct`/`uh corrections`), read-only Monday audit
+  (`uh audit`), structured skills (`when/steps/never/proof`, `uh skill add/remove`, `save_skill`
+  tool, built-in `redteam`), trust ladder (`uh ladder`), goal-restatement plan intake
+  (`restatement`/`limits`/`assumptions`), and shared-model verifier-diversity audit.
+  Also: **Code Map (v0.27.3):** local code graph (Lite + SCIP verified edges), `uh codemap` CLI, `code_*` agent &
   MCP tools, Constructor context packs + post-merge syncs, affected-tests verification with
   full-suite fallback, Orchestrator blast radius, dashboard/Builds/Mind Map/Self-improve surfaces,
   and an optional SpannerCG MCP preset. Also: **Sites, Builds and Self-improve:** sign in once to hosted MCP servers (OAuth 2.1) and call
