@@ -228,8 +228,39 @@ pub struct ControlState {
     pub update_target: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests point state persistence at a temp home without touching env or
+    /// the user's real `~/.ultimate-harness/orchestrator.json`.
+    static TEST_STATE_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn state_home() -> PathBuf {
+    #[cfg(test)]
+    {
+        if let Some(p) = TEST_STATE_HOME.with(|c| c.borrow().clone()) {
+            return p;
+        }
+    }
+    harness_home()
+}
+
+#[cfg(test)]
+fn with_test_state_home<T>(home: PathBuf, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_STATE_HOME.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    TEST_STATE_HOME.with(|c| *c.borrow_mut() = Some(home));
+    let _reset = Reset;
+    f()
+}
+
 pub fn state_path() -> PathBuf {
-    harness_home().join("orchestrator.json")
+    state_home().join("orchestrator.json")
 }
 
 /// Cross-process exclusive lock for mutating/owning the global Constructor
@@ -237,7 +268,7 @@ pub fn state_path() -> PathBuf {
 /// holds it for the duration of the resume (refusing while a dashboard is
 /// active instead of letting two stale copies overwrite each other).
 pub fn acquire_state_lock() -> Result<crate::util::FileLock, String> {
-    crate::util::FileLock::try_acquire(&harness_home().join("orchestrator.lock"))
+    crate::util::FileLock::try_acquire(&state_home().join("orchestrator.lock"))
 }
 
 pub fn load_state() -> ControlState {
@@ -297,7 +328,7 @@ fn recover_interrupted(st: &mut ControlState) -> bool {
 }
 
 pub fn save_state(state: &ControlState) -> Result<(), String> {
-    let home = harness_home();
+    let home = state_home();
     fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let text = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
     let path = state_path();
@@ -5906,11 +5937,20 @@ mod constructor_path_tests {
         .into_iter()
         .find(|m| !crate::sandbox::backend_available(*m));
         if let Some(mode) = unavailable {
-            let feedback =
-                run_dependency_install(&state, &dest, &cfg, Some(mode)).expect("feedback");
+            let state_home = tmp.path().join("state-home");
+            let feedback = with_test_state_home(state_home.clone(), || {
+                run_dependency_install(&state, &dest, &cfg, Some(mode))
+            })
+            .expect("feedback");
             assert!(
                 feedback.contains("Dependency install skipped: sandbox could not be resolved"),
                 "{feedback}"
+            );
+            // State persistence is isolated: the user's real orchestrator state
+            // must never be touched by tests (including Constructor cargo test).
+            assert!(
+                state_home.join("orchestrator.json").is_file(),
+                "test state should be written under its own temp home"
             );
         } else {
             println!(
