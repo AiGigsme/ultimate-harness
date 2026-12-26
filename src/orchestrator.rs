@@ -3137,7 +3137,11 @@ fn run_constructor_job(
     }
     set_constructor_progress(&state, 0, total, "");
     let paths = HarnessPaths::new(&dest);
-    let cfg = Config::default();
+    // Constructor workers inherit the trusted live workspace loop policy
+    // (timeout_secs, max_output_tokens, retries, streaming, ...) instead of
+    // hard-coded Config::default(); otherwise slow local models always hit the
+    // 180s default read timeout even when the workspace timeout is raised.
+    let worker_cfg = root_cfg.clone();
     ensure_dependency_git_exclude(&dest);
     let untracked = untrack_build_output(&dest);
     if !untracked.is_empty() {
@@ -3463,7 +3467,7 @@ fn run_constructor_job(
                 read_only_sources: sources.clone(),
                 require_writes: true,
             };
-            let outcome = campaign::run_campaign(&dest, &cfg, &[brief], &opts);
+            let outcome = campaign::run_campaign(&dest, &worker_cfg, &[brief], &opts);
             match outcome {
                 Err(e) => {
                     let msg = format!("Attempt {attempts} failed to run: {e}");
