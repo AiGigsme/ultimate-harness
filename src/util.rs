@@ -654,7 +654,27 @@ mod tests {
         let first = FileLock::try_acquire(&path).unwrap();
         assert!(FileLock::try_acquire(&path).is_err());
         drop(first);
-        let second = FileLock::try_acquire(&path).unwrap();
+        // A sibling test can fork() while this lock fd is open; the child
+        // inherits the fd until exec closes it (CLOEXEC), so reacquiring can
+        // briefly return EWOULDBLOCK even though Drop closed our descriptor.
+        // Retry briefly: a real Drop leak still fails, transient inheritance passes.
+        let mut last_err = String::new();
+        let mut second = None;
+        for _ in 0..100 {
+            match FileLock::try_acquire(&path) {
+                Ok(lock) => {
+                    second = Some(lock);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+        let second = second.unwrap_or_else(|| {
+            panic!("lock was not released after drop: {last_err}");
+        });
         drop(second);
     }
 
