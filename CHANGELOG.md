@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased — Proof hygiene, corrections log, and Monday audit
+
+- **Proof contract:** agent system prompts now require a `Proof:` block with the exact commands/
+  checks and actual results, plus `Not checked: <what and why>` for anything unverified.
+- **Weak-test verification gate:** after a test-like Constructor verify chain passes, UH scans
+  Python and Rust test files; files whose tests are all empty or constant-only (`assert True`,
+  `assert_eq!(1, 1)`) fail verification with actionable feedback so the Manager retries, while
+  mixed files with real assertions pass. `uh audit` reports weak test files too.
+- **Corrections log:** new `uh correct <mistake> --fix "<fix>"` and `record_correction` agent tool
+  write `.harness/corrections.jsonl` (secret-checked). Repeat corrections increment the count and
+  escalate to fixing the source (check/test/script first, skill second, rule last); recent
+  corrections are injected into the system prompt so sessions do not repeat them. New
+  `uh corrections [--json]` lists them, repeated first.
+- **Read-only Monday audit:** new `uh audit [--json]` reports `Broke` (repeated corrections, weak
+  tests), `Fixed` (recorded fixes), `Noisy` (sub-hourly schedules, learned-skill bloat), `Merge`
+  (overlapping skills), `Ask` (decisions), and a 7-day session/token summary. It only suggests and
+  never changes files or schedules.
+- **Tests/docs:** unit tests for weak-test detection, corrections repeat/secret handling,
+  `record_correction` tool (including read-only denial), and audit sections; offline eval adds
+  `corrections-audit-and-proof` (28 scenarios / 152 checks); full suite 376 tests (294 unit + 75
+  CLI + 1 integration + 6 property); README/EVALS/ARCHITECTURE updated.
+
 ## v0.27.10 — New builds get a fresh folder (`-v2`, `-v3`, …); in-place update is explicit
 
 - **No more accidental in-place updates:** a new-project plan previously defaulted

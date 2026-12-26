@@ -1867,9 +1867,31 @@ fn verify_dir_at(
                         tail,
                     }
                 } else if run.status == "passed" {
-                    VerifyOutcome::Passed {
-                        cmd: chain_cmd,
-                        run_id: run_id.to_string(),
+                    // Rule 11: a green test command only counts as proof if the
+                    // tests actually assert behavior. Gate only test-like chains.
+                    if test_command_family(&chain_cmd.to_ascii_lowercase()).is_some() {
+                        let weak = crate::testquality::scan_workspace(dir);
+                        if !weak.is_empty() {
+                            VerifyOutcome::Failed {
+                                cmd: chain_cmd,
+                                detail: format!(
+                                    "weak/trivial tests detected: {}. Replace empty or constant-only tests with assertions that exercise the changed behavior.",
+                                    crate::testquality::summarize(&weak)
+                                ),
+                                run_id: run_id.to_string(),
+                                tail: String::new(),
+                            }
+                        } else {
+                            VerifyOutcome::Passed {
+                                cmd: chain_cmd,
+                                run_id: run_id.to_string(),
+                            }
+                        }
+                    } else {
+                        VerifyOutcome::Passed {
+                            cmd: chain_cmd,
+                            run_id: run_id.to_string(),
+                        }
                     }
                 } else {
                     VerifyOutcome::Failed {
@@ -6152,7 +6174,7 @@ mod verify_chain_tests {
         fs::write(wt.join("requirements-dev.txt"), "pytest\n").unwrap();
         fs::write(
             wt.join("tests/test_smoke.py"),
-            "def test_ok():\n    assert True\n",
+            "def test_ok():\n    assert sorted([2, 1]) == [1, 2]\n",
         )
         .unwrap();
         // Keep the detected `python3 -m pytest` command passing on machines
@@ -6238,6 +6260,60 @@ mod verify_chain_tests {
             VerifyOutcome::Failed { detail, tail, .. } => panic!("expected pass: {detail}\n{tail}"),
             VerifyOutcome::Skipped => panic!("expected pass, got skipped"),
         }
+    }
+
+    #[test]
+    fn weak_trivial_tests_fail_verify_chain_and_real_tests_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        // Keep pytest runnable without requiring the package.
+        fs::write(wt.join("pytest.py"), "import sys\nsys.exit(0)\n").unwrap();
+        fs::write(
+            wt.join("test_smoke.py"),
+            "def test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        let plan = verify_plan(vec![("test-smoke", "python3 -m pytest")]);
+        let outcome = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-weak",
+            1,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        match outcome {
+            VerifyOutcome::Failed { detail, .. } => {
+                assert!(detail.contains("weak/trivial"), "{detail}");
+                assert!(detail.contains("test_smoke.py"), "{detail}");
+            }
+            other => panic!(
+                "expected weak-test failure, got passed={} skipped={}",
+                matches!(other, VerifyOutcome::Passed { .. }),
+                matches!(other, VerifyOutcome::Skipped)
+            ),
+        }
+        fs::write(
+            wt.join("test_smoke.py"),
+            "def test_ok():\n    assert sorted([2, 1]) == [1, 2]\n",
+        )
+        .unwrap();
+        let outcome = verify_worktree_at(
+            &home,
+            &wt,
+            Some(SandboxMode::None),
+            "construct-real",
+            1,
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+        );
+        assert!(matches!(outcome, VerifyOutcome::Passed { .. }));
     }
 
     #[test]

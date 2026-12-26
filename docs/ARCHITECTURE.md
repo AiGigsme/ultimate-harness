@@ -1466,3 +1466,33 @@ Surfaces and wiring:
   the `codemap` suite (six isolated suites); live SCIP on UH's repo reports 100%
   verified edge share (17,590 verified refs, 17,830 total refs; 240 structural
   `contains` excluded), and `callers run_site_tool` lists the agent dispatch path.
+
+## 35. Proof hygiene, corrections, and audit (unreleased)
+
+- **Proof contract** (`src/context.rs`): every system prompt now requires a
+  `` `Proof:` `` block with exact commands/checks and actual results, plus
+  `Not checked: <what and why>` when anything relevant could not be verified.
+- **Weak-test gate** (`src/testquality.rs` + `src/orchestrator.rs`): after a
+  test-like Constructor verify chain passes, UH scans Python and Rust test files
+  deterministically. Files whose tests are all empty or constant-only
+  (`assert True`, `assert_eq!(1, 1)`) fail verification with actionable feedback
+  so the Manager retries; files with at least one real assertion are untouched.
+  Skips `.git`, `target`, `.venv`, `node_modules`, and other build/vendor dirs.
+- **Corrections log** (`src/corrections.rs`): `.harness/corrections.jsonl`,
+  secret-checked. `uh correct <mistake> [--fix TEXT]` and the
+  `record_correction` tool append/increment by normalized signature; repeats
+  return the source-fix escalation (check/test/script first, skill second, rule
+  last). Recent corrections are injected into the system prompt under
+  "Recent corrections (do not repeat)". `uh corrections [--json]` lists them.
+- **Monday audit** (`src/audit.rs`): `uh audit [--json]` is read-only and never
+  edits files or schedules. Sections: `Broke` (repeated corrections, weak/trivial
+  tests), `Fixed` (recorded fixes), `Noisy` (plists faster than hourly across
+  workspace/builds/self, learned-skill soft cap, >100 skills), `Merge`
+  (overlapping project skill descriptions), `Ask` (one decision per finding),
+  plus `stats` (skills, corrections, weak tests, schedules, 7-day sessions and
+  token total from session `model_call` events). Scheduling findings are
+  advisory only.
+- **Verification:** unit tests for weak-test detection, corrections repeat/secret
+  handling, record_correction tool + read-only denial, audit sections/schedules;
+  offline eval scenario `corrections-audit-and-proof` (28 scenarios / 152 checks);
+  full suite 376 tests (294 unit + 75 CLI + 1 integration + 6 property).

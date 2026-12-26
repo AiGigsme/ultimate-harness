@@ -44,6 +44,7 @@ uh eval --suite core          # suite selection (core is the default/current sui
 | `lifecycle-retire-restores-demand` | Retire auto-applies on two failed probation benches, moves snapshot under `adopted/_retired/<slug>-<ts>`, marks Candidate Retired `meta.retired`, removes `satisfied_by`, bumps Gap demand +1.0 with previous-solution body and logs `RETIRED`; purge removes the snapshot; Extend auto-applies once on window expiration and the next expired window retires |
 | `adopted-sandbox-and-tamper` | Project-level `adopted.allow_unsandboxed` is ignored and no-backend launches fail closed; user-level opt-in launches, strips API keys/GitHub tokens, and sets `HOME` to scratch; native sandbox launch when a backend is available (skipped on no-bwrap Linux); tampered frozen snapshot hash refuses with `adopted_tamper` log and doctor tamper count |
 | `codemap-lite-store-and-tools` | `uh codemap index` builds a Lite map (Rust + Python) under harness home with only meta/files/symbols/refs JSON (no source copied); find/callers/impact return file:line and filtered cargo test; manifest change falls back to full suite (`run_all=true`); delta sync reindexes only the changed file; status fresh; doctor reports Code Map coverage; a scripted agent session offers `code_find`, receives the `src/lib.rs` result, and never lists directories; drop removes the map |
+| `corrections-audit-and-proof` | `uh correct` creates then flags a repeated correction with source-fix escalation; `uh corrections --json` counts it; `uh audit --json` puts the repeated correction + weak `assert True` test under `broke`, the sub-hourly plist under `noisy`, the recorded fix under `fixed`, and populates `ask`/stats; text audit renders Broke/Fixed/Noisy/Merge/Ask; a scripted `launch` request carries the `` `Proof:` ``/`Not checked:` contract, `record_correction` guidance, and recent corrections |
 
 ## JSON report schema
 
@@ -53,11 +54,11 @@ uh eval --suite core          # suite selection (core is the default/current sui
   "suite": "core",
   "generated_at": "2026-12-22T...Z",
   "ok": true,
-  "passed": 27,
+  "passed": 28,
   "failed": 0,
-  "total": 27,
-  "checks_passed": 143,
-  "checks_total": 143,
+  "total": 28,
+  "checks_passed": 152,
+  "checks_total": 152,
   "scenarios": [
     {
       "name": "read-only",
@@ -79,7 +80,7 @@ release build on macOS and Linux and asserts `ok`.
 
 ## Baseline
 
-- Local baseline (release binary built from the tagged source): **27/27 scenarios, 143/143 checks**.
+- Local baseline (release binary built from the tagged source): **28/28 scenarios, 152/152 checks**.
 - The suite runs fully offline in a few seconds on macOS and Linux.
 
 ### Code Map Phase 0 baseline (Constructor on uh-self)

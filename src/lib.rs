@@ -6,6 +6,7 @@
 
 pub mod adopted;
 pub mod agent;
+pub mod audit;
 pub mod bench;
 pub mod builds;
 pub mod campaign;
@@ -13,6 +14,7 @@ pub mod cli;
 pub mod codemap;
 pub mod config;
 pub mod context;
+pub mod corrections;
 pub mod credentials;
 pub mod dashboard;
 pub mod detect;
@@ -36,6 +38,7 @@ pub mod self_improve;
 pub mod sites;
 pub mod skills;
 pub mod tasks;
+pub mod testquality;
 pub mod tools;
 pub mod ui;
 pub mod update;

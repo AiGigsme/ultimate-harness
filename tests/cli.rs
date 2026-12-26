@@ -1690,9 +1690,9 @@ fn eval_suite_runs_offline_and_saves_report() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("eval JSON");
     assert_eq!(report["ok"], true, "{}", report);
     assert_eq!(report["failed"], 0);
-    assert_eq!(report["total"], 27);
+    assert_eq!(report["total"], 28);
     assert_eq!(report["checks_passed"], report["checks_total"]);
-    assert_eq!(report["checks_total"], 143);
+    assert_eq!(report["checks_total"], 152);
     let scenarios = report["scenarios"].as_array().unwrap();
     let names: Vec<&str> = scenarios
         .iter()
@@ -1726,6 +1726,7 @@ fn eval_suite_runs_offline_and_saves_report() {
         "lifecycle-retire-restores-demand",
         "adopted-sandbox-and-tamper",
         "codemap-lite-store-and-tools",
+        "corrections-audit-and-proof",
     ] {
         assert!(
             names.contains(&expected),

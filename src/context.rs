@@ -174,6 +174,12 @@ pub fn build_system_prompt_with_mind(
     let rules = load_rules_bundle(&paths.root, paths, (budget / 3).clamp(2_500, 14_000));
     let skills_idx = skills::render_index(&skills::list_skills(paths));
     let facts = recent_facts_block(paths, 15, 3_000);
+    let corrections_block = crate::corrections::recent_block(paths, 6);
+    let corrections_section = if corrections_block.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n## Recent corrections (do not repeat)\n\n{corrections_block}")
+    };
     let custom_prompt = fs::read_to_string(paths.dir.join("prompts").join("system.md"))
         .ok()
         .map(|t| truncate_chars(t.trim(), 12_000))
@@ -216,9 +222,10 @@ You are the body around the model: you turn goals into verified, workspace-conta
 2. Plan: for multi-step work call `todo_write` with 3-7 concrete items; update statuses as you go.\n\
 3. Act: make minimal, focused changes with `edit_file`/`write_file`; read a file before editing it.\n\
 4. Verify: run deterministic checks (`run_build`, `run_test`, `run_lint`) or call `verify`-style commands. Read actual output.\n\
-5. Record & report: save durable facts with `remember`; finish with a short summary, exact checks run, and anything unresolved.\n\n\
+5. Record & report: save durable facts with `remember`; finish with a short summary and a `Proof:` block — exact commands/checks run and their actual result (pass/fail counts), plus file/link evidence where relevant. If anything relevant could not be verified, add `Not checked: <what and why>`. \"It compiles\" or \"should work\" is not proof.\n\n\
 ## Hard rules\n\
 - Never claim something passed or exists unless a tool result or file read confirms it.\n\
+- When the user corrects you, call `record_correction` once with the mistake and the real fix. If a correction repeats, fix the source instead of the reply: impossible/failing check or script first, skill second, rule last.\n\
 - If a task is ambiguous or blocked, state the blocker and ask one specific question instead of guessing.\n\
 - Do not weaken, delete, or skip tests/checks to make them pass; fix the cause.\n\
 - All tool paths are workspace-relative and symlink-escapes are refused. Never try to read or write outside the workspace.\n\
@@ -235,7 +242,7 @@ You are the body around the model: you turn goals into verified, workspace-conta
 - When done, your final message must be readable without tool output: what changed, how it was verified, and any remaining issues.\n\n\
 ## Project snapshot\n\n{project_ctx}\n\n\
 ## Skills index\n\n{skills_idx}\n\n\
-## Relevant memory (latest saved facts)\n\n{facts}{mind_section}\n\n\
+## Relevant memory (latest saved facts)\n\n{facts}{corrections_section}{mind_section}\n\n\
 ## Project rules\n\n{rules}{custom_prompt}\n",
         root = paths.root.display(),
         today = today_utc(),
@@ -315,6 +322,8 @@ mod tests {
         assert!(prompt.contains("widget lives in src/widget.rs"));
         assert!(prompt.contains("plan [builtin]"));
         assert!(prompt.contains("Approval mode: ask"));
+        assert!(prompt.contains("`Proof:` block"));
+        assert!(prompt.contains("Not checked:"));
     }
 
     #[test]

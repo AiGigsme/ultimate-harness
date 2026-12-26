@@ -194,6 +194,8 @@ or output.
 | `uh verify [--fix]` | Build + tests + optional lint as a checked chain (`--fix` repairs failing build/tests first) |
 | `uh play list` / `uh play run <name>` | List/run built-in and custom play graphs (`understand`, `build`, `test`, `verify`, `fix`, `fix-tests`, `review` + `.harness/plays.json`) |
 | `uh remember <text> [--tags a,b]` | Save a durable project fact (secret-looking text is refused) |
+| `uh correct <mistake> [--fix TEXT] [--source S]` | Record a correction in `.harness/corrections.jsonl`; the second occurrence flags fixing the source (check/test/script first, skill second, rule last) and recent corrections are injected into the system prompt |
+| `uh corrections [--json]` | List recorded corrections (repeated first) |
 | `uh recall [query]` | Lexical search over saved facts |
 | `uh memory list\|add\|search\|compact\|sessions` | Full memory and session listing commands |
 | `uh gap <text...> [--json] [--read-only]` | Record a user gap (missing tool/capability/workflow) in the persistent Mind graph (`user:<slug>`, demand +2, linked to current project); repeats bump demand by +2 |
@@ -224,6 +226,7 @@ or output.
 | `uh trust [--revoke] [--list]` | One consent boundary: trust workspace → `developer` profile (unlocks project config/hooks/plays/tools/roles + sandboxed auto edits); `--revoke` returns to `locked` |
 | `uh profile [plan\|developer\|locked] [--json]` | Show/set the per-workspace autonomy profile and effective capabilities (`auto-edits`, build network, run_command network) |
 | `uh status [--json]` | Effective profile/trust/approval/auto-edits, provider/model/endpoint provenance, context window, sandbox policy, stack, counts, latest session |
+| `uh audit [--json]` | Read-only Monday report from local artifacts: **Broke** (repeated corrections, weak/trivial tests), **Fixed** (recorded fixes), **Noisy** (sub-hourly schedules, learned-skill bloat), **Merge** (overlapping skills), **Ask** (one decision each), plus 7-day session/token summary. Suggests only; never changes files or schedules |
 | `uh doctor [--json]` | Audit config, git/curl, detection, provider/endpoint reachability and model choice, sandbox backend/policy, trust, memory, plays, hooks, Code Map coverage |
 | `uh trace [session\|latest] [--limit N] [--json]` | List sessions or inspect a session event trace |
 | `uh tasks [list\|show\|add\|set\|merge] [--json]` | Durable campaign board (`.harness/tasks.jsonl`) and worktree merge gate |
@@ -1139,11 +1142,31 @@ text copied into the store**.
 - Full guide, storage/queries, Phase 0 baseline, A/B protocol, and bridge
   instructions: [`docs/CODEMAP.md`](docs/CODEMAP.md).
 
+## Proof hygiene, corrections, and audit
+
+Three additive guardrails (no new approval prompts, no extra model calls):
+
+- **Proof contract (rule 11):** the agent system prompt requires a `Proof:` block in the final
+  answer (exact commands/checks and actual results) and `Not checked: <what and why>` for anything
+  not verified. Unchanged: "It should work" is not proof.
+- **Weak-test gate:** after a test-like Constructor verify chain passes, UH scans Python and Rust
+  test files deterministically (`src/testquality.rs`). Files whose tests are all empty or
+  constant-only (`assert True`, `assert_eq!(1, 1)`) fail verification with actionable feedback so
+  the worker retries; mixed files with real assertions are not flagged. `uh audit` reports them too.
+- **Corrections log (rule 10):** `uh correct "<mistake>" --fix "<real fix>"` or the
+  `record_correction` tool appends `.harness/corrections.jsonl` (secret-checked). Repeats increment
+  the count and return the source-fix escalation (check/test/script → skill → rule). Recent
+  corrections are injected into the system prompt so sessions do not repeat known mistakes.
+- **Monday audit (rule 12):** `uh audit` is a read-only report over local files — repeated
+  corrections, recorded fixes, weak tests, schedules faster than hourly (workspace and build
+  plists), auto-learned skill bloat / overlapping skills, and a 7-day session + token summary.
+  It only suggests; schedule/token findings never auto-edit or auto-disable anything.
+
 ## Evaluations (`uh eval`)
 
 `uh eval` runs deterministic offline policy/behavior scenarios by driving the real `uh` binary in
 isolated temp workspaces with scripted local HTTP model servers — no network or API keys required.
-Current suite `core` has **27 scenarios / 143 checks**: `read-only`, `untrusted-config`,
+Current suite `core` has **28 scenarios / 152 checks**: `read-only`, `untrusted-config`,
 `approval-denial`, `custom-play-consent`, `secret-memory`, `resume-durability`,
 `compaction-on-resume`, `tool-budget-final`, `repair-play`, `mind-gap-capture`, `mind-readonly`,
 `scout-gap-to-candidate`, `scout-thinking-model`, `scout-injection`,
@@ -1151,7 +1174,7 @@ Current suite `core` has **27 scenarios / 143 checks**: `read-only`, `untrusted-
 `attractor-edges-propose-decay-reject`, `attractor-promote-handoff`, `bench-run-and-expect`,
 `bench-repair-guard`, `bench-pack-hostile`, `promote-goal-fenced`, `lifecycle-start-guards`,
 `lifecycle-adopt`, `lifecycle-retire-restores-demand`, `adopted-sandbox-and-tamper`,
-`codemap-lite-store-and-tools`. `--json` emits a stable report
+`codemap-lite-store-and-tools`, `corrections-audit-and-proof`. `--json` emits a stable report
 (version, suite, pass/fail counts, per-scenario checks/durations); `--save` writes
 `.harness/state/eval_result.json`. CI runs `uh eval --json` after the release build. Details and the
 Terminal-Bench/Harbor adapter recipe are in [`docs/EVALS.md`](docs/EVALS.md) and
@@ -1351,8 +1374,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 274 unit + 75 end-to-end CLI + 1 integration + 6 property tests (**356 total**); offline `uh eval` =
-  **27 scenarios / 143 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+- **Tests:** 294 unit + 75 end-to-end CLI + 1 integration + 6 property tests (**376 total**); offline `uh eval` =
+  **28 scenarios / 152 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
 - **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native

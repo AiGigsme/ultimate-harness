@@ -607,6 +607,18 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
         ),
         def(
+            "record_correction",
+            "Record a user correction (mistake + real fix) in the project corrections log. The second occurrence flags fixing the source (check/test/script first, skill second, rule last). Never store secrets.",
+            obj(
+                json!({
+                    "mistake": {"type": "string", "description": "Concise description of what went wrong"},
+                    "fix": {"type": "string", "description": "The durable fix or rule to follow instead"},
+                    "source": {"type": "string", "description": "Optional source: user, verify, hook, agent (default user)"}
+                }),
+                &["mistake"],
+            ),
+        ),
+        def(
             "recall",
             "Search project memory for relevant durable facts. Empty query returns the most recent facts.",
             obj(
@@ -754,7 +766,13 @@ pub fn mcp_read_tools() -> Vec<&'static str> {
 }
 
 pub fn mcp_write_tools() -> Vec<&'static str> {
-    vec!["write_file", "edit_file", "remember", "report_gap"]
+    vec![
+        "write_file",
+        "edit_file",
+        "remember",
+        "record_correction",
+        "report_gap",
+    ]
 }
 
 pub fn mcp_exec_tools() -> Vec<&'static str> {
@@ -1573,6 +1591,38 @@ fn handle_remember(ctx: &ToolContext, args: &Value) -> ToolResult {
     }
 }
 
+fn handle_record_correction(ctx: &ToolContext, args: &Value) -> ToolResult {
+    if ctx.approval == ApprovalMode::ReadOnly {
+        return ToolResult::err("record_correction is disabled in read-only mode");
+    }
+    let mistake = match require_str(args, "mistake") {
+        Ok(m) => m,
+        Err(e) => return ToolResult::err(e),
+    };
+    let fix = opt_str(args, "fix").unwrap_or("");
+    let source = opt_str(args, "source").unwrap_or("user");
+    match crate::corrections::record(&ctx.paths, mistake, fix, source) {
+        Ok(out) => {
+            let mut msg = format!(
+                "Correction recorded ({}): {} — {}",
+                out.correction.id,
+                out.correction.mistake,
+                if out.correction.fix.is_empty() {
+                    "(no fix yet)"
+                } else {
+                    out.correction.fix.as_str()
+                }
+            );
+            if let Some(hint) = out.escalation {
+                msg.push('\n');
+                msg.push_str(&hint);
+            }
+            ToolResult::ok(msg).mutated()
+        }
+        Err(e) => ToolResult::err(e),
+    }
+}
+
 fn handle_recall(ctx: &ToolContext, args: &Value) -> ToolResult {
     let query = opt_str(args, "query").unwrap_or("");
     let limit = opt_usize(args, "limit").unwrap_or(6).clamp(1, 20);
@@ -1987,6 +2037,7 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
         "git_status" => handle_git_status(ctx),
         "git_diff" => handle_git_diff(ctx, args),
         "remember" => handle_remember(ctx, args),
+        "record_correction" => handle_record_correction(ctx, args),
         "recall" => handle_recall(ctx, args),
         "todo_write" => handle_todo_write(ctx, args),
         "load_skill" => handle_load_skill(ctx, args),
@@ -2497,9 +2548,11 @@ mod mind_tool_tests {
     #[test]
     fn mind_tools_registered_schemas_and_mcp_lists() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 24);
+        assert_eq!(defs.len(), 25);
         assert!(defs.iter().any(|d| d.name == "mind_query"));
         assert!(defs.iter().any(|d| d.name == "report_gap"));
+        assert!(defs.iter().any(|d| d.name == "record_correction"));
+        assert!(mcp_write_tools().contains(&"record_correction"));
         for name in [
             "code_find",
             "code_explore",
@@ -2635,6 +2688,58 @@ mod mind_tool_tests {
         let r = handle_mind_query_in(&ctx, &json!({"query": "bulk", "limit": 20}), &dir);
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.chars().count() <= 4000);
+    }
+}
+
+#[cfg(test)]
+mod correction_tool_tests {
+    use super::*;
+    use crate::init;
+
+    fn ctx(approval: ApprovalMode) -> (tempfile::TempDir, ToolContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _ = init::init_workspace(&root).unwrap();
+        let paths = HarnessPaths::new(&root);
+        let ctx = ToolContext {
+            paths,
+            approval,
+            trusted: false,
+            session_id: "correction-tool-test".into(),
+            sandbox: ResolvedSandbox::unsandboxed(),
+        };
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn record_correction_tool_records_repeat_and_respects_read_only() {
+        let (_tmp, auto) = ctx(ApprovalMode::Auto);
+        let r = execute_tool(
+            &auto,
+            "record_correction",
+            &json!({"mistake": "Wrong date format", "fix": "Use ISO dates"}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("Correction recorded"));
+        let r2 = execute_tool(
+            &auto,
+            "record_correction",
+            &json!({"mistake": "wrong date format!", "fix": "Format every date with ISO 8601"}),
+        );
+        assert!(!r2.is_error, "{}", r2.content);
+        assert!(r2.content.contains("repeated 2"), "{}", r2.content);
+        assert!(r2.content.contains("fix the source"), "{}", r2.content);
+        assert_eq!(crate::corrections::load(&auto.paths).len(), 1);
+
+        let (_ro_tmp, ro) = ctx(ApprovalMode::ReadOnly);
+        let denied = execute_tool(
+            &ro,
+            "record_correction",
+            &json!({"mistake": "x", "fix": "y"}),
+        );
+        assert!(denied.is_error);
+        assert!(denied.content.contains("read-only"));
+        assert!(crate::corrections::load(&ro.paths).is_empty());
     }
 }
 

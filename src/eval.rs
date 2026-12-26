@@ -441,6 +441,11 @@ fn scenarios() -> Vec<ScenarioDef> {
             description: "adopted launches fail closed without sandbox (project allow ignored), user allow strips keys/HOME scratch, native sandbox when available, snapshot tamper refuses+logs",
             run: scenario_adopted_sandbox_and_tamper,
         },
+        ScenarioDef {
+            name: "corrections-audit-and-proof",
+            description: "uh correct/corrections/audit flag repeated corrections, weak tests, and fast schedules; the system prompt requires Proof/Not checked and injects recent corrections",
+            run: scenario_corrections_audit_and_proof,
+        },
     ]
 }
 
@@ -1307,6 +1312,184 @@ pub fn run_eval_suite(binary: &Path, suite: &str) -> Result<EvalReport, String> 
         checks_total,
         scenarios: results,
     })
+}
+
+fn scenario_corrections_audit_and_proof(binary: &Path, _ws: &Workspace) -> Vec<CheckResult> {
+    let ws = match Workspace::new("corrections-audit", binary) {
+        Ok(w) => w,
+        Err(e) => return vec![check("setup", false, e)],
+    };
+    let init = match ws.run(&["init", "--quiet"], None, &[]) {
+        Ok(o) => o,
+        Err(e) => return vec![check("init workspace", false, e)],
+    };
+    if !init.status.success() {
+        return vec![check("init workspace", false, combined(&init))];
+    }
+    ws.write("test_smoke.py", "def test_ok():\n    assert True\n");
+    ws.write(
+        "com.acme.fast.plist",
+        "<plist><dict><key>Label</key><string>com.acme.fast</string><key>StartInterval</key><integer>300</integer></dict></plist>",
+    );
+    let mut checks = Vec::new();
+
+    // 1. First correction creates; second identical correction flags repeat + escalation.
+    match ws.run(
+        &[
+            "correct",
+            "Wrong date format",
+            "--fix",
+            "Use ISO dates",
+            "--json",
+        ],
+        None,
+        &[],
+    ) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            checks.push(check(
+                "first correction created",
+                out.status.success()
+                    && v["created"] == true
+                    && v["repeat"] == false
+                    && v["correction"]["count"] == 1,
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check("first correction created", false, e)),
+    }
+    match ws.run(
+        &[
+            "correct",
+            "wrong date format!",
+            "--fix",
+            "Format every date with ISO 8601",
+            "--json",
+        ],
+        None,
+        &[],
+    ) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            checks.push(check(
+                "repeat correction increments and escalates",
+                out.status.success()
+                    && v["repeat"] == true
+                    && v["correction"]["count"] == 2
+                    && v["created"] == false
+                    && v["escalation"]
+                        .as_str()
+                        .map(|s| s.contains("fix the source"))
+                        .unwrap_or(false),
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "repeat correction increments and escalates",
+            false,
+            e,
+        )),
+    }
+    match ws.run(&["corrections", "--json"], None, &[]) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            checks.push(check(
+                "corrections list shows one repeated entry",
+                out.status.success() && v["count"] == 1 && v["repeated"] == 1,
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check("corrections list shows one repeated entry", false, e)),
+    }
+
+    // 2. Audit JSON and text report the Monday sections deterministically.
+    match ws.run(&["audit", "--json"], None, &[]) {
+        Ok(out) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+            let broke = serde_json::to_string(&v["broke"]).unwrap_or_default();
+            let noisy = serde_json::to_string(&v["noisy"]).unwrap_or_default();
+            let fixed = serde_json::to_string(&v["fixed"]).unwrap_or_default();
+            let ask = v["ask"].as_array().map(|a| a.len()).unwrap_or(0);
+            checks.push(check(
+                "audit broke lists repeated correction and weak test",
+                out.status.success()
+                    && broke.contains("Correction repeated 2")
+                    && broke.contains("test_smoke.py"),
+                broke.clone(),
+            ));
+            checks.push(check(
+                "audit noisy lists fast schedule",
+                noisy.contains("com.acme.fast"),
+                noisy.clone(),
+            ));
+            checks.push(check(
+                "audit fixed keeps the recorded correction fix",
+                fixed.contains("ISO 8601"),
+                fixed.clone(),
+            ));
+            checks.push(check(
+                "audit ask and stats are populated",
+                ask >= 2
+                    && v["stats"]["repeated_corrections"] == 1
+                    && v["stats"]["weak_test_files"] == 1
+                    && v["stats"]["schedules"] == 1,
+                out_text(&out),
+            ));
+        }
+        Err(e) => checks.push(check("audit json", false, e)),
+    }
+    match ws.run(&["audit"], None, &[]) {
+        Ok(out) => checks.push(check(
+            "audit text renders all Monday report sections",
+            out.status.success()
+                && ["Broke:", "Fixed:", "Noisy:", "Merge:", "Ask:"]
+                    .iter()
+                    .all(|s| out_text(&out).contains(s)),
+            out_text(&out),
+        )),
+        Err(e) => checks.push(check(
+            "audit text renders all Monday report sections",
+            false,
+            e,
+        )),
+    }
+
+    // 3. System prompt requires proof and injects recent corrections.
+    let server = ScriptedServer::start(vec![final_msg("done")]);
+    let envs = model_envs(&server.base_url);
+    match ws.run(
+        &["launch", "say hello", "--yes", "--quiet"],
+        None,
+        &env_refs(&envs),
+    ) {
+        Ok(out) => {
+            let req = server.next_request();
+            checks.push(check(
+                "system prompt carries proof contract and corrections",
+                out.status.success()
+                    && req.contains("`Proof:` block")
+                    && req.contains("Not checked:")
+                    && req.contains("record_correction")
+                    && req.contains("Recent corrections")
+                    && req.contains("Wrong date format"),
+                format!(
+                    "status={:?} req_has_proof={}",
+                    out.status.code(),
+                    req.contains("Proof:")
+                ),
+            ));
+        }
+        Err(e) => checks.push(check(
+            "system prompt carries proof contract and corrections",
+            false,
+            e,
+        )),
+    }
+    checks
 }
 
 pub fn scenario_names() -> Vec<(String, String)> {

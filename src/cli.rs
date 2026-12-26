@@ -8,8 +8,10 @@ use std::process::Command;
 
 use crate::VERSION;
 use crate::agent::{self, AgentOptions, AgentSession};
+use crate::audit;
 use crate::campaign;
 use crate::config::{self, AutonomyProfile, Config, HarnessPaths};
+use crate::corrections;
 use crate::dashboard;
 use crate::detect;
 use crate::hooks;
@@ -155,6 +157,8 @@ CORE
 
 MEMORY & SKILLS
   remember <text> [--tags a,b]    Save a durable project fact
+  correct <mistake> [--fix TEXT]  Record a correction; repeats flag fixing the source
+  corrections [--json]            List corrections (repeated first)
   recall [query]                  Search saved facts
   memory list|add|edit|forget|search|compact|sessions|export [path]
                                   Export memory hub (default: .harness/memory-hub/ with chat/skills/wiki/code_graph JSON)
@@ -197,6 +201,7 @@ INTEGRATIONS & OPS
   trust [--revoke] [--list]       One consent boundary: trust workspace → developer profile
   profile [plan|developer|locked] Show/set per-workspace autonomy profile
   status [--json]                 Show harness/project/session status
+  audit [--json]                  Read-only Monday report: Broke/Fixed/Noisy/Merge/Ask
   doctor [--json]                 Audit config, endpoint, model, tools, trust, detection
   trace [session] [--limit N]     List sessions or inspect a session event trace
   update [--check] [--apply] [--force] [--json]
@@ -2277,6 +2282,112 @@ fn cmd_learn(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn cmd_correct(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C"), ("--fix", ""), ("--source", "")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh correct <mistake...> [--fix TEXT] [--source S] [--json] [--workspace PATH]\n\nRecord a user correction in .harness/corrections.jsonl (mistake + the real fix). The second occurrence of the same correction is flagged as repeated and returns the source-fix escalation: make it impossible or add a failing check/test/script first, then a skill, then a rule. Never store secrets."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let mistake = p.positionals.join(" ");
+    if mistake.trim().is_empty() {
+        ui::err(
+            "provide the mistake text: `uh correct \"what went wrong\" --fix \"what to do instead\"`",
+        );
+        return 2;
+    }
+    let fix = p.value("--fix").unwrap_or("");
+    let source = p.value("--source").unwrap_or("user");
+    match corrections::record(&paths, &mistake, fix, source) {
+        Ok(out) => {
+            if p.flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                );
+            } else if out.repeat {
+                ui::warn(&format!(
+                    "Correction repeated ({}×): {}",
+                    out.correction.count, out.correction.mistake
+                ));
+                if let Some(hint) = out.escalation {
+                    println!("{hint}");
+                }
+            } else {
+                ui::ok(&format!("Recorded correction: {}", out.correction.mistake));
+            }
+            0
+        }
+        Err(e) => {
+            ui::err(&e);
+            1
+        }
+    }
+}
+
+fn cmd_corrections(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh corrections [--json] [--workspace PATH]\n\nList recorded corrections from .harness/corrections.jsonl (repeated corrections first)."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let mut items = corrections::load(&paths);
+    items.sort_by(|a, b| b.count.cmp(&a.count).then(b.date.cmp(&a.date)));
+    if p.flag("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "count": items.len(),
+                "repeated": items.iter().filter(|c| c.count >= 2).count(),
+                "corrections": items,
+            }))
+            .unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!("{}", corrections::format_list(&items));
+    }
+    0
 }
 
 fn cmd_campaign(args: &[String]) -> i32 {
@@ -5935,6 +6046,44 @@ fn resolve_target_for(
     )
 }
 
+fn cmd_audit(args: &[String]) -> i32 {
+    let p = match parse_args(
+        args,
+        &[("--help", "-h"), ("--json", "")],
+        &[("--workspace", "-C")],
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            ui::err(&e);
+            return 2;
+        }
+    };
+    if p.flag("--help") {
+        println!(
+            "USAGE: uh audit [--json] [--workspace PATH]\n\nRead-only Monday report from local harness artifacts: repeated corrections (Broke), recorded fixes (Fixed), noisy schedules / learned-skill bloat (Noisy), overlapping skills (Merge), and decisions for you (Ask). Also summarizes sessions and tokens from the last 7 days. Suggestions only — never changes files or schedules."
+        );
+        return 0;
+    }
+    let root = match workspace_root(p.workspace()) {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err(&e);
+            return 1;
+        }
+    };
+    let paths = HarnessPaths::new(&root);
+    let report = audit::run_audit(&paths);
+    if p.flag("--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!("{}", audit::render_report(&report));
+    }
+    0
+}
+
 fn cmd_status(args: &[String]) -> i32 {
     let p = match parse_args(
         args,
@@ -8597,6 +8746,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "memory",
     "remember",
     "recall",
+    "correct",
+    "corrections",
     "gap",
     "mind",
     "scout",
@@ -8611,6 +8762,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "trust",
     "mcp",
     "status",
+    "audit",
     "doctor",
     "update",
     "trace",
@@ -8798,6 +8950,8 @@ pub fn run(args: Vec<String>) -> i32 {
             a.extend_from_slice(rest);
             cmd_memory(&a)
         }
+        "correct" => cmd_correct(rest),
+        "corrections" => cmd_corrections(rest),
         "recall" => {
             let mut a = vec!["search".to_string()];
             a.extend_from_slice(rest);
@@ -8809,6 +8963,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "profile" | "profiles" => cmd_profile(rest),
         "mcp" => cmd_mcp(rest),
         "status" => cmd_status(rest),
+        "audit" => cmd_audit(rest),
         "doctor" => cmd_doctor(rest),
         "update" => cmd_update(rest),
         "trace" | "sessions" => cmd_trace(rest),
