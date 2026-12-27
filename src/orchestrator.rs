@@ -1717,6 +1717,16 @@ fn codemap_sync_best_effort(dest: &Path, cfg: &Config) {
     let _ = crate::codemap::sync(dest, &opts);
 }
 
+/// Maximum length for a Code Map filtered test command. The bench runner
+/// rejects commands over `bench::MAX_COMMAND_CHARS` (2000 chars); keep a
+/// margin for wrappers and fall back to the full test command when the
+/// affected-test node-id list would exceed this budget.
+const CODEMAP_FILTERED_TEST_CMD_BUDGET: usize = crate::bench::MAX_COMMAND_CHARS - 200;
+
+fn codemap_filtered_command_fits(command: &str) -> bool {
+    command.chars().count() <= CODEMAP_FILTERED_TEST_CMD_BUDGET
+}
+
 fn codemap_test_command_filter(home: &Path, dir: &Path, command: &str) -> Option<String> {
     let lower = command.to_ascii_lowercase();
     let test_like = lower.contains("cargo test")
@@ -1762,6 +1772,11 @@ fn codemap_test_command_filter(home: &Path, dir: &Path, command: &str) -> Option
         .filter_map(test_command_family)
         .collect();
     if families.is_empty() || families.iter().any(|f| *f != original_family) {
+        return None;
+    }
+    if !codemap_filtered_command_fits(&filtered) {
+        // Too many affected test node IDs: run the full suite instead of
+        // failing verification with "command exceeds 2000 chars".
         return None;
     }
     Some(filtered)
@@ -2017,6 +2032,64 @@ fn verify_worktree_at(
     )
 }
 
+fn untracked_files(root: &Path) -> std::collections::BTreeSet<String> {
+    tasks::git(root, &["ls-files", "--others", "--exclude-standard"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != ".harness" && !l.starts_with(".harness/"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn tracked_dirty_files(root: &Path) -> std::collections::BTreeSet<String> {
+    tasks::git(root, &["diff", "--name-only", "HEAD"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != ".harness" && !l.starts_with(".harness/"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Base verification runs the project's tests in the destination working
+/// tree. Tests may leave untracked artifacts (e.g. `out/*.mp3`) or modify
+/// tracked files; those would make the next merge gate refuse ("parent working
+/// tree has uncommitted changes"). Remove only artifacts created by this
+/// verification pass, preserving anything that existed beforehand.
+fn clean_new_verification_artifacts(
+    dest: &Path,
+    before_untracked: &std::collections::BTreeSet<String>,
+    before_dirty: &std::collections::BTreeSet<String>,
+) {
+    for rel in untracked_files(dest).difference(before_untracked) {
+        if rel == ".harness" || rel.starts_with(".harness/") {
+            continue;
+        }
+        let path = dest.join(rel);
+        let _ = fs::remove_file(&path);
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            if dir == dest || dir.starts_with(dest.join(".harness")) {
+                break;
+            }
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+    let new_dirty: Vec<String> = tracked_dirty_files(dest)
+        .difference(before_dirty)
+        .cloned()
+        .collect();
+    if !new_dirty.is_empty() {
+        let mut args: Vec<&str> = vec!["checkout", "HEAD", "--"];
+        args.extend(new_dirty.iter().map(String::as_str));
+        let _ = tasks::git(dest, &args);
+    }
+}
+
 /// Verify destination's current HEAD through the cache (one run per HEAD).
 #[allow(clippy::too_many_arguments)]
 fn verify_base_cached(
@@ -2049,6 +2122,8 @@ fn verify_base_cached(
     let short = &head[..12.min(head.len())];
     let run_id = format!("base-{}-{}", sanitize_run_part(job_id), short);
     let pack_id = format!("verify-{}", sanitize_run_part(job_id));
+    let before_untracked = untracked_files(dest);
+    let before_dirty = tracked_dirty_files(dest);
     let outcome = verify_dir_at(
         home,
         dest,
@@ -2062,6 +2137,7 @@ fn verify_base_cached(
         &pack_id,
         enforce_manifest,
     );
+    clean_new_verification_artifacts(dest, &before_untracked, &before_dirty);
     cache.insert(key, outcome.clone());
     outcome
 }
@@ -2454,21 +2530,30 @@ fn promised_site_calls(text: &str) -> Vec<(String, String)> {
     let mut rest = text;
     while let Some(i) = rest.find("uh site call ") {
         let after = &rest[i + "uh site call ".len()..];
-        let mut words = after.split_whitespace();
         let clean = |w: &str| -> String {
             w.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
                 .to_string()
         };
-        let (raw_site, raw_tool) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let tokens: Vec<&str> = after.split_whitespace().take(4).collect();
+        let shift = tokens
+            .first()
+            .map(|w| {
+                matches!(
+                    clean(w).to_ascii_lowercase().as_str(),
+                    "for" | "using" | "with"
+                )
+            })
+            .unwrap_or(false);
+        let raw_site = tokens.get(usize::from(shift)).copied().unwrap_or("");
+        let raw_tool = tokens.get(usize::from(shift) + 1).copied().unwrap_or("");
         let placeholder = raw_site.contains('<') || raw_tool.contains('<');
-        if let (Some(site), Some(tool)) = (Some(clean(raw_site)), Some(clean(raw_tool))) {
-            if !placeholder
-                && crate::sites::valid_name(&site)
-                && !tool.is_empty()
-                && !out.contains(&(site.clone(), tool.clone()))
-            {
-                out.push((site, tool));
-            }
+        let (site, tool) = (clean(raw_site), clean(raw_tool));
+        if !placeholder
+            && crate::sites::valid_name(&site)
+            && !tool.is_empty()
+            && !out.contains(&(site.clone(), tool.clone()))
+        {
+            out.push((site, tool));
         }
         rest = after;
     }
@@ -6591,6 +6676,14 @@ mod verify_chain_tests {
             vec![("suno".to_string(), "audio-create".to_string())]
         );
         assert!(promised_site_calls("call `uh site call <site> <tool>`").is_empty());
+        // Natural prose "calls to uh site call for suno audio-create ..." must
+        // not parse site "for" (which would always pass the source scan).
+        assert_eq!(
+            promised_site_calls(
+                "mock subprocess calls to uh site call for suno audio-create, audio-download"
+            ),
+            vec![("suno".to_string(), "audio-create".to_string())]
+        );
         fs::write(d.join("src/main.rs"), "fn main(){ if std::env::var(\"SUNO_MCP_ENDPOINT\").is_err(){ println!(\"Dry-run\"); } }").unwrap();
         fs::write(d.join("README.md"), "uh site call suno audio-create").unwrap();
         assert_eq!(
@@ -6624,5 +6717,123 @@ mod phase_b_intake_tests {
         assert!(ORCH_SYSTEM.contains("limits"));
         assert!(ORCH_SYSTEM.contains("assumptions"));
         assert!(ORCH_SYSTEM.contains("one clarifying question at a time"));
+    }
+}
+
+#[cfg(test)]
+mod verification_artifact_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_removes_new_artifacts_and_restores_new_dirty_files_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".harness")).unwrap();
+        fs::write(root.join("main.py"), "orig\n").unwrap();
+        fs::write(root.join(".harness/tasks.jsonl"), "{}\n").unwrap();
+        tasks::git(&root, &["init", "-q"]).unwrap();
+        tasks::git(&root, &["config", "user.name", "t"]).unwrap();
+        tasks::git(&root, &["config", "user.email", "t@t"]).unwrap();
+        tasks::git(&root, &["add", "main.py"]).unwrap();
+        tasks::git(&root, &["commit", "-qm", "init"]).unwrap();
+        fs::write(root.join("keep.txt"), "pre-existing untracked\n").unwrap();
+        let before_untracked = untracked_files(&root);
+        let before_dirty = tracked_dirty_files(&root);
+        assert!(before_untracked.contains("keep.txt"));
+        assert!(!before_untracked.iter().any(|p| p.starts_with(".harness")));
+        assert!(before_dirty.is_empty());
+
+        // Simulate tests run by base verification in the destination tree.
+        fs::write(root.join("main.py"), "modified by tests\n").unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::write(root.join("out/song-abc123.mp3"), "fake").unwrap();
+        fs::write(root.join("new.log"), "artifact").unwrap();
+        clean_new_verification_artifacts(&root, &before_untracked, &before_dirty);
+
+        assert_eq!(fs::read_to_string(root.join("main.py")).unwrap(), "orig\n");
+        assert!(
+            !root.join("out").exists(),
+            "new artifact dir should be removed"
+        );
+        assert!(
+            !root.join("new.log").exists(),
+            "new artifact file should be removed"
+        );
+        assert!(
+            root.join("keep.txt").is_file(),
+            "pre-existing untracked file kept"
+        );
+        assert!(root.join(".harness/tasks.jsonl").is_file(), ".harness kept");
+        assert!(tracked_dirty_files(&root).is_empty());
+    }
+
+    #[test]
+    fn codemap_filtered_command_budget_respects_runner_limit() {
+        const {
+            assert!(CODEMAP_FILTERED_TEST_CMD_BUDGET < crate::bench::MAX_COMMAND_CHARS);
+        }
+        assert!(codemap_filtered_command_fits(
+            &"x".repeat(CODEMAP_FILTERED_TEST_CMD_BUDGET)
+        ));
+        assert!(!codemap_filtered_command_fits(
+            &"x".repeat(CODEMAP_FILTERED_TEST_CMD_BUDGET + 1)
+        ));
+    }
+
+    #[test]
+    fn base_verification_cleanup_removes_test_artifacts_so_next_merge_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("main.py"), "x = 1\n").unwrap();
+        tasks::git(&root, &["init", "-q"]).unwrap();
+        tasks::git(&root, &["config", "user.name", "t"]).unwrap();
+        tasks::git(&root, &["config", "user.email", "t@t"]).unwrap();
+        tasks::git(&root, &["add", "main.py"]).unwrap();
+        tasks::git(&root, &["commit", "-qm", "init"]).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let plan = Plan {
+            verify: vec![VerifyStep {
+                name: "make-artifact".into(),
+                command: "mkdir -p out && echo test > out/summer-nights-abc123.mp3".into(),
+                risk: None,
+            }],
+            ..Default::default()
+        };
+        let mut cache = std::collections::HashMap::new();
+        let outcome = verify_base_cached(
+            home.path(),
+            &root,
+            Some(SandboxMode::None),
+            "job-artifacts",
+            &plan,
+            None,
+            &crate::config::BenchConfig::default(),
+            false,
+            &mut cache,
+        );
+        assert!(
+            matches!(outcome, VerifyOutcome::Passed { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            !root.join("out").exists(),
+            "base verification artifact must be cleaned from destination"
+        );
+        assert!(
+            tasks::git(
+                &root,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--",
+                    ".",
+                    ":(exclude).harness"
+                ]
+            )
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        );
     }
 }

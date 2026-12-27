@@ -1384,10 +1384,11 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 - **E2E operation check:** `scripts/uh-e2e-verify.sh` runs six isolated end-to-end suites against
   the built binary (`eval`, `project`, `workbench`, `dashboard`, `codemap`, `self`); CI runs it after the release build.
-- **Latest release:** [`v0.28.1`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.28.1)
-  — stabilization patch for the flaky lock test that caused Constructor `base_failing` on macOS,
-  plus orchestrator unit-test state isolation (tests never overwrite `~/.ultimate-harness/orchestrator.json`).
-  Includes all **v0.28.0 / Proof hygiene & Phase B** features: `Proof:`/`Not checked:` final-answer
+- **Latest release:** [`v0.28.2`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.28.2)
+  — **Constructor verification cleanup & Code Map test-command budget:** base verification removes
+  test-created artifacts (no more untracked `out/` blocking the next merge), overly long filtered
+  test commands fall back to the full suite (no `command exceeds 2000 chars` verify refusal), and
+  site-contract prose parsing is fixed. Includes all **v0.28.0 / Proof hygiene & Phase B** features: `Proof:`/`Not checked:` final-answer
   contract, weak-test verification gate, corrections log (`uh correct`/`uh corrections`), read-only
   Monday audit (`uh audit`), structured skills (`when/steps/never/proof`, `uh skill add/remove`,
   `save_skill` tool, built-in `redteam`), trust ladder (`uh ladder`), goal-restatement plan intake

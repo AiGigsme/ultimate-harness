@@ -1542,3 +1542,20 @@ Surfaces and wiring:
 - **Verification:** 12/12 repeated full `cargo test --lib` runs plus full 383-test suite green;
   offline eval 29/29 scenarios (166 checks); E2E 6/6; `docs/QUICK_TESTS.md` added with three
   copy-paste smoke checks.
+
+## 38. Constructor verification cleanup + Code Map filter budget (v0.28.2)
+
+- **Base verification artifacts** (`src/orchestrator.rs`): `verify_base_cached` snapshots tracked
+  changes and untracked files before `verify_dir_at` runs in the destination working tree, then
+  `clean_new_verification_artifacts` removes only newly created untracked files/dirs and restores
+  newly modified tracked files. Existing untracked files and `.harness` are preserved. Prevents
+  test-written outputs (e.g. `out/summer-nights-abc123.mp3`) from tripping the next `merge_task`
+  parent-clean gate.
+- **Code Map command budget:** `codemap_test_command_filter` rejects filtered test commands longer
+  than `bench::MAX_COMMAND_CHARS - 200` (1800 chars) and returns `None`, so Constructor falls back
+  to the full detected test command instead of failing with `command exceeds 2000 chars`.
+- **Site contract parser:** `promised_site_calls` skips prose prepositions (`for`/`using`/`with`)
+  after `uh site call` so natural-language task descriptions map to the real `(site, tool)` pair.
+- **Tests/verification:** cleanup/preservation unit test, base-verify artifact cleanup integration
+  test, filter budget test, prose parser assertion; full suite 386 tests (304 unit + 75 CLI + 1
+  integration + 6 property); release eval 29/29 166/166; E2E 6/6.

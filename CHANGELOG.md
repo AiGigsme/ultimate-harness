@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.28.2 — Constructor verification cleanup + Code Map test-command budget
+
+Fixes harness issues surfaced by the `ai-music-earner` Constructor run:
+
+- **Base verification no longer leaves test artifacts that block the next merge:**
+  `verify_base_cached` now snapshots tracked/untracked state before running destination tests and,
+  afterward, removes only newly created untracked files (including empty artifact dirs) and
+  restores newly modified tracked files. Pre-existing untracked files and `.harness` are preserved.
+  Fixes `merge failed ... parent working tree has uncommitted changes outside .harness:
+  ?? out/summer-nights-abc123.mp3`.
+- **Long Code Map affected-test commands fall back to the full suite:** `codemap_test_command_filter`
+  returns `None` when the filtered test command exceeds `bench::MAX_COMMAND_CHARS - 200` (the bench
+  runner rejects >2000 chars), instead of failing verification with
+  `item \`test\`: command exceeds 2000 chars`.
+- **Site-call contract prose parsing:** `promised_site_calls` skips prose words (`for`/`using`/`with`)
+  after `uh site call`, so “calls to uh site call for suno audio-create …” parses as
+  `(suno, audio-create)` instead of a bogus site `for` whose source scan always passed.
+- **Tests/docs:** new unit tests for cleanup isolation (preserve pre-existing files/.harness),
+  base-verify artifact cleanup, filter-command budget, and prose contract parsing; full suite
+  386 tests (304 unit + 75 CLI + 1 integration + 6 property); README/ARCHITECTURE/EVALS updated.
+  Full eval 29/29 scenarios / 166 checks; E2E 6/6.
+
 ## v0.28.1 — Stabilize flaky lock test + isolate orchestrator test state
 
 Fixes the test flake that caused Constructor `base_failing` (exit 101) after merging a task on
