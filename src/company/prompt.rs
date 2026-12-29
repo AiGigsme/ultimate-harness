@@ -103,6 +103,34 @@ pub fn build_run_prompt(
         if let Some(res) = &t.resolution {
             out.push(format!("\nCurrent resolution: {res}"));
         }
+        if let Some(reason) = &t.blocked_reason {
+            out.push(format!("\nBlocked: {reason}"));
+            if !t.blocked_by_task_ids.is_empty() {
+                let waits: Vec<String> = t
+                    .blocked_by_task_ids
+                    .iter()
+                    .map(|id| {
+                        state
+                            .task(id)
+                            .map(|b| format!("{} [{}]", b.identifier, b.status.as_str()))
+                            .unwrap_or_else(|| id.clone())
+                    })
+                    .collect();
+                out.push(format!("Waiting on: {}", waits.join(", ")));
+            }
+        }
+        if let Some(orig_id) = &t.review_of_task_id {
+            let orig_label = state
+                .task(orig_id)
+                .map(|o| format!("{} ({})", o.identifier, o.title))
+                .unwrap_or_else(|| orig_id.clone());
+            out.push(format!(
+                "\nThis is a review task for {orig_label}. To approve, mark this review task done with a resolution (the author task is completed). To send it back, call flywheel_request_task_changes with authorTaskId \"{orig_id}\" and clear instructions."
+            ));
+        }
+        if t.status == TaskStatus::InReview {
+            out.push("\nThis task is in review. Wait for the reviewer or a person; do not mark in_review via update_task.".to_string());
+        }
         out.push(String::new());
         let children: Vec<&Task> = state
             .tasks

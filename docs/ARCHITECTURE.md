@@ -1588,10 +1588,16 @@ Surfaces and wiring:
   `serve` dashboard).
 - Integration seam in `src/agent.rs`: `company: Option<AgentBinding>` adds claim-filtered company
   tools; `company_tools_only` removes workspace/shell/MCP tools for company agents.
-- Validation: 33 company unit tests + `tests/company.rs` (4 e2e tests with scripted local model
-  server and MCP stdio); full merged suite 428 tests (342 unit + 75 CLI + 4 company + 1 integration
-  + 6 property), release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone
-  Ollama `gpt-oss:20b` run completing a task via `flywheel_add_comment` + `flywheel_update_task`.
+- **M1a loop tools (unreleased):** `schedule_wake`, `block_task`, `request_review`,
+  `request_task_changes`, `hand_over`, `reassign_task`, `reply_to_request`, `read_progress` plus
+  loop-closing wakes in `finish_closed_task` (dependency cleared, parent `children_completed`,
+  review approval/changes, scheduled due wakes). Task gains blocked/review fields; inbox threads
+  carry message history; `read_progress` summarizes company state.
+- Validation: 41 company unit tests + `tests/company.rs` (6 e2e tests with scripted local model
+  server, review/changes/approval loop, scheduled-wake timing, MCP stdio); full suite 438 tests
+  (350 unit + 75 CLI + 6 company + 1 integration + 6 property), release eval 29/29 scenarios / 166
+  checks, E2E 6/6 on macOS, and a live standalone Ollama `gpt-oss:20b` run completing a task via
+  `flywheel_add_comment` + `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,
   E2E 6/6 with `sandbox-exec`, explicit sandbox/env/compaction/timeout/self-improve tests) and
   merged with M0 as merge commit `5d11575`; only `CHANGELOG.md` needed conflict resolution.

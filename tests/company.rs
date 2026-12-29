@@ -389,7 +389,7 @@ fn company_init_hire_task_local_run_and_mcp() {
     assert_eq!(msgs.len(), 4, "mcp output: {stdout}");
     assert_eq!(msgs[0]["result"]["serverInfo"]["name"], "uh-company");
     let tools = msgs[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 31);
+    assert_eq!(tools.len(), 39);
     assert!(tools.iter().any(|t| t["name"] == "flywheel_list_tasks"));
     assert_eq!(msgs[2]["result"]["isError"], false);
     // update_task without resolution is refused as tool text, not a protocol error.
@@ -536,4 +536,219 @@ fn company_tasks_documents_skills_inbox_smoke() {
     assert!(skills["items"].as_array().unwrap().len() >= 3);
     let skill = env.json(&["skill", "show", "memory-protocol", "--json"]);
     assert!(skill["body"].as_str().unwrap().contains("deliverable"));
+}
+
+#[test]
+fn company_review_changes_and_approval_loop_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Loop Co", "--key", "LOOP", "--json"]);
+    // Agents can be hired before the model server exists (hire does not call a model).
+    let placeholder = "http://127.0.0.1:1/v1";
+    let author = env.json(&[
+        "agent",
+        "hire",
+        "engineer",
+        "--name",
+        "Ada",
+        "--provider",
+        "ollama",
+        "--model",
+        "scripted-model",
+        "--base-url",
+        placeholder,
+        "--max-steps",
+        "6",
+        "--json",
+    ]);
+    let reviewer = env.json(&[
+        "agent",
+        "hire",
+        "qa",
+        "--name",
+        "Bob",
+        "--provider",
+        "ollama",
+        "--model",
+        "scripted-model",
+        "--base-url",
+        placeholder,
+        "--max-steps",
+        "6",
+        "--json",
+    ]);
+    let author_id = author["id"].as_str().unwrap().to_string();
+    let reviewer_id = reviewer["id"].as_str().unwrap().to_string();
+
+    let created = env.json(&[
+        "task",
+        "create",
+        "Draft note",
+        "--assignee",
+        "Ada",
+        "--json",
+    ]);
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+
+    let (base_url3, requests) = scripted_server(vec![
+        tool_call(
+            "r1",
+            "flywheel_request_review",
+            json!({"summary": "Ready for review", "reviewerAgentId": reviewer_id}),
+        ),
+        final_msg("Requested review."),
+        tool_call(
+            "r2",
+            "flywheel_request_task_changes",
+            json!({"authorTaskId": task_id, "instructions": "Add a date"}),
+        ),
+        final_msg("Requested changes."),
+        tool_call(
+            "r3",
+            "flywheel_add_comment",
+            json!({"body": "Added a date"}),
+        ),
+        tool_call(
+            "r4",
+            "flywheel_request_review",
+            json!({"summary": "Fixed", "reviewerAgentId": reviewer_id}),
+        ),
+        final_msg("Updated and re-submitted."),
+        tool_call(
+            "r5",
+            "flywheel_update_task",
+            json!({"status": "done", "resolution": "Approved after changes"}),
+        ),
+        final_msg("Approved."),
+    ]);
+    let state_path = env.company_home.join("state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    for a in st["agents"].as_array_mut().unwrap() {
+        a["harness"]["config"]["base_url"] = json!(base_url3);
+    }
+    fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+
+    let tick1 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick1["runs"].as_array().unwrap().len(), 1, "tick1: {tick1}");
+    assert_eq!(tick1["runs"][0]["status"], "completed", "tick1: {tick1}");
+    assert_eq!(tick1["runs"][0]["outcome"], "needs_followup");
+    assert_eq!(tick1["runs"][0]["agent_id"], author_id);
+    let task = env.json(&["task", "show", &task_id, "--json"]);
+    assert_eq!(task["status"], "in_review");
+
+    let st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let review_task_id = st["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["review_of_task_id"] == task_id)
+        .and_then(|t| t["id"].as_str())
+        .unwrap()
+        .to_string();
+
+    let tick2 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick2["runs"].as_array().unwrap().len(), 1, "tick2: {tick2}");
+    assert_eq!(tick2["runs"][0]["agent_id"], reviewer["id"]);
+    assert_eq!(tick2["runs"][0]["outcome"], "completed");
+    let task = env.json(&["task", "show", &task_id, "--json"]);
+    assert_eq!(task["status"], "in_progress");
+    assert!(
+        task["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["body"].as_str().unwrap_or("").contains("Add a date"))
+    );
+    let review_task = env.json(&["task", "show", &review_task_id, "--json"]);
+    assert_eq!(review_task["status"], "done");
+    assert_eq!(review_task["review_decision"], "changes_requested");
+
+    let tick3 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick3["runs"].as_array().unwrap().len(), 1, "tick3: {tick3}");
+    assert_eq!(tick3["runs"][0]["agent_id"], author_id);
+    assert_eq!(tick3["runs"][0]["outcome"], "needs_followup");
+    let review_task = env.json(&["task", "show", &review_task_id, "--json"]);
+    assert_eq!(review_task["status"], "todo");
+    assert!(review_task["review_decision"].is_null());
+
+    let tick4 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick4["runs"].as_array().unwrap().len(), 1, "tick4: {tick4}");
+    assert_eq!(tick4["runs"][0]["agent_id"], reviewer_id);
+    assert_eq!(tick4["runs"][0]["outcome"], "completed");
+    let task = env.json(&["task", "show", &task_id, "--json"]);
+    assert_eq!(task["status"], "done");
+    assert_eq!(task["resolution"], "Approved after changes");
+    let _ = requests;
+}
+
+#[test]
+fn company_schedule_wake_waits_for_due_time_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Wake Co", "--key", "WAKE", "--json"]);
+    let (base_url, requests) = scripted_server(vec![
+        tool_call(
+            "w1",
+            "flywheel_schedule_wake",
+            json!({"delaySec": 3600, "note": "check back"}),
+        ),
+        final_msg("Will check back later."),
+        tool_call(
+            "w2",
+            "flywheel_add_comment",
+            json!({"body": "Checked back"}),
+        ),
+        final_msg("Checked in."),
+    ]);
+    let _ = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Ada",
+        "--provider",
+        "ollama",
+        "--model",
+        "scripted-model",
+        "--base-url",
+        &base_url,
+        "--json",
+    ]);
+    env.json(&["task", "create", "Follow up", "--assignee", "Ada", "--json"]);
+
+    let tick1 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick1["runs"].as_array().unwrap().len(), 1, "tick1: {tick1}");
+    assert_eq!(tick1["runs"][0]["outcome"], "advanced");
+    let state_path = env.company_home.join("state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let scheduled = st["wakes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["reason"] == "scheduled")
+        .expect("scheduled wake")
+        .clone();
+    assert_eq!(scheduled["status"], "pending");
+    assert!(scheduled["not_before_ms"].as_u64().unwrap() > 0);
+
+    let tick2 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick2["processed_wakes"], 0, "tick2: {tick2}");
+    assert_eq!(tick2["runs"].as_array().unwrap().len(), 0);
+
+    for w in st["wakes"].as_array_mut().unwrap() {
+        if w["reason"] == "scheduled" {
+            w["not_before_ms"] = json!(0);
+        }
+    }
+    fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    let tick3 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick3["runs"].as_array().unwrap().len(), 1, "tick3: {tick3}");
+    assert_eq!(tick3["runs"][0]["outcome"], "advanced");
+    let task = env.json(&["task", "show", "WAKE-1", "--json"]);
+    assert!(
+        task["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["body"].as_str().unwrap_or("").contains("Checked back"))
+    );
+    let _ = requests;
 }

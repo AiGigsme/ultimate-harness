@@ -7,8 +7,8 @@ use crate::company::ids::{new_id, now_ms};
 use crate::company::mcp::run_mcp_stdio;
 use crate::company::model::{
     Actor, ActorKind, AgentStatus, BudgetPolicy, Comment, Heartbeat, InboxInteraction,
-    InteractionKind, InteractionStatus, Task, TaskStatus, TrustPreset, WorkProduct, WpHistoryEvent,
-    WpStatus,
+    InboxMessage, InteractionKind, InteractionStatus, Task, TaskStatus, TrustPreset, WorkProduct,
+    WpHistoryEvent, WpStatus,
 };
 use crate::company::store::CompanyStore;
 use crate::company::tools::{create_task_as, update_task_as};
@@ -134,7 +134,7 @@ fn help() -> i32 {
     println!(
         "USAGE: uh company [--home PATH | --company SLUG] <command> [options]\n\
 \n\
-Standalone Flywheel-style team orchestration for Ultimate Harness (M0). Company data lives in\n\
+Standalone Flywheel-style team orchestration for Ultimate Harness (M0 + M1a loop tools). Company data lives in\n\
 ~/.ultimate-harness/companies/<slug>/ (or --home). Global: --home PATH, --company SLUG, --json.\n\
 \n\
 Commands:\n\
@@ -1215,15 +1215,24 @@ fn cmd_inbox(store: &CompanyStore, args: &[String]) -> i32 {
                     InteractionStatus::Answered
                 };
                 {
-                    let item = &mut st.inbox[idx];
-                    item.status = new_status;
-                    item.answer = if text.is_empty() {
-                        Some(new_status.as_str().to_string())
+                    let answer_text = if text.is_empty() {
+                        new_status.as_str().to_string()
                     } else {
-                        Some(text.clone())
+                        text.clone()
                     };
+                    let now = utc_now_iso();
+                    let item = &mut st.inbox[idx];
+                    item.messages.push(InboxMessage {
+                        id: new_id("msg"),
+                        author: Actor::user("operator"),
+                        body: answer_text.clone(),
+                        created_at: now.clone(),
+                        created_ms: now_ms(),
+                    });
+                    item.status = new_status;
+                    item.answer = Some(answer_text);
                     item.answered_ms = Some(now_ms());
-                    item.updated_at = utc_now_iso();
+                    item.updated_at = now;
                 }
                 let agent_id = st.inbox[idx].agent_id.clone();
                 let task_id = st.inbox[idx].task_id.clone();

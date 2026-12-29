@@ -717,13 +717,34 @@ fn finalize_run(
             .iter()
             .filter(|a| a.run_id.as_deref() == Some(run_id) && a.kind == "document_written")
             .count();
+        let loop_effects = st
+            .activities
+            .iter()
+            .filter(|a| {
+                a.run_id.as_deref() == Some(run_id)
+                    && matches!(
+                        a.kind.as_str(),
+                        "blocked"
+                            | "wake_scheduled"
+                            | "review_requested"
+                            | "changes_requested"
+                            | "reassigned"
+                            | "handover"
+                            | "reply_sent"
+                            | "unblocked"
+                            | "dependency_cleared"
+                    )
+            })
+            .count();
         let outcome = if !res.ok {
             "failed".to_string()
         } else if task_status == Some(TaskStatus::Done) {
             "completed".to_string()
         } else if task_status == Some(TaskStatus::Blocked) {
             "blocked".to_string()
-        } else if comments + task_patches + child_tasks + documents > 0 {
+        } else if task_status == Some(TaskStatus::InReview) {
+            "needs_followup".to_string()
+        } else if comments + task_patches + child_tasks + documents + loop_effects > 0 {
             "advanced".to_string()
         } else {
             "no_progress".to_string()

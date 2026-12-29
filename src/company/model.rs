@@ -254,6 +254,10 @@ pub struct Task {
     pub work_product_id: Option<String>,
     pub stage_key: Option<String>,
     pub blocked_by_task_ids: Vec<String>,
+    pub blocked_reason: Option<String>,
+    pub review_of_task_id: Option<String>,
+    pub review_summary: Option<String>,
+    pub review_decision: Option<String>,
     pub resolution: Option<String>,
     pub checkout: Option<Checkout>,
     pub skill: Option<String>,
@@ -281,6 +285,10 @@ impl Default for Task {
             work_product_id: None,
             stage_key: None,
             blocked_by_task_ids: Vec::new(),
+            blocked_reason: None,
+            review_of_task_id: None,
+            review_summary: None,
+            review_decision: None,
             resolution: None,
             checkout: None,
             skill: None,
@@ -505,6 +513,16 @@ impl InteractionStatus {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct InboxMessage {
+    pub id: String,
+    pub author: Actor,
+    pub body: String,
+    pub created_at: String,
+    pub created_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InboxInteraction {
@@ -516,6 +534,7 @@ pub struct InboxInteraction {
     pub title: String,
     pub body: String,
     pub questions: Option<Value>,
+    pub messages: Vec<InboxMessage>,
     pub status: InteractionStatus,
     pub answer: Option<String>,
     pub created_at: String,
@@ -536,6 +555,7 @@ impl Default for InboxInteraction {
             title: String::new(),
             body: String::new(),
             questions: None,
+            messages: Vec::new(),
             status: InteractionStatus::Pending,
             answer: None,
             created_at: now.clone(),

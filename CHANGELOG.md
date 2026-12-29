@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased — M1a loop-complete tools
+
+Tier-1 loop tools from the Flywheel port plus the wake/transition machinery that lets agents keep
+work moving without a human initiating each run:
+
+- **Self-continuation & waiting:** `schedule_wake` (timed wake, optional `waitForTaskIds` with cycle
+  rejection; scheduler honors `not_before_ms` and replaces the pending scheduled wake for the
+  same agent+task), `block_task` (blocked status/reason, blockers, optional `needsPerson` inbox
+  question).
+- **Review/revision loop:** `request_review` (moves task to `in_review`, optionally creates/reopens
+  a review task assigned to a reviewer agent), `request_task_changes` (sends the author task back
+  to `in_progress`, comments the instructions, wakes the author, closes the review task as
+  `changes_requested`). Completing a review task approves the author task, records
+  `review_approved`, and wakes the author with `review_resolved`.
+- **Handoff/ownership:** `hand_over` (task attachment document plus optional new work-product
+  deliverable revision with base-revision/operation replay, file path reads confined to the task
+  workdir), `reassign_task` (claim-gated, moves assignee, clears checkout, wakes the new assignee;
+  refuses the bound task), `reply_to_request` (thread messages, follow-up resets to pending,
+  `answered`/`withdrawn` dispositions).
+- **Lead oversight:** `read_progress` (task/work-product counts by status, open/blocked tasks,
+  per-agent runs/cost, recent runs/activity, pending inbox and wakes, date filters).
+- **Loop-closing wakes:** dependency-clear on blocked tasks when blockers close (unblocks status and
+  wakes assignee `dependency_cleared`), `children_completed` wake for parent task assignee when the
+  last open child closes, review approval/changes wakes, and `schedule_wake` timer due promotion.
+  Outcomes now report `needs_followup` for in-review tasks and count loop actions (`blocked`,
+  `wake_scheduled`, `review_requested`, `changes_requested`, `reassigned`, `handover`, `reply_sent`,
+  `unblocked`, `dependency_cleared`) instead of treating them as `no_progress`.
+- **Data/CLI:** Task gains `blocked_reason`, `review_of_task_id`, `review_summary`, `review_decision`;
+  inbox interactions gain message history; `uh company inbox answer` appends the person's message;
+  `uh capabilities` reports company add-on `m1a`.
+- **Tests/docs:** 41 company unit tests + 6 company end-to-end tests (new: review→changes→approval
+  multi-run loop and scheduled-wake due test); full suite 438 tests (350 unit + 75 CLI + 6 company +
+  1 integration + 6 property); fmt/clippy clean. `docs/COMPANY.md`, README, ARCHITECTURE updated.
+
+
 ## v0.29.0 — `uh company` add-on (M0) + v0.28.3 safety fixes
 
 Standalone Flywheel-style team orchestration in Rust, plus the reviewed v0.28.3 task-retention,

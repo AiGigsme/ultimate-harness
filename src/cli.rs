@@ -2722,7 +2722,7 @@ fn cmd_capabilities(args: &[String]) -> i32 {
             }
         }
     }
-    let company_block = json!({"addon": "m0", "companies": company_items});
+    let company_block = json!({"addon": "m1a", "companies": company_items});
     let inv = json!({
         "workspace": root,
         "profile": profile.label(),
@@ -2825,7 +2825,7 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         ui::key_value(
             "company add-on",
             &format!(
-                "M0 · {} initialized company state(s) under {}",
+                "M1a · {} initialized company state(s) under {}",
                 company_items.len(),
                 companies_dir.display()
             ),

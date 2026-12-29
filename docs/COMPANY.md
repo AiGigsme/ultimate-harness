@@ -1,4 +1,4 @@
-# Company add-on (`uh company`) — M0
+# Company add-on (`uh company`) — M0 + M1a
 
 `uh company` is a standalone, Rust-native team orchestration layer for Ultimate Harness, ported
 semantically from [Hindsight Flywheel](https://github.com/hindsightai/flywheel) (MIT). It adds a
@@ -7,7 +7,10 @@ wake queue, admission gates, scheduler, claim-filtered company tools and a local
 
 M0 focuses on the core loop and the **standalone harness**: `uh_local` runs agents with UH's own
 provider seam and `AgentSession` loop (Ollama, Anthropic, OpenAI, xAI, OpenRouter, ...), so the
-company engine works without Claude Code or Codex subscriptions.
+company engine works without Claude Code or Codex subscriptions. M1a adds the 8 Tier-1 loop tools
+and their wake/transition machinery (`schedule_wake`, `block_task`, `request_review`,
+`request_task_changes`, `hand_over`, `reassign_task`, `reply_to_request`, `read_progress`) so
+agents can continue, wait, review, hand off and report without a human starting every run.
 
 ## Quick start (standalone, local model)
 
@@ -38,7 +41,7 @@ uh company serve --port 7790
 Every command supports `--home PATH` (or `--company SLUG` → `~/.ultimate-harness/companies/<slug>/`)
 and `--json`. Run `uh company help` for the full command list.
 
-## Architecture (M0)
+## Architecture (M0 + M1a)
 
 | Module | Responsibility |
 |---|---|
@@ -49,7 +52,7 @@ and `--json`. Run `uh company help` for the full command list.
 | `src/company/admission.rs` | pure `decide_admission` in Flywheel gate order: draining, WIP wait, agent status/lastError/harness, task closed/not-started/assignment/stage/checkout/running/blockers/children, timer actionable, daily caps (person wakes skip), budget, concurrency, no-progress cooldown |
 | `src/company/executor.rs` | scheduler tick (promote scheduled tasks, due timers, claim+admit pending wakes), `uh_local` run executor through `AgentSession` with `company_tools_only=true`, outcome/effects, cost ledger, continuation wakes (max 2), run event log |
 | `src/company/prompt.rs` | ordered prompt sections: title, wake, agent/claims, task (+subtasks/blockers), work product stage, rules, skills, tools, comments, documents, this-run instructions, open tasks |
-| `src/company/tools.rs` | 31 P0 `flywheel_*` tools, claims-filtered, JSON schemas, in-process dispatch, audit of every write (including refusals), task/work-product/document/inbox logic |
+| `src/company/tools.rs` | 39 `flywheel_*` tools (31 M0 P0 + 8 M1a loop tools), claims-filtered, JSON schemas, in-process dispatch, audit of every write (including refusals), task/work-product/document/inbox/loop logic |
 | `src/company/mcp.rs` | `uh company mcp --run <id>` stdio MCP server: per-run sha256 key validation, claim-filtered `tools/list`, `tools/call` errors as text (`isError`) |
 | `src/company/agents.rs` | hire/pause/resume/retire, role defaults, charters, heartbeat |
 | `src/company/cli.rs` | `uh company` CLI + read-only loopback `serve` dashboard/API |
@@ -71,7 +74,7 @@ Each run creates a per-run company API key (`uh_ak_...`), stores only its sha256
 plaintext in `runs/<id>/key` (0600). `mcp` validates `--key` / `UH_COMPANY_API_KEY` /
 `FLYWHEEL_API_KEY` against the hash. Writes are audited even when a claim or handler refuses them.
 
-## P0 tool catalog (31 tools, names `flywheel_<name>`)
+## Tool catalog (39 tools: M0 31 + M1a 8, names `flywheel_<name>`)
 
 Read: `me`, `inbox`, `list_agents`, `get_agent`, `list_tasks`, `get_task`, `get_task_context`,
 `list_comments`, `list_documents`, `get_document`, `list_work_products`, `get_work_product`,
@@ -108,12 +111,43 @@ Behavior implemented in M0:
   `low_trust_review` is empty and receives **no tools**. Tool lists and calls are claim-filtered;
   request_approval requires `governance:approvals:request`.
 
-## M0 verification (shipped in v0.29.0)
+### M1a loop tools (8)
+
+- `schedule_wake` — timed check wake (`delaySec` 1..604800, optional `waitForTaskIds` with cycle
+  rejection and task blocking). Scheduler holds it until `not_before_ms`; repeated scheduling for the
+  same agent+task updates the pending scheduled wake.
+- `block_task` — sets `blocked`, `blocked_reason`, and `blockedByTaskIds`; optional `needsPerson`
+  with `draft` creates an inbox question. Closing the last blocker clears the block, sets `todo`,
+  and wakes the assignee with `dependency_cleared`.
+- `request_review` — moves the task to `in_review` and stores the summary. With `reviewerAgentId`
+  creates (or reopens) a review task assigned to that agent (`review_of_task_id` + assigned wake);
+  otherwise wakes the parent task's agent if present.
+- `request_task_changes` — reviewer sends the author task back to `in_progress`, posts a comment
+  with the instructions, wakes the author (`reassigned`), and closes the review task as
+  `changes_requested`. Completing a review task approves the author task (`done`, resolution from
+  the review) and wakes the author with `review_resolved`.
+- `hand_over` — records a task/work-product attachment document and, for a work product, optionally
+  writes a new deliverable revision (base-revision check + operation replay). `path` reads a file
+  inside the task workdir only (relative paths, no `..`/absolute).
+- `reassign_task` — claim `delegation:tasks:assign`; moves an open task to another active agent with
+  reason, clears checkout, and wakes the new assignee. Refuses the task bound to the current run.
+- `reply_to_request` — appends an agent message to an inbox thread; follow-up resets it to `pending`
+  for a person to answer again, `disposition: answered|withdrawn` closes it.
+- `read_progress` — read-only company snapshot: task/work-product counts by status, open/blocked
+  tasks, per-agent run/cost stats, recent runs/activity, pending inbox and wakes, optional date
+  filters.
+
+Loop-closing behavior added with M1a: dependency-cleared wakes, `children_completed` wake for a
+parent task's assignee when the last open child closes, review approval/changes wakes, scheduled
+wake due promotion, inbox thread messages, and `needs_followup` outcomes for in-review tasks.
+
+## Verification (v0.29.0 M0 + unreleased M1a)
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --locked` — includes 33 new company unit tests + `tests/company.rs` (4 end-to-end
-  tests driving the real `uh` binary, a scripted local model HTTP server, and stdio MCP).
+- `cargo test --locked` — 438 tests on main after M1a: 350 unit (41 company), 75 CLI, 6 company
+  end-to-end (scripted local model HTTP server, MCP stdio, multi-run review→changes→approval loop,
+  scheduled-wake due timing), 1 integration, 6 property.
 - Live standalone smoke: `uh company` with `uh_local` + Ollama `gpt-oss:20b` created company
   `Local Co`, hired LocalBot, ran task `LOCAL-1` in one tick (~8.5s): `flywheel_add_comment`
   → `"hello from uh_local"`, `flywheel_update_task` done → resolution `"local run completed"`,
@@ -125,11 +159,15 @@ Behavior implemented in M0:
   `HARNESS_ENV_PASSTHROUGH` (v0.28.3) applies to child commands spawned by UH; company `uh_local`
   runs call company tools in-process.
 
-## Not in M0 (next milestones, see the port blueprint)
+## Not yet implemented (next milestones, see the port blueprint)
 
-- **M1:** `claude_local` / `codex_local` / `process` / `http` adapters (spawn CLI, stream-json/JSONL
-  parsing, resume/charter diff, usage/billing detection), P1 tools (plans, rules, threading,
-  attachments, hires/teams/functions), external MCP integration via real CLI.
+- **M1b:** `create_routine` + routine runner, `write_skill`/`edit_skill`, and the minimal
+  goal/measure/experiment loop (`read_north_star`, `declare_measure`, `record_reading`, `set_goal`,
+  `list_goals`, `start_experiment`, `list_experiments`, `decide_experiment` + review-day job).
+- **M1 external harnesses:** `claude_local` / `codex_local` / `process` / `http` adapters (spawn
+  CLI, stream-json/JSONL parsing, resume/charter diff, usage/billing detection), P1 remainder
+  (plans, rules, threading, attachments, hires/teams/functions), external MCP integration via real
+  CLI.
 - **M2:** memory bank (native retain/recall/reflect + optional Hindsight HTTP), lookbacks, feedback
   decisions, full skills catalog, routines/cron/public triggers, P2 tools.
 - **M3:** strategy loop (measures/facts/KPIs/north star/hypotheses/goals/experiments/team tests,

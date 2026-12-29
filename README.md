@@ -220,7 +220,7 @@ variables. If a project needs another one, such as `DATABASE_URL`, opt in from y
 | `uh learn [latest\|SESSION] [--json]` | Distill a session into `.harness/skills/learned-<id>.md` + a deduplicated memory fact (also automatic on finish with `auto_learn`) |
 | `uh campaign <task>... [--concurrency N] [--background] [--json]` | Run isolated worktree child agents concurrently (developer/`--yes`); parent merge gate via `uh tasks merge` |
 | `uh capabilities [--json]` | Inventory all wired tools, MCP surfaces, skills, hooks, plays, roles, profile, and sandbox policy |
-| `uh company <cmd>` | **Company add-on (M0):** standalone Flywheel-style team orchestration — `init`, `agent hire/list/pause`, `task create/list/show/update`, `work create/move`, `doc`, `inbox`, `skill`, `run wake/tick/list/show`, `budget`, `mcp --run`, `serve`. Default `uh_local` harness runs on UH providers (Ollama/hosted) with no Claude Code/Codex CLI needed; see [`docs/COMPANY.md`](docs/COMPANY.md) |
+| `uh company <cmd>` | **Company add-on (M0 + M1a loops):** standalone Flywheel-style team orchestration — `init`, `agent hire/list/pause`, `task create/list/show/update`, `work create/move`, `doc`, `inbox`, `skill`, `run wake/tick/list/show`, `budget`, `mcp --run`, `serve`. Default `uh_local` harness runs on UH providers (Ollama/hosted) with no Claude Code/Codex CLI needed; 39 claim-filtered `flywheel_*` tools include M1a loop tools (`schedule_wake`, `block_task`, `request_review`, `request_task_changes`, `hand_over`, `reassign_task`, `reply_to_request`, `read_progress`); see [`docs/COMPANY.md`](docs/COMPANY.md) |
 | `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — Overview, **Orchestrator**, **Constructor**, **Builds**, **Self-improve**, Workbench, **Sites**, **PC Mind Map**, **Sandbox**, Live Trace, Controls, Connections, Campaigns, Memory & Skills, Diagnostics. Reloading the tab reconnects |
 | `uh dashboard url` | Print the running dashboard's address (with its session token) again |
 | `uh site [list\|presets\|add\|login\|tools\|call\|access\|client-id\|logout\|remove]` | **Sites:** sign in once (OAuth 2.1 + PKCE, or a token) to hosted MCP servers — Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok or any MCP URL — then list and call their tools; `uh site call <site> <tool> '<json>'` is how programs UH builds use a site |
@@ -1417,8 +1417,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 342 unit + 75 end-to-end CLI + 4 company end-to-end + 1 integration + 6 property tests
-  (**428 total**); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
+- **Tests:** 350 unit + 75 end-to-end CLI + 6 company end-to-end + 1 integration + 6 property tests
+  (**438 total** on main after M1a; v0.29.0 shipped 428); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
   (`sandbox-exec`) and Linux; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.

@@ -7,9 +7,9 @@
 
 use crate::company::claims::holds_claims;
 use crate::company::model::{
-    Actor, ActorKind, Agent, CompanyState, DocRevision, Document, InboxInteraction,
-    InteractionKind, InteractionStatus, StageDef, Task, TaskStatus, WorkProduct, WorkProductType,
-    WpHistoryEvent, WpStatus,
+    Actor, ActorKind, Agent, AgentStatus, CompanyState, DocRevision, Document, InboxInteraction,
+    InboxMessage, InteractionKind, InteractionStatus, StageDef, Task, TaskStatus, WorkProduct,
+    WorkProductType, WpHistoryEvent, WpStatus,
 };
 use crate::company::store::CompanyStore;
 use crate::tools::{ToolDefinition, ToolResult};
@@ -47,6 +47,7 @@ const NO_CLAIMS: &[&str] = &[];
 const DISCOVERY_AGENTS: &[&str] = &["discovery:agents:read"];
 const DISCOVERY_TASKS: &[&str] = &["discovery:tasks:read"];
 const APPROVAL_REQUEST: &[&str] = &["governance:approvals:request"];
+const DELEGATION_ASSIGN: &[&str] = &["delegation:tasks:assign"];
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -267,6 +268,62 @@ pub fn specs() -> Vec<ToolSpec> {
             side_effect: "write",
             claims: APPROVAL_REQUEST,
         },
+        ToolSpec {
+            name: "schedule_wake",
+            title: "Schedule a wake",
+            description: "Schedule a timed check on this task (or yourself) after a delay; optionally wait for tasks first.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "block_task",
+            title: "Block task",
+            description: "Block a task on other tasks or on a person; the block clears and wakes the assignee when resumable.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "request_review",
+            title: "Request review",
+            description: "Move a task into review; optionally assign a reviewer agent a review task.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "request_task_changes",
+            title: "Request task changes",
+            description: "Send a reviewed task back to its author with instructions and wake the author.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "hand_over",
+            title: "Hand over a deliverable",
+            description: "Hand over text, a document or a workspace file to a task and/or work-product deliverable.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "reassign_task",
+            title: "Reassign task",
+            description: "Hand a task to another agent with a reason; wakes the new assignee.",
+            side_effect: "write",
+            claims: DELEGATION_ASSIGN,
+        },
+        ToolSpec {
+            name: "reply_to_request",
+            title: "Reply in the request conversation",
+            description: "Post a follow-up message in an inbox request thread, optionally closing it as answered or withdrawn.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "read_progress",
+            title: "Read progress",
+            description: "Read task, work-product, agent and run progress with recent activity for deciding what to do next.",
+            side_effect: "read",
+            claims: NO_CLAIMS,
+        },
     ]
 }
 
@@ -451,6 +508,89 @@ fn schema_for(short_name: &str) -> Value {
                 "draft": {"type": "object", "description": "Optional Flywheel-style {subject, body}"},
             }),
             &["title"],
+        ),
+        "schedule_wake" => obj(
+            json!({
+                "taskId": s("Task id (default: your bound task)"),
+                "delaySec": {"type": "integer", "minimum": 1, "maximum": 604800},
+                "note": s("Why come back / what to check"),
+                "waitForTaskIds": {"type": "array", "items": {"type": "string"}},
+            }),
+            &["delaySec"],
+        ),
+        "block_task" => obj(
+            json!({
+                "taskId": s("Task id (default: your bound task)"),
+                "reason": s("One sentence on what stops the work"),
+                "blockedByTaskIds": {"type": "array", "items": {"type": "string"}},
+                "needsPerson": b("True when work waits for a person answer"),
+                "draft": {"type": "object", "description": "Optional {subject, body} for needsPerson"},
+            }),
+            &["reason"],
+        ),
+        "request_review" => obj(
+            json!({
+                "taskId": s("Task id (default: your bound task)"),
+                "summary": s("What was done and what the reviewer should check"),
+                "reviewerAgentId": s("Optional agent to assign a review task"),
+                "note": s("Optional short note"),
+                "draft": {"type": "object", "description": "Optional Flywheel-style {subject, body}"},
+            }),
+            &[],
+        ),
+        "request_task_changes" => obj(
+            json!({
+                "authorTaskId": s("Task to send back to its author"),
+                "instructions": s("What must change"),
+                "reviewTaskId": s("Optional review task id (defaults to your open review task)"),
+            }),
+            &["authorTaskId", "instructions"],
+        ),
+        "hand_over" => obj(
+            json!({
+                "title": s("Deliverable title"),
+                "body": s("Text to hand over"),
+                "text": s("Optional replacement text for a deliverable revision"),
+                "documentId": s("Document id to hand over"),
+                "path": s("Workspace-relative file path to hand over"),
+                "workProductId": s("Work product (default: your task's work product)"),
+                "taskId": s("Task id (default: your bound task)"),
+                "deliverable": b("Write a new deliverable revision"),
+                "baseRevisionId": {"type": ["string", "null"]},
+                "operationId": s("Idempotency key"),
+                "note": s("What changed"),
+            }),
+            &["title"],
+        ),
+        "reassign_task" => obj(
+            json!({
+                "taskId": s("Task id"),
+                "assigneeAgentId": s("New assignee agent id or name"),
+                "reason": s("Why the task is being reassigned"),
+            }),
+            &["taskId", "assigneeAgentId", "reason"],
+        ),
+        "reply_to_request" => obj(
+            json!({
+                "threadId": s("Inbox request/interaction id"),
+                "body": s("Message to the person"),
+                "disposition": s("Optional: answered | withdrawn"),
+                "document": {"type": "object", "description": "Optional {title, body} reading material"},
+            }),
+            &["threadId"],
+        ),
+        "read_progress" => obj(
+            json!({
+                "businessFunctionId": s("Optional business function id"),
+                "from": s("Optional YYYY-MM-DD start"),
+                "to": s("Optional YYYY-MM-DD end"),
+                "metricKey": s("Optional metric key"),
+                "workProductId": s("Optional work product id"),
+                "choice": s("Optional choice field"),
+                "currency": s("Optional currency"),
+                "campaign": s("Optional campaign"),
+            }),
+            &[],
         ),
         _ => obj(json!({}), &[]),
     }
@@ -802,6 +942,10 @@ pub fn create_task_as(
         work_product_id: wp_id,
         stage_key,
         blocked_by_task_ids: blocked_by,
+        blocked_reason: None,
+        review_of_task_id: None,
+        review_summary: None,
+        review_decision: None,
         resolution: None,
         checkout: None,
         skill: None,
@@ -890,7 +1034,7 @@ pub fn update_task_as(
             return Err("Give resolution with done.".to_string());
         }
     }
-    let (wp_to_advance, stage_done) = {
+    {
         let task = state.task_mut(&tid).unwrap();
         if let Some(title) = opt_str(args, "title") {
             task.title = title.to_string();
@@ -908,6 +1052,9 @@ pub fn update_task_as(
                 .collect();
         }
         task.status = new_status;
+        if new_status != TaskStatus::Blocked {
+            task.blocked_reason = None;
+        }
         if let Some(res) = resolution_arg {
             task.resolution = Some(res);
         }
@@ -916,10 +1063,7 @@ pub fn update_task_as(
         }
         task.updated_at = utc_now_iso();
         task.updated_ms = crate::company::ids::now_ms();
-        let wp = task.work_product_id.clone();
-        let stage = task.stage_key.clone();
-        (wp, stage)
-    };
+    }
     if old_status != new_status {
         add_activity(
             state,
@@ -930,12 +1074,181 @@ pub fn update_task_as(
             json!({"before": old_status.as_str(), "after": new_status.as_str(), "runId": run_id}),
         );
     }
-    if new_status == TaskStatus::Done {
-        if let (Some(wp_id), Some(stage)) = (wp_to_advance, stage_done) {
-            advance_work_product_if_ready(state, &wp_id, &stage, actor, run_id)?;
-        }
+    if old_status.is_open() && matches!(new_status, TaskStatus::Done | TaskStatus::Cancelled) {
+        finish_closed_task(state, &tid, &actor, run_id)?;
     }
     Ok(state.task(&tid).unwrap().clone())
+}
+
+/// Loop-closing side effects when a task reaches done/cancelled:
+/// review approval, dependency clearing, parent children-completed wakes,
+/// and work-product stage advancement.
+fn finish_closed_task(
+    state: &mut CompanyState,
+    closed_id: &str,
+    actor: &Actor,
+    run_id: Option<&str>,
+) -> Result<(), String> {
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(closed_id.to_string());
+    let mut visited = std::collections::HashSet::new();
+    while let Some(id) = queue.pop_front() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let Some(task) = state.task(&id).cloned() else {
+            continue;
+        };
+        if task.status.is_open() {
+            continue;
+        }
+        if task.status == TaskStatus::Done {
+            if let (Some(wp_id), Some(stage)) = (&task.work_product_id, &task.stage_key) {
+                advance_work_product_if_ready(state, wp_id, stage, actor.clone(), run_id)?;
+            }
+        }
+        // Reviewer completed a review task -> approve the author task and wake the author.
+        if task.status == TaskStatus::Done
+            && task.review_decision.as_deref() != Some("changes_requested")
+        {
+            if let Some(orig_id) = task.review_of_task_id.clone() {
+                if let Some(orig) = state.task(&orig_id).cloned() {
+                    if orig.status.is_open() {
+                        let resolution = task
+                            .resolution
+                            .clone()
+                            .filter(|r| !r.trim().is_empty())
+                            .unwrap_or_else(|| "approved by review".to_string());
+                        if let Some(o) = state.task_mut(&orig_id) {
+                            o.status = TaskStatus::Done;
+                            o.resolution = Some(resolution.clone());
+                            o.updated_at = utc_now_iso();
+                            o.updated_ms = crate::company::ids::now_ms();
+                        }
+                        add_activity(
+                            state,
+                            Some(&orig_id),
+                            run_id,
+                            actor.clone(),
+                            "review_approved",
+                            json!({"reviewTaskId": id, "resolution": resolution}),
+                        );
+                        if let Some(Actor {
+                            kind: ActorKind::Agent,
+                            id: aid,
+                        }) = &orig.assignee
+                        {
+                            if state.agent(aid).is_some() {
+                                let _ = crate::company::wakes::enqueue_wake(
+                                    state,
+                                    aid,
+                                    Some(&orig_id),
+                                    "review_resolved",
+                                    Some(&id),
+                                );
+                            }
+                        }
+                        queue.push_back(orig_id);
+                    }
+                }
+            }
+        }
+        // Clear this closed task from other tasks' dependencies and wake when unblocked.
+        let dependent_ids: Vec<String> = state
+            .tasks
+            .iter()
+            .filter(|t| t.status.is_open() && t.blocked_by_task_ids.contains(&id))
+            .map(|t| t.id.clone())
+            .collect();
+        for dep_id in dependent_ids {
+            let (was_blocked, assignee, still_blocked) = {
+                let dep = state.task(&dep_id).cloned().unwrap();
+                let remaining: Vec<String> = dep
+                    .blocked_by_task_ids
+                    .iter()
+                    .filter(|b| b.as_str() != id.as_str())
+                    .cloned()
+                    .collect();
+                let open = remaining
+                    .iter()
+                    .any(|b| state.task(b).is_some_and(|t| t.status.is_open()));
+                (
+                    dep.status == TaskStatus::Blocked,
+                    dep.assignee.clone(),
+                    open,
+                )
+            };
+            if let Some(dep) = state.task_mut(&dep_id) {
+                dep.blocked_by_task_ids.retain(|b| b != &id);
+                if !still_blocked {
+                    dep.blocked_reason = None;
+                    if dep.status == TaskStatus::Blocked {
+                        dep.status = TaskStatus::Todo;
+                    }
+                    dep.updated_at = utc_now_iso();
+                    dep.updated_ms = crate::company::ids::now_ms();
+                }
+            }
+            if !still_blocked {
+                add_activity(
+                    state,
+                    Some(&dep_id),
+                    run_id,
+                    actor.clone(),
+                    if was_blocked {
+                        "unblocked"
+                    } else {
+                        "dependency_cleared"
+                    },
+                    json!({"clearedTaskId": id}),
+                );
+                if let Some(Actor {
+                    kind: ActorKind::Agent,
+                    id: aid,
+                }) = assignee
+                {
+                    if state.agent(&aid).is_some() {
+                        let _ = crate::company::wakes::enqueue_wake(
+                            state,
+                            &aid,
+                            Some(&dep_id),
+                            "dependency_cleared",
+                            Some(&id),
+                        );
+                    }
+                }
+            }
+        }
+        // Wake the parent task's assignee when the last open child closes.
+        if let Some(pid) = task.parent_task_id.clone() {
+            let parent_open = state.task(&pid).is_some_and(|p| p.status.is_open());
+            if parent_open {
+                let all_closed = state
+                    .tasks
+                    .iter()
+                    .filter(|t| t.parent_task_id.as_deref() == Some(pid.as_str()))
+                    .all(|t| !t.status.is_open());
+                if all_closed {
+                    if let Some(Actor {
+                        kind: ActorKind::Agent,
+                        id: aid,
+                    }) = state.task(&pid).and_then(|p| p.assignee.clone())
+                    {
+                        if state.agent(&aid).is_some() {
+                            let _ = crate::company::wakes::enqueue_wake(
+                                state,
+                                &aid,
+                                Some(&pid),
+                                "children_completed",
+                                Some(&pid),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn advance_work_product_if_ready(
@@ -1092,6 +1405,1026 @@ fn deliverable_doc<'a>(state: &'a CompanyState, wp_id: &str) -> Option<&'a Docum
         .documents
         .iter()
         .find(|d| d.owner_kind == "work_product" && d.owner_id == wp_id && d.key == "deliverable")
+}
+
+fn opt_task_id_from_args(
+    state: &CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = opt_str(args, "taskId") {
+        let t = state
+            .task(raw)
+            .ok_or_else(|| format!("task not found: {raw}"))?;
+        return Ok(Some(t.id.clone()));
+    }
+    Ok(binding
+        .task_id
+        .clone()
+        .filter(|id| state.task(id).is_some()))
+}
+
+fn new_inbox_message(author: Actor, body: &str) -> InboxMessage {
+    InboxMessage {
+        id: crate::company::ids::new_id("msg"),
+        author,
+        body: body.to_string(),
+        created_at: utc_now_iso(),
+        created_ms: crate::company::ids::now_ms(),
+    }
+}
+
+fn handle_schedule_wake(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let task_id = opt_task_id_from_args(state, binding, args)?;
+    let delay_sec = args
+        .get("delaySec")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "delaySec is required".to_string())?;
+    if delay_sec == 0 || delay_sec > 7 * 24 * 3600 {
+        return Err("delaySec must be between 1 and 604800".to_string());
+    }
+    let wait_ids: Vec<String> = args
+        .get("waitForTaskIds")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let note = opt_str(args, "note");
+    let wake = crate::company::wakes::schedule_timed_wake(
+        state,
+        &binding.agent_id,
+        task_id.as_deref(),
+        delay_sec,
+        note,
+        &wait_ids,
+    )?;
+    add_activity(
+        state,
+        task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "wake_scheduled",
+        json!({
+            "wakeId": wake.id,
+            "delaySec": delay_sec,
+            "notBeforeMs": wake.not_before_ms,
+            "waitForTaskIds": wait_ids,
+            "note": note,
+        }),
+    );
+    Ok(json!({
+        "wake": wake,
+        "taskId": task_id,
+        "delaySec": delay_sec,
+    }))
+}
+
+fn handle_block_task(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let task_id = arg_task_id(state, binding, args)?;
+    let reason = req_str(args, "reason")?.to_string();
+    let blocked_by: Vec<String> = args
+        .get("blockedByTaskIds")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(|raw| {
+                    state
+                        .task(raw)
+                        .map(|t| t.id.clone())
+                        .ok_or_else(|| format!("blocker task not found: {raw}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let needs_person = args
+        .get("needsPerson")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let task_snapshot = state
+        .task(&task_id)
+        .ok_or_else(|| format!("task not found: {task_id}"))?
+        .clone();
+    if matches!(
+        task_snapshot.status,
+        TaskStatus::Done | TaskStatus::Cancelled
+    ) {
+        return Err(format!("{} is already closed", task_snapshot.identifier));
+    }
+    {
+        let task = state.task_mut(&task_id).unwrap();
+        task.status = TaskStatus::Blocked;
+        task.blocked_reason = Some(reason.clone());
+        for b in &blocked_by {
+            if b != &task_id && !task.blocked_by_task_ids.contains(b) {
+                task.blocked_by_task_ids.push(b.clone());
+            }
+        }
+        task.updated_at = utc_now_iso();
+        task.updated_ms = crate::company::ids::now_ms();
+    }
+    add_activity(
+        state,
+        Some(&task_id),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "blocked",
+        json!({"reason": reason, "blockedByTaskIds": blocked_by, "needsPerson": needs_person}),
+    );
+    let mut interaction = None;
+    if needs_person {
+        let draft = args.get("draft");
+        let title = opt_str(args, "title")
+            .or_else(|| {
+                draft
+                    .and_then(|d| d.get("subject"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "Blocked: {} — {}",
+                    task_snapshot.identifier, task_snapshot.title
+                )
+            });
+        let body = draft
+            .and_then(|d| d.get("body"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| reason.clone());
+        let now = utc_now_iso();
+        let item = InboxInteraction {
+            id: crate::company::ids::new_id("int"),
+            kind: InteractionKind::Question,
+            agent_id: binding.agent_id.clone(),
+            task_id: Some(task_id.clone()),
+            run_id: Some(binding.run_id.clone()),
+            title,
+            body: body.clone(),
+            questions: None,
+            messages: vec![new_inbox_message(actor_of(binding), &body)],
+            status: InteractionStatus::Pending,
+            answer: None,
+            created_at: now.clone(),
+            updated_at: now,
+            created_ms: crate::company::ids::now_ms(),
+            answered_ms: None,
+        };
+        interaction = Some(item.clone());
+        state.inbox.push(item);
+    }
+    let task = state.task(&task_id).unwrap().clone();
+    let mut out = serde_json::to_value(&task).map_err(|e| e.to_string())?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "interaction".into(),
+            serde_json::to_value(interaction).unwrap_or(Value::Null),
+        );
+    }
+    Ok(out)
+}
+
+fn handle_request_review(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let task_id = arg_task_id(state, binding, args)?;
+    let draft = args.get("draft");
+    let summary = opt_str(args, "summary")
+        .or_else(|| draft.and_then(|d| d.get("body")).and_then(|v| v.as_str()))
+        .or_else(|| {
+            draft
+                .and_then(|d| d.get("subject"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("Review requested.")
+        .to_string();
+    let task_snapshot = state
+        .task(&task_id)
+        .ok_or_else(|| format!("task not found: {task_id}"))?
+        .clone();
+    if matches!(
+        task_snapshot.status,
+        TaskStatus::Done | TaskStatus::Cancelled
+    ) {
+        return Err(format!("{} is already closed", task_snapshot.identifier));
+    }
+    let reviewer = match opt_str(args, "reviewerAgentId") {
+        Some(raw) => Some(
+            state
+                .agent(raw)
+                .ok_or_else(|| format!("reviewer agent not found: {raw}"))?
+                .clone(),
+        ),
+        None => None,
+    };
+    {
+        let task = state.task_mut(&task_id).unwrap();
+        task.status = TaskStatus::InReview;
+        task.review_summary = Some(summary.clone());
+        task.updated_at = utc_now_iso();
+        task.updated_ms = crate::company::ids::now_ms();
+    }
+    add_activity(
+        state,
+        Some(&task_id),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "review_requested",
+        json!({"summary": summary, "reviewerAgentId": reviewer.as_ref().map(|a| &a.id)}),
+    );
+    let mut review_task: Option<Task> = None;
+    let mut wake = None;
+    if let Some(reviewer) = &reviewer {
+        let existing_idx = state.tasks.iter().position(|t| {
+            t.review_of_task_id.as_deref() == Some(task_id.as_str())
+                && t.assignee
+                    .as_ref()
+                    .is_some_and(|a| a.kind == ActorKind::Agent && a.id == reviewer.id)
+        });
+        if let Some(idx) = existing_idx {
+            let review_id = {
+                let rt = &mut state.tasks[idx];
+                rt.title = format!(
+                    "Review {}: {}",
+                    task_snapshot.identifier, task_snapshot.title
+                );
+                rt.description = summary.clone();
+                rt.status = TaskStatus::Todo;
+                rt.resolution = None;
+                rt.review_decision = None;
+                rt.checkout = None;
+                rt.updated_at = utc_now_iso();
+                rt.updated_ms = crate::company::ids::now_ms();
+                rt.id.clone()
+            };
+            let rt = state.task(&review_id).unwrap().clone();
+            add_activity(
+                state,
+                Some(&review_id),
+                Some(&binding.run_id),
+                actor_of(binding),
+                "review_task_reopened",
+                json!({"authorTaskId": task_id}),
+            );
+            wake = Some(crate::company::wakes::enqueue_wake(
+                state,
+                &reviewer.id,
+                Some(&review_id),
+                "reassigned",
+                Some(&crate::company::ids::new_id("rev")),
+            ));
+            review_task = Some(rt);
+        } else {
+            let (rt, w) = create_task_as(
+                state,
+                actor_of(binding),
+                Some(&binding.run_id),
+                &format!(
+                    "Review {}: {}",
+                    task_snapshot.identifier, task_snapshot.title
+                ),
+                &summary,
+                Some(Actor::agent(&reviewer.id)),
+                task_snapshot.parent_task_id.clone(),
+                0,
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            )?;
+            if let Some(t) = state.task_mut(&rt.id) {
+                t.review_of_task_id = Some(task_id.clone());
+                t.updated_at = utc_now_iso();
+                t.updated_ms = crate::company::ids::now_ms();
+            }
+            wake = w;
+            review_task = Some(state.task(&rt.id).unwrap().clone());
+        }
+    } else if let Some(parent_id) = task_snapshot.parent_task_id.clone() {
+        if let Some(Actor {
+            kind: ActorKind::Agent,
+            id: aid,
+        }) = state.task(&parent_id).and_then(|p| p.assignee.clone())
+        {
+            if aid != binding.agent_id && state.agent(&aid).is_some() {
+                wake = Some(crate::company::wakes::enqueue_wake(
+                    state,
+                    &aid,
+                    Some(&parent_id),
+                    "review_requested",
+                    Some(&task_id),
+                ));
+            }
+        }
+    }
+    let task = state.task(&task_id).unwrap().clone();
+    Ok(json!({
+        "task": task,
+        "reviewTask": review_task,
+        "wake": wake,
+        "reviewerAgentId": reviewer.map(|a| a.id),
+    }))
+}
+
+fn handle_request_task_changes(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let author_raw = req_str(args, "authorTaskId")?;
+    let author_id = state
+        .task(author_raw)
+        .ok_or_else(|| format!("task not found: {author_raw}"))?
+        .id
+        .clone();
+    let instructions = req_str(args, "instructions")?.to_string();
+    let author_snapshot = state.task(&author_id).unwrap().clone();
+    if matches!(
+        author_snapshot.status,
+        TaskStatus::Done | TaskStatus::Cancelled
+    ) {
+        return Err(format!(
+            "{} is closed; comment on it or reopen it first",
+            author_snapshot.identifier
+        ));
+    }
+    let review_id = if let Some(raw) = opt_str(args, "reviewTaskId") {
+        Some(
+            state
+                .task(raw)
+                .ok_or_else(|| format!("review task not found: {raw}"))?
+                .id
+                .clone(),
+        )
+    } else {
+        state
+            .tasks
+            .iter()
+            .find(|t| {
+                t.status.is_open()
+                    && t.review_of_task_id.as_deref() == Some(author_id.as_str())
+                    && t.assignee
+                        .as_ref()
+                        .is_some_and(|a| a.kind == ActorKind::Agent && a.id == binding.agent_id)
+            })
+            .map(|t| t.id.clone())
+    };
+    let mut review_task_val = Value::Null;
+    if let Some(rid) = &review_id {
+        let review_of = state.task(rid).and_then(|t| t.review_of_task_id.clone());
+        if review_of.as_deref() != Some(author_id.as_str()) {
+            return Err("reviewTaskId is not a review task of that author task".to_string());
+        }
+        if let Some(rt) = state.task_mut(rid) {
+            let before = rt.status;
+            rt.status = TaskStatus::Done;
+            rt.review_decision = Some("changes_requested".to_string());
+            rt.resolution = Some("changes requested".to_string());
+            rt.updated_at = utc_now_iso();
+            rt.updated_ms = crate::company::ids::now_ms();
+            let after = rt.status;
+            add_activity(
+                state,
+                Some(rid),
+                Some(&binding.run_id),
+                actor_of(binding),
+                "status_changed",
+                json!({"before": before.as_str(), "after": after.as_str(), "decision": "changes_requested"}),
+            );
+        }
+        review_task_val =
+            serde_json::to_value(state.task(rid).unwrap()).map_err(|e| e.to_string())?;
+    }
+    let author_assignee = author_snapshot
+        .assignee
+        .clone()
+        .filter(|a| a.kind == ActorKind::Agent && state.agent(&a.id).is_some());
+    {
+        let author = state.task_mut(&author_id).unwrap();
+        author.status = TaskStatus::InProgress;
+        author.resolution = None;
+        author.blocked_reason = None;
+        author.review_summary = None;
+        if let Some(a) = &author_assignee {
+            author.assignee = Some(a.clone());
+        }
+        author.updated_at = utc_now_iso();
+        author.updated_ms = crate::company::ids::now_ms();
+    }
+    let comment = crate::company::model::Comment {
+        id: crate::company::ids::new_id("cmt"),
+        task_id: author_id.clone(),
+        run_id: Some(binding.run_id.clone()),
+        author: actor_of(binding),
+        body: format!("Changes requested:\n{instructions}"),
+        created_at: utc_now_iso(),
+        created_ms: crate::company::ids::now_ms(),
+    };
+    state.comments.push(comment.clone());
+    add_activity(
+        state,
+        Some(&author_id),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "changes_requested",
+        json!({"instructions": instructions, "reviewTaskId": review_id, "commentId": comment.id}),
+    );
+    let wake = if let Some(Actor {
+        kind: ActorKind::Agent,
+        id: aid,
+    }) = &author_assignee
+    {
+        Some(crate::company::wakes::enqueue_wake(
+            state,
+            aid,
+            Some(&author_id),
+            "reassigned",
+            Some(&crate::company::ids::new_id("rev")),
+        ))
+    } else {
+        None
+    };
+    let author = state.task(&author_id).unwrap().clone();
+    Ok(json!({
+        "task": author,
+        "reviewTask": review_task_val,
+        "comment": comment,
+        "wake": wake,
+    }))
+}
+
+fn handle_hand_over(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let title = req_str(args, "title")?.to_string();
+    let task_id = match opt_str(args, "taskId") {
+        Some(raw) => Some(
+            state
+                .task(raw)
+                .ok_or_else(|| format!("task not found: {raw}"))?
+                .id
+                .clone(),
+        ),
+        None => binding
+            .task_id
+            .clone()
+            .filter(|id| state.task(id).is_some()),
+    };
+    let wp_id = match opt_str(args, "workProductId") {
+        Some(raw) => Some(
+            state
+                .work_product(raw)
+                .ok_or_else(|| format!("work product not found: {raw}"))?
+                .id
+                .clone(),
+        ),
+        None => task_id
+            .as_deref()
+            .and_then(|tid| state.task(tid))
+            .and_then(|t| t.work_product_id.clone()),
+    };
+    let body_arg = opt_str(args, "body");
+    let doc_id_arg = opt_str(args, "documentId");
+    let path_arg = opt_str(args, "path");
+    let text_arg = opt_str(args, "text");
+    let provided = [body_arg.is_some(), doc_id_arg.is_some(), path_arg.is_some()]
+        .iter()
+        .filter(|b| **b)
+        .count();
+    if provided > 1 {
+        return Err("Give exactly 1 of body, documentId or path".to_string());
+    }
+    let content = if let Some(doc_id) = doc_id_arg {
+        state
+            .document(doc_id)
+            .ok_or_else(|| format!("document not found: {doc_id}"))?
+            .body
+            .clone()
+    } else if let Some(rel) = path_arg {
+        let rel_path = std::path::Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err("path must be relative to your task working directory".to_string());
+        }
+        let work_key = task_id.clone().unwrap_or_else(|| binding.run_id.clone());
+        let full = CompanyStore::new(binding.home.clone())
+            .work_dir(&work_key)
+            .join(rel_path);
+        std::fs::read_to_string(&full)
+            .map_err(|e| format!("cannot read handed-over file {}: {e}", full.display()))?
+    } else if let Some(body) = body_arg {
+        body.to_string()
+    } else if let Some(text) = text_arg {
+        text.to_string()
+    } else {
+        return Err("Give one of body, documentId or path".to_string());
+    };
+    if content.chars().count() > 500_000 {
+        return Err("handed-over content exceeds 500000 characters".to_string());
+    }
+    let deliverable_flag = args.get("deliverable").and_then(|v| v.as_bool());
+    let note = opt_str(args, "note").unwrap_or("hand_over");
+    let operation_id = opt_str(args, "operationId").map(str::to_string);
+    let base_rev = args.get("baseRevisionId").and_then(|v| v.as_str());
+    // Always record an attachment document on the task (or work product/company).
+    let attach_owner_kind = if task_id.is_some() {
+        "task"
+    } else if wp_id.is_some() {
+        "work_product"
+    } else {
+        "company"
+    };
+    let attach_owner_id = task_id
+        .clone()
+        .or_else(|| wp_id.clone())
+        .unwrap_or_else(|| "company".to_string());
+    let attach_key = format!("handover-{}", crate::company::ids::new_id("h"));
+    let attach_doc = new_doc(
+        attach_owner_kind,
+        &attach_owner_id,
+        &attach_key,
+        &title,
+        if content.is_empty() { &title } else { &content },
+    );
+    let attach_doc_id = attach_doc.id.clone();
+    state.documents.push(attach_doc);
+    if let Some(tid) = &task_id {
+        if let Some(t) = state.task_mut(tid) {
+            if !t.document_ids.contains(&attach_doc_id) {
+                t.document_ids.push(attach_doc_id.clone());
+            }
+            t.updated_at = utc_now_iso();
+            t.updated_ms = crate::company::ids::now_ms();
+        }
+    }
+    // Optionally write a new deliverable revision.
+    let mut deliverable_val = Value::Null;
+    let wants_deliverable = wp_id.is_some()
+        && (deliverable_flag == Some(true)
+            || (deliverable_flag != Some(false)
+                && (body_arg.is_some() || doc_id_arg.is_some() || text_arg.is_some())));
+    if wants_deliverable {
+        let wp_id = wp_id.clone().unwrap();
+        let wp = state
+            .work_product(&wp_id)
+            .cloned()
+            .ok_or_else(|| format!("work product not found: {wp_id}"))?;
+        let deliverable_body = text_arg.unwrap_or(&content);
+        let idx = state.documents.iter().position(|d| {
+            d.owner_kind == "work_product" && d.owner_id == wp_id && d.key == "deliverable"
+        });
+        let mut replayed = false;
+        let doc_id;
+        if let Some(i) = idx {
+            if operation_id.is_some() && state.documents[i].last_operation_id == operation_id {
+                replayed = true;
+                doc_id = state.documents[i].id.clone();
+            } else {
+                let current_rev = state.documents[i].revision_id.clone();
+                if base_rev != Some(current_rev.as_str()) {
+                    return Err(
+                        "base revision changed or missing; read the deliverable first and pass baseRevisionId"
+                            .to_string(),
+                    );
+                }
+                let doc = &mut state.documents[i];
+                add_revision(doc, &title, deliverable_body, note);
+                doc.last_operation_id = operation_id.clone();
+                doc_id = doc.id.clone();
+            }
+        } else {
+            let mut doc = new_doc(
+                "work_product",
+                &wp_id,
+                "deliverable",
+                &title,
+                deliverable_body,
+            );
+            doc.last_operation_id = operation_id.clone();
+            doc_id = doc.id.clone();
+            state.documents.push(doc);
+        }
+        let (rev, rev_id, doc_rev, doc_title) = {
+            let d = state.document(&doc_id).unwrap();
+            (
+                d.revision,
+                d.revision_id.clone(),
+                d.revision,
+                d.title.clone(),
+            )
+        };
+        deliverable_val = json!({
+            "workProductId": wp_id,
+            "documentId": doc_id,
+            "revision": rev,
+            "revisionId": rev_id,
+            "title": doc_title,
+            "note": note,
+            "replayed": replayed,
+            "workProductTitle": wp.title,
+            "_revision": doc_rev,
+        });
+    }
+    if let Some(tid) = task_id.as_deref() {
+        add_activity(
+            state,
+            Some(tid),
+            Some(&binding.run_id),
+            actor_of(binding),
+            "handover",
+            json!({"title": title, "documentId": attach_doc_id, "workProductId": wp_id, "deliverable": !deliverable_val.is_null(), "note": note}),
+        );
+    }
+    Ok(json!({
+        "taskId": task_id,
+        "workProductId": wp_id,
+        "documentId": attach_doc_id,
+        "attachment": doc_summary(state.document(&attach_doc_id).unwrap()),
+        "deliverable": deliverable_val,
+        "note": note,
+    }))
+}
+
+fn handle_reassign_task(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let raw = req_str(args, "taskId")?;
+    let task = state
+        .task(raw)
+        .ok_or_else(|| format!("task not found: {raw}"))?
+        .clone();
+    if binding.task_id.as_deref() == Some(task.id.as_str()) {
+        return Err(
+            "Use create_task to give out part of your own task; reassign_task is for another task."
+                .to_string(),
+        );
+    }
+    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        return Err(format!("{} is already closed", task.identifier));
+    }
+    let target_raw = req_str(args, "assigneeAgentId")?;
+    let target = state
+        .agent(target_raw)
+        .ok_or_else(|| format!("agent not found: {target_raw}"))?
+        .clone();
+    if target.status != AgentStatus::Active {
+        return Err(format!(
+            "cannot reassign to {} because the agent is {}",
+            target.name,
+            target.status.as_str()
+        ));
+    }
+    let reason = req_str(args, "reason")?.to_string();
+    let old_assignee = task.assignee.clone();
+    {
+        let t = state.task_mut(&task.id).unwrap();
+        t.assignee = Some(Actor::agent(&target.id));
+        t.checkout = None;
+        if t.status == TaskStatus::InReview {
+            t.status = TaskStatus::Todo;
+        }
+        t.updated_at = utc_now_iso();
+        t.updated_ms = crate::company::ids::now_ms();
+    }
+    add_activity(
+        state,
+        Some(&task.id),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "reassigned",
+        json!({
+            "from": old_assignee,
+            "to": {"kind": "agent", "id": target.id, "name": target.name},
+            "reason": reason,
+        }),
+    );
+    let wake = crate::company::wakes::enqueue_wake(
+        state,
+        &target.id,
+        Some(&task.id),
+        "reassigned",
+        Some(&crate::company::ids::new_id("reas")),
+    );
+    let updated = state.task(&task.id).unwrap().clone();
+    Ok(json!({
+        "task": updated,
+        "wake": wake,
+        "previousAssignee": old_assignee,
+        "newAssignee": target.id,
+    }))
+}
+
+fn handle_reply_to_request(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let thread_id = req_str(args, "threadId")?;
+    let disposition = opt_str(args, "disposition");
+    if let Some(d) = disposition {
+        if d != "answered" && d != "withdrawn" {
+            return Err("disposition must be answered or withdrawn".to_string());
+        }
+    }
+    let mut body = opt_str(args, "body")
+        .or_else(|| opt_str(args, "message"))
+        .unwrap_or("")
+        .to_string();
+    if let Some(doc) = args.get("document").filter(|v| v.is_object()) {
+        let dtitle = doc.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let dbody = doc.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        if !dbody.trim().is_empty() {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            if !dtitle.trim().is_empty() {
+                body.push_str(dtitle.trim());
+                body.push_str("\n\n");
+            }
+            body.push_str(dbody);
+        }
+    }
+    if body.trim().is_empty() {
+        return Err("body is required".to_string());
+    }
+    let idx = state
+        .inbox
+        .iter()
+        .position(|i| i.id == thread_id)
+        .ok_or_else(|| format!("request thread not found: {thread_id}"))?;
+    if state.inbox[idx].agent_id != binding.agent_id {
+        return Err("this request thread belongs to another agent".to_string());
+    }
+    let now = utc_now_iso();
+    let msg = new_inbox_message(actor_of(binding), &body);
+    let new_status = match disposition {
+        Some("answered") => InteractionStatus::Answered,
+        Some("withdrawn") => InteractionStatus::Withdrawn,
+        _ => InteractionStatus::Pending,
+    };
+    {
+        let item = &mut state.inbox[idx];
+        item.messages.push(msg.clone());
+        item.status = new_status;
+        if matches!(
+            new_status,
+            InteractionStatus::Answered | InteractionStatus::Withdrawn
+        ) {
+            item.answer = Some(body.clone());
+            item.answered_ms = Some(crate::company::ids::now_ms());
+        }
+        item.updated_at = now;
+    }
+    let item = state.inbox[idx].clone();
+    if let Some(tid) = item.task_id.clone() {
+        add_activity(
+            state,
+            Some(&tid),
+            Some(&binding.run_id),
+            actor_of(binding),
+            "reply_sent",
+            json!({"threadId": item.id, "disposition": disposition}),
+        );
+    }
+    Ok(json!({"request": item, "message": msg}))
+}
+
+fn handle_read_progress(state: &CompanyState, args: &Value) -> Result<Value, String> {
+    let from = opt_str(args, "from");
+    let to = opt_str(args, "to");
+    let in_range = |iso: &str| -> bool {
+        let day = iso.get(..10).unwrap_or(iso);
+        from.is_none_or(|f| day >= f) && to.is_none_or(|t| day <= t)
+    };
+    let mut by_status = serde_json::Map::new();
+    for t in &state.tasks {
+        let entry = by_status
+            .entry(t.status.as_str().to_string())
+            .or_insert_with(|| json!(0));
+        if let Some(n) = entry.as_u64() {
+            *entry = json!(n + 1);
+        }
+    }
+    let open_tasks: Vec<Value> = state
+        .tasks
+        .iter()
+        .filter(|t| t.status.is_open())
+        .take(100)
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "identifier": t.identifier,
+                "title": t.title,
+                "status": t.status.as_str(),
+                "assignee": t.assignee,
+                "parentTaskId": t.parent_task_id,
+                "blockedReason": t.blocked_reason,
+                "blockedBy": t.blocked_by_task_ids,
+                "reviewOfTaskId": t.review_of_task_id,
+                "workProductId": t.work_product_id,
+                "updatedAt": t.updated_at,
+            })
+        })
+        .collect();
+    let blocked: Vec<Value> = state
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Blocked)
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "identifier": t.identifier,
+                "title": t.title,
+                "assignee": t.assignee,
+                "blockedReason": t.blocked_reason,
+                "blockedBy": t.blocked_by_task_ids,
+                "blockedByOpen": t.blocked_by_task_ids.iter().filter_map(|b| state.task(b)).filter(|b| b.status.is_open()).map(|b| b.identifier.clone()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut wp_by_status = serde_json::Map::new();
+    for w in &state.work_products {
+        let entry = wp_by_status
+            .entry(w.status.as_str().to_string())
+            .or_insert_with(|| json!(0));
+        if let Some(n) = entry.as_u64() {
+            *entry = json!(n + 1);
+        }
+    }
+    let agents: Vec<Value> = state
+        .agents
+        .iter()
+        .map(|a| {
+            let runs: Vec<&crate::company::model::Run> = state
+                .runs
+                .iter()
+                .filter(|r| r.agent_id == a.id && in_range(&r.created_at))
+                .collect();
+            let cost: f64 = state
+                .cost_events
+                .iter()
+                .filter(|e| {
+                    e.agent_id.as_deref() == Some(a.id.as_str()) && in_range(&e.occurred_at)
+                })
+                .map(|e| e.cost_cents)
+                .sum();
+            json!({
+                "id": a.id,
+                "name": a.name,
+                "role": a.role,
+                "status": a.status.as_str(),
+                "openTasks": state.tasks.iter().filter(|t| t.status.is_actionable() && t.assignee.as_ref().is_some_and(|x| x.kind == ActorKind::Agent && x.id == a.id)).count(),
+                "runs": runs.len(),
+                "completedRuns": runs.iter().filter(|r| r.status == crate::company::model::RunStatus::Completed).count(),
+                "failedRuns": runs.iter().filter(|r| r.status == crate::company::model::RunStatus::Failed).count(),
+                "noProgressRuns": runs.iter().filter(|r| r.outcome.as_deref() == Some("no_progress")).count(),
+                "costCents": cost,
+                "lastActiveMs": runs.iter().filter_map(|r| r.finished_ms.or(r.started_ms)).max(),
+            })
+        })
+        .collect();
+    let mut runs_sorted: Vec<&crate::company::model::Run> = state
+        .runs
+        .iter()
+        .filter(|r| in_range(&r.created_at))
+        .collect();
+    runs_sorted.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
+    let recent_runs: Vec<Value> = runs_sorted
+        .into_iter()
+        .take(20)
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "agentId": r.agent_id,
+                "taskId": r.task_id,
+                "status": r.status.as_str(),
+                "outcome": r.outcome,
+                "wakeReason": r.wake_reason,
+                "costCents": r.cost_cents,
+                "startedAt": r.started_at,
+                "finishedAt": r.finished_at,
+                "summary": r.summary.as_deref().map(|s| crate::util::truncate_chars(s, 200)),
+            })
+        })
+        .collect();
+    let mut acts: Vec<&crate::company::model::Activity> = state
+        .activities
+        .iter()
+        .filter(|a| in_range(&a.created_at))
+        .collect();
+    acts.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+    let recent_activity: Vec<Value> = acts
+        .into_iter()
+        .take(30)
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "taskId": a.task_id,
+                "runId": a.run_id,
+                "actor": a.actor,
+                "kind": a.kind,
+                "createdAt": a.created_at,
+                "data": a.data,
+            })
+        })
+        .collect();
+    let pending_inbox: Vec<Value> = state
+        .inbox
+        .iter()
+        .filter(|i| i.status == InteractionStatus::Pending)
+        .map(|i| {
+            json!({
+                "id": i.id,
+                "kind": match i.kind { InteractionKind::Question => "question", InteractionKind::Approval => "approval" },
+                "agentId": i.agent_id,
+                "taskId": i.task_id,
+                "title": i.title,
+                "createdAt": i.created_at,
+            })
+        })
+        .collect();
+    let now_ms = crate::company::ids::now_ms();
+    let pending_wakes = state
+        .wakes
+        .iter()
+        .filter(|w| w.status == crate::company::model::WakeStatus::Pending)
+        .count();
+    let scheduled_wakes = state
+        .wakes
+        .iter()
+        .filter(|w| {
+            w.status == crate::company::model::WakeStatus::Pending
+                && w.not_before_ms.is_some_and(|t| t > now_ms)
+        })
+        .count();
+    let work_products: Vec<Value> = state
+        .work_products
+        .iter()
+        .filter(|w| w.status == WpStatus::Open)
+        .take(50)
+        .map(|w| {
+            let (done, total, open) = wp_tasks(state, &w.id, None);
+            json!({
+                "id": w.id,
+                "title": w.title,
+                "stageKey": w.stage_key,
+                "status": w.status.as_str(),
+                "tasks": {"done": done, "total": total, "open": open},
+                "updatedAt": w.updated_at,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "generatedAt": utc_now_iso(),
+        "businessFunctionId": opt_str(args, "businessFunctionId"),
+        "from": from,
+        "to": to,
+        "company": {"name": state.company.name, "taskKey": state.company.task_key},
+        "tasks": {
+            "total": state.tasks.len(),
+            "open": state.tasks.iter().filter(|t| t.status.is_open()).count(),
+            "byStatus": by_status,
+            "openItems": open_tasks,
+            "blocked": blocked,
+        },
+        "workProducts": {
+            "total": state.work_products.len(),
+            "byStatus": wp_by_status,
+            "openItems": work_products,
+        },
+        "agents": agents,
+        "recentRuns": recent_runs,
+        "recentActivity": recent_activity,
+        "inbox": {"pending": pending_inbox.len(), "items": pending_inbox},
+        "wakes": {"pending": pending_wakes, "scheduled": scheduled_wakes},
+        "metrics": {},
+    }))
 }
 
 pub fn dispatch(
@@ -2092,6 +3425,11 @@ pub fn dispatch(
                 title: title.to_string(),
                 body: body.to_string(),
                 questions: args.get("questions").cloned(),
+                messages: if body.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![new_inbox_message(actor_of(binding), body)]
+                },
                 status: InteractionStatus::Pending,
                 answer: None,
                 created_at: now.clone(),
@@ -2103,6 +3441,14 @@ pub fn dispatch(
             state.inbox.push(item);
             Ok(out)
         }
+        "schedule_wake" => handle_schedule_wake(state, binding, args),
+        "block_task" => handle_block_task(state, binding, args),
+        "request_review" => handle_request_review(state, binding, args),
+        "request_task_changes" => handle_request_task_changes(state, binding, args),
+        "hand_over" => handle_hand_over(state, binding, args),
+        "reassign_task" => handle_reassign_task(state, binding, args),
+        "reply_to_request" => handle_reply_to_request(state, binding, args),
+        "read_progress" => handle_read_progress(state, args),
         other => Err(format!("tool `{other}` is not implemented in M0")),
     }
 }
@@ -2198,7 +3544,8 @@ pub fn write_json_file(path: &std::path::Path, value: &Value) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::company::model::{Agent, CompanyState};
+    use crate::company::ids::now_ms;
+    use crate::company::model::{Agent, CompanyState, WakeStatus};
     use crate::company::store::CompanyStore;
 
     fn setup() -> (tempfile::TempDir, CompanyStore, AgentBinding) {
@@ -2216,6 +3563,7 @@ mod tests {
                     id: "run_1".into(),
                     agent_id: "agt_1".into(),
                     task_id: Some("tsk_1".into()),
+                    status: crate::company::model::RunStatus::Completed,
                     ..Default::default()
                 };
                 let task = Task {
@@ -2254,7 +3602,7 @@ mod tests {
     fn p0_tool_list_is_claim_filtered() {
         let (_dir, _store, mut binding) = setup();
         let all = tool_definitions(&binding);
-        assert_eq!(all.len(), 31);
+        assert_eq!(all.len(), 39);
         binding.claims = crate::company::claims::preset_claims(
             crate::company::model::TrustPreset::LowTrustReview,
         );
@@ -2437,5 +3785,418 @@ mod tests {
     fn state_clone_compiles() {
         let st = CompanyState::default();
         let _ = st.clone();
+    }
+
+    fn add_agent(store: &CompanyStore, id: &str, name: &str) {
+        store
+            .with_state(|st| {
+                st.agents.push(Agent {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    claims: crate::company::claims::standard_claims(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn schedule_wake_updates_due_and_rejects_cycles() {
+        let (_dir, store, binding) = setup();
+        call(
+            &binding,
+            "create_task",
+            json!({"title": "Other", "parentTaskId": null}),
+        );
+        let other_id = store
+            .load()
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|t| t.title == "Other")
+            .unwrap()
+            .id
+            .clone();
+        let w1 = call(
+            &binding,
+            "schedule_wake",
+            json!({"delaySec": 60, "note": "check"}),
+        );
+        let wake_id = w1["wake"]["id"].as_str().unwrap().to_string();
+        let due1 = w1["wake"]["not_before_ms"].as_u64().unwrap();
+        assert!(due1 > now_ms());
+        assert_eq!(w1["wake"]["status"], "pending");
+        let w2 = call(&binding, "schedule_wake", json!({"delaySec": 120}));
+        assert_eq!(w2["wake"]["id"], wake_id);
+        assert!(w2["wake"]["not_before_ms"].as_u64().unwrap() > due1);
+        let with_wait = call(
+            &binding,
+            "schedule_wake",
+            json!({"delaySec": 30, "waitForTaskIds": [other_id]}),
+        );
+        assert_eq!(with_wait["wake"]["reason"], "scheduled");
+        let st = store.load().unwrap();
+        assert!(
+            st.task("tsk_1")
+                .unwrap()
+                .blocked_by_task_ids
+                .contains(&other_id)
+        );
+        let cycle = execute_tool_for_binding(
+            &binding,
+            "flywheel_schedule_wake",
+            &json!({"taskId": other_id, "delaySec": 30, "waitForTaskIds": ["tsk_1"]}),
+        );
+        assert!(cycle.is_error);
+        assert!(cycle.content.contains("circular wait"));
+        let zero =
+            execute_tool_for_binding(&binding, "flywheel_schedule_wake", &json!({"delaySec": 0}));
+        assert!(zero.is_error);
+    }
+
+    #[test]
+    fn block_task_and_dependency_clear_wake() {
+        let (_dir, store, binding) = setup();
+        let blocker = call(
+            &binding,
+            "create_task",
+            json!({"title": "Blocker", "parentTaskId": null}),
+        );
+        let blocker_id = blocker["id"].as_str().unwrap().to_string();
+        let blocked = call(
+            &binding,
+            "block_task",
+            json!({
+                "reason": "waiting on blocker",
+                "blockedByTaskIds": [blocker_id],
+            }),
+        );
+        assert_eq!(blocked["status"], "blocked");
+        assert_eq!(blocked["blocked_reason"], "waiting on blocker");
+        let b2 = AgentBinding {
+            task_id: Some(blocker_id.clone()),
+            ..binding.clone()
+        };
+        let done = call(
+            &b2,
+            "update_task",
+            json!({"status": "done", "resolution": "blocker done"}),
+        );
+        assert_eq!(done["status"], "done");
+        let st = store.load().unwrap();
+        let t = st.task("tsk_1").unwrap();
+        assert_eq!(t.status, TaskStatus::Todo);
+        assert!(t.blocked_by_task_ids.is_empty());
+        assert!(t.blocked_reason.is_none());
+        assert!(
+            st.wakes.iter().any(|w| w.reason == "dependency_cleared"
+                && w.task_id.as_deref() == Some("tsk_1")
+                && w.status == WakeStatus::Pending),
+            "wakes: {:?}",
+            st.wakes
+        );
+    }
+
+    #[test]
+    fn block_task_needs_person_creates_inbox_and_reply_loop() {
+        let (_dir, store, binding) = setup();
+        let blocked = call(
+            &binding,
+            "block_task",
+            json!({
+                "reason": "need a choice",
+                "needsPerson": true,
+                "draft": {"subject": "Pick a color", "body": "Red or blue?"},
+            }),
+        );
+        assert_eq!(blocked["status"], "blocked");
+        let interaction = &blocked["interaction"];
+        assert_eq!(interaction["status"], "pending");
+        assert_eq!(interaction["title"], "Pick a color");
+        let thread_id = interaction["id"].as_str().unwrap().to_string();
+        let reply = call(
+            &binding,
+            "reply_to_request",
+            json!({"threadId": thread_id, "body": "Any preference?"}),
+        );
+        assert_eq!(reply["request"]["status"], "pending");
+        assert_eq!(reply["request"]["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(reply["request"]["messages"][1]["author"]["kind"], "agent");
+        let answered = call(
+            &binding,
+            "reply_to_request",
+            json!({"threadId": thread_id, "body": "Blue works", "disposition": "answered"}),
+        );
+        assert_eq!(answered["request"]["status"], "answered");
+        let withdrawn = call(
+            &binding,
+            "reply_to_request",
+            json!({"threadId": thread_id, "body": "No longer needed", "disposition": "withdrawn"}),
+        );
+        assert_eq!(withdrawn["request"]["status"], "withdrawn");
+        let st = store.load().unwrap();
+        assert_eq!(st.inbox.len(), 1);
+    }
+
+    #[test]
+    fn request_review_changes_and_approval_loop() {
+        let (_dir, store, binding) = setup();
+        add_agent(&store, "agt_2", "Reviewer");
+        let requested = call(
+            &binding,
+            "request_review",
+            json!({"summary": "Please check the draft", "reviewerAgentId": "agt_2"}),
+        );
+        assert_eq!(requested["task"]["status"], "in_review");
+        let review_task = &requested["reviewTask"];
+        let review_id = review_task["id"].as_str().unwrap().to_string();
+        assert_eq!(review_task["assignee"]["id"], "agt_2");
+        assert_eq!(review_task["review_of_task_id"], "tsk_1");
+        let reviewer = AgentBinding {
+            home: binding.home.clone(),
+            run_id: "run_2".into(),
+            agent_id: "agt_2".into(),
+            task_id: Some(review_id.clone()),
+            claims: crate::company::claims::standard_claims(),
+        };
+        let changes = call(
+            &reviewer,
+            "request_task_changes",
+            json!({"authorTaskId": "tsk_1", "instructions": "Fix the typo"}),
+        );
+        assert_eq!(changes["task"]["status"], "in_progress");
+        assert_eq!(changes["reviewTask"]["status"], "done");
+        assert_eq!(
+            changes["reviewTask"]["review_decision"],
+            "changes_requested"
+        );
+        assert!(
+            changes["comment"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Fix the typo")
+        );
+        let st = store.load().unwrap();
+        assert!(st.wakes.iter().any(|w| w.reason == "reassigned"
+            && w.agent_id == "agt_1"
+            && w.task_id.as_deref() == Some("tsk_1")));
+        // Simulate the author consuming that wake before the reviewer approves.
+        store
+            .with_state(|st| {
+                for w in &mut st.wakes {
+                    if w.agent_id == "agt_1" && w.status == WakeStatus::Pending {
+                        w.status = WakeStatus::Done;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Author re-requests review; existing review task is reopened and reviewer woken.
+        let again = call(
+            &binding,
+            "request_review",
+            json!({"summary": "Fixed the typo", "reviewerAgentId": "agt_2"}),
+        );
+        assert_eq!(again["reviewTask"]["id"], review_id);
+        assert_eq!(again["reviewTask"]["status"], "todo");
+        // Reviewer approves by completing the review task.
+        let approved = call(
+            &reviewer,
+            "update_task",
+            json!({"status": "done", "resolution": "looks good"}),
+        );
+        assert_eq!(approved["status"], "done");
+        let st = store.load().unwrap();
+        let orig = st.task("tsk_1").unwrap();
+        assert_eq!(orig.status, TaskStatus::Done);
+        assert_eq!(orig.resolution.as_deref(), Some("looks good"));
+        assert!(st.wakes.iter().any(|w| w.reason == "review_resolved"
+            && w.agent_id == "agt_1"
+            && w.task_id.as_deref() == Some("tsk_1")));
+    }
+
+    #[test]
+    fn reassign_task_moves_assignee_and_wakes() {
+        let (_dir, store, binding) = setup();
+        add_agent(&store, "agt_2", "Bob");
+        let other = call(
+            &binding,
+            "create_task",
+            json!({"title": "Hand off", "parentTaskId": null}),
+        );
+        let other_id = other["id"].as_str().unwrap().to_string();
+        // Reassigning the bound task is refused.
+        let own = execute_tool_for_binding(
+            &binding,
+            "flywheel_reassign_task",
+            &json!({"taskId": "tsk_1", "assigneeAgentId": "agt_2", "reason": "x"}),
+        );
+        assert!(own.is_error);
+        let reassigned = call(
+            &binding,
+            "reassign_task",
+            json!({"taskId": other_id, "assigneeAgentId": "agt_2", "reason": "better fit"}),
+        );
+        assert_eq!(reassigned["task"]["assignee"]["id"], "agt_2");
+        assert_eq!(reassigned["wake"]["status"], "pending");
+        let st = store.load().unwrap();
+        assert!(st.wakes.iter().any(|w| w.reason == "reassigned"
+            && w.agent_id == "agt_2"
+            && w.task_id.as_deref() == Some(other_id.as_str())));
+    }
+
+    #[test]
+    fn hand_over_attachment_deliverable_and_path() {
+        let (_dir, store, binding) = setup();
+        let wp = call(&binding, "create_work_product", json!({"title": "Report"}));
+        let wp_id = wp["id"].as_str().unwrap().to_string();
+        let b2 = AgentBinding {
+            task_id: None,
+            ..binding.clone()
+        };
+        let first = call(
+            &b2,
+            "hand_over",
+            json!({
+                "title": "Report",
+                "body": "v1 body",
+                "workProductId": wp_id,
+                "deliverable": true,
+                "operationId": "ho-1",
+                "baseRevisionId": null,
+                "note": "first handover"
+            }),
+        );
+        let rev1 = first["deliverable"]["revisionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(first["deliverable"]["revision"], 1);
+        let replay = call(
+            &b2,
+            "hand_over",
+            json!({
+                "title": "Report",
+                "body": "ignored",
+                "workProductId": wp_id,
+                "deliverable": true,
+                "operationId": "ho-1",
+                "baseRevisionId": null
+            }),
+        );
+        assert_eq!(replay["deliverable"]["replayed"], true);
+        let second = call(
+            &b2,
+            "hand_over",
+            json!({
+                "title": "Report v2",
+                "text": "v2 body",
+                "workProductId": wp_id,
+                "deliverable": true,
+                "operationId": "ho-2",
+                "baseRevisionId": rev1,
+                "note": "second"
+            }),
+        );
+        assert_eq!(second["deliverable"]["revision"], 2);
+        let stale = execute_tool_for_binding(
+            &b2,
+            "flywheel_hand_over",
+            &json!({
+                "title": "Report v3",
+                "body": "v3",
+                "workProductId": wp_id,
+                "deliverable": true,
+                "baseRevisionId": "wrong"
+            }),
+        );
+        assert!(stale.is_error);
+        // Path handover reads from the task work dir.
+        std::fs::create_dir_all(store.work_dir("tsk_1")).unwrap();
+        std::fs::write(store.work_dir("tsk_1").join("note.txt"), "file handover").unwrap();
+        let with_path = call(
+            &binding,
+            "hand_over",
+            json!({"title": "File note", "path": "note.txt", "taskId": "tsk_1"}),
+        );
+        assert!(with_path["attachment"]["chars"].as_u64().unwrap() > 0);
+        let escape = execute_tool_for_binding(
+            &binding,
+            "flywheel_hand_over",
+            &json!({"title": "Bad", "path": "../escape.txt"}),
+        );
+        assert!(escape.is_error);
+    }
+
+    #[test]
+    fn read_progress_reports_counts_agents_and_recent() {
+        let (_dir, _store, binding) = setup();
+        call(
+            &binding,
+            "create_task",
+            json!({"title": "Queued", "parentTaskId": null}),
+        );
+        call(&binding, "request_review", json!({"summary": "check"}));
+        let p = call(&binding, "read_progress", json!({}));
+        assert_eq!(p["company"]["taskKey"], "CO");
+        assert_eq!(p["tasks"]["total"], 2);
+        assert_eq!(p["tasks"]["byStatus"]["in_review"], 1);
+        assert!(
+            p["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == "agt_1")
+        );
+        assert_eq!(p["wakes"]["pending"], 0);
+        assert!(
+            p["recentActivity"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["kind"] == "review_requested")
+        );
+    }
+
+    #[test]
+    fn child_done_wakes_parent_with_children_completed() {
+        let (_dir, store, binding) = setup();
+        add_agent(&store, "agt_2", "Child Worker");
+        let child = call(
+            &binding,
+            "create_task",
+            json!({
+                "title": "Child work",
+                "parentTaskId": "tsk_1",
+                "assigneeAgentId": "agt_2"
+            }),
+        );
+        let child_id = child["id"].as_str().unwrap().to_string();
+        let worker = AgentBinding {
+            home: binding.home.clone(),
+            run_id: "run_2".into(),
+            agent_id: "agt_2".into(),
+            task_id: Some(child_id),
+            claims: crate::company::claims::standard_claims(),
+        };
+        let done = call(
+            &worker,
+            "update_task",
+            json!({"status": "done", "resolution": "child finished"}),
+        );
+        assert_eq!(done["status"], "done");
+        let st = store.load().unwrap();
+        assert!(
+            st.wakes.iter().any(|w| {
+                w.reason == "children_completed"
+                    && w.agent_id == "agt_1"
+                    && w.task_id.as_deref() == Some("tsk_1")
+                    && w.status == WakeStatus::Pending
+            }),
+            "wakes: {:?}",
+            st.wakes
+        );
     }
 }

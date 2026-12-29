@@ -150,6 +150,120 @@ pub fn enqueue_wake(
     WakeEnqueue::new("pending", Some(id), "wake queued")
 }
 
+/// Schedule a timed check-in wake for `agent_id` on `task_id`, optionally making the task depend on
+/// `wait_for_task_ids` (cycle-checked like Flywheel's schedule_wake). A pending scheduled wake for
+/// the same agent+task is replaced so repeated calls keep the latest delay.
+pub fn schedule_timed_wake(
+    state: &mut CompanyState,
+    agent_id: &str,
+    task_id: Option<&str>,
+    delay_sec: u64,
+    note: Option<&str>,
+    wait_for_task_ids: &[String],
+) -> Result<Wake, String> {
+    let agent = state
+        .agent(agent_id)
+        .ok_or_else(|| format!("agent not found: {agent_id}"))?;
+    if agent.status != AgentStatus::Active {
+        return Err(format!("agent is {}", agent.status.as_str()));
+    }
+    let canonical_agent = agent.id.clone();
+    let delay_sec = delay_sec.clamp(1, 7 * 24 * 3600);
+    let canonical_task = match task_id {
+        Some(raw) => Some(
+            state
+                .task(raw)
+                .ok_or_else(|| format!("task not found: {raw}"))?
+                .id
+                .clone(),
+        ),
+        None => None,
+    };
+    if !wait_for_task_ids.is_empty() && canonical_task.is_none() {
+        return Err("waitForTaskIds needs a taskId".to_string());
+    }
+    let mut waits = Vec::new();
+    for raw in wait_for_task_ids {
+        let id = state
+            .task(raw)
+            .ok_or_else(|| format!("waited-for task not found: {raw}"))?
+            .id
+            .clone();
+        if canonical_task.as_deref() == Some(id.as_str()) {
+            return Err("a task cannot wait for itself".to_string());
+        }
+        if waits.contains(&id) {
+            continue;
+        }
+        if let Some(tid) = canonical_task.as_deref() {
+            if task_reaches(state, &id, tid) {
+                return Err(format!("circular wait: {raw} already waits on {tid}"));
+            }
+            if let Some(t) = state.task_mut(tid) {
+                if !t.blocked_by_task_ids.contains(&id) {
+                    t.blocked_by_task_ids.push(id.clone());
+                }
+                t.updated_at = utc_now_iso();
+            }
+        }
+        waits.push(id);
+    }
+    let now_ms = crate::company::ids::now_ms();
+    let due_ms = now_ms.saturating_add(delay_sec.saturating_mul(1000));
+    let key = wake_key(
+        "scheduled",
+        &canonical_agent,
+        canonical_task.as_deref(),
+        Some(&format!("{due_ms}:{delay_sec}")),
+    );
+    let note_text = match note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => format!("scheduled check: {n}"),
+        None => format!("scheduled check in {delay_sec}s"),
+    };
+    if let Some(existing) = state.wakes.iter_mut().find(|w| {
+        w.status == WakeStatus::Pending
+            && w.reason == "scheduled"
+            && same_agent_task(w, &canonical_agent, canonical_task.as_deref())
+    }) {
+        existing.not_before_ms = Some(due_ms);
+        existing.note = Some(note_text);
+        existing.idempotency_key = key;
+        existing.updated_at = utc_now_iso();
+        return Ok(existing.clone());
+    }
+    let mut wake = new_wake(
+        &canonical_agent,
+        canonical_task,
+        "scheduled",
+        WakeStatus::Pending,
+        key,
+        &note_text,
+    );
+    wake.not_before_ms = Some(due_ms);
+    let out = wake.clone();
+    state.wakes.push(wake);
+    Ok(out)
+}
+
+fn task_reaches(state: &CompanyState, from: &str, target: &str) -> bool {
+    let mut stack = vec![from.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if id == target {
+            return true;
+        }
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(t) = state.task(&id) {
+            for blocker in &t.blocked_by_task_ids {
+                stack.push(blocker.clone());
+            }
+        }
+    }
+    false
+}
+
 fn new_wake(
     agent_id: &str,
     task_id: Option<String>,
