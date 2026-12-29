@@ -12,6 +12,7 @@ pub mod builds;
 pub mod campaign;
 pub mod cli;
 pub mod codemap;
+pub mod company;
 pub mod config;
 pub mod context;
 pub mod corrections;

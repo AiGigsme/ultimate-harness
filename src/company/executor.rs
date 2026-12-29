@@ -1,0 +1,853 @@
+//! Scheduler tick + `uh_local` run executor for `uh company` (M0).
+//!
+//! Wakes are admitted by the pure `admission::decide_admission`, claimed under
+//! the company state lock, and run through UH's own `AgentSession` loop with
+//! only the claim-filtered `flywheel_*` company tools enabled. This is the
+//! standalone path: it needs no Claude Code or Codex CLI.
+
+use crate::agent::{AgentOptions, AgentSession};
+use crate::company::admission::{
+    AdmissionAgent, AdmissionDecision, AdmissionSnapshot, AdmissionTask, AdmissionWake,
+    BudgetRefusal, PERSON_WAKES, decide_admission,
+};
+use crate::company::model::{
+    Agent, AgentStatus, CompanyState, CostEvent, Run, RunStatus, RunUsage, TaskStatus, Wake,
+    WakeStatus,
+};
+use crate::company::prompt::{build_run_prompt, system_prompt};
+use crate::company::store::CompanyStore;
+use crate::company::tools::AgentBinding;
+use crate::config::Config;
+use crate::tools::ApprovalMode;
+use crate::util::{sha256_hex, today_utc, utc_now_iso};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, Default)]
+pub struct TickFilter {
+    pub agent_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TickReport {
+    pub processed_wakes: usize,
+    pub started_runs: Vec<String>,
+    pub refused: Vec<Value>,
+    pub dropped: Vec<Value>,
+    pub runs: Vec<Run>,
+    pub notes: Vec<String>,
+}
+
+pub fn company_harness_configured(agent: &Agent) -> bool {
+    agent.harness.kind == "uh_local"
+}
+
+fn budget_refusal(state: &CompanyState, now_iso: &str) -> Option<BudgetRefusal> {
+    let today = &now_iso[..10.min(now_iso.len())];
+    let month = &now_iso[..7.min(now_iso.len())];
+    for b in state.budgets.iter().filter(|b| b.active) {
+        if b.scope != "company" {
+            continue;
+        }
+        let spent: f64 = state
+            .cost_events
+            .iter()
+            .filter(|e| match b.window.as_str() {
+                "day" => e.occurred_at.starts_with(today),
+                _ => e.occurred_at.starts_with(month),
+            })
+            .map(|e| e.billed_cents)
+            .sum();
+        if spent >= b.limit_cents {
+            let code = if b.hard_stop {
+                "budget_hard_stop"
+            } else {
+                "budget_would_exceed"
+            };
+            return Some(BudgetRefusal {
+                code: code.to_string(),
+                message: format!(
+                    "company {} budget reached ({:.2}/{:.2} cents)",
+                    b.window, spent, b.limit_cents
+                ),
+            });
+        }
+    }
+    None
+}
+
+fn build_snapshot(state: &CompanyState, wake: &Wake, now_ms: u64) -> Option<AdmissionSnapshot> {
+    let agent = state.agent(&wake.agent_id)?.clone();
+    let task = wake.task_id.as_deref().and_then(|id| state.task(id));
+    let admission_task = task.map(|t| AdmissionTask {
+        id: t.id.clone(),
+        identifier: t.identifier.clone(),
+        status: t.status,
+        assignee: t.assignee.clone(),
+        open_blockers: t
+            .blocked_by_task_ids
+            .iter()
+            .filter_map(|id| state.task(id))
+            .filter(|b| b.status.is_open())
+            .count(),
+        open_children: state
+            .tasks
+            .iter()
+            .filter(|c| c.parent_task_id.as_deref() == Some(t.id.as_str()) && c.status.is_open())
+            .count(),
+        checkout_agent: t.checkout.as_ref().map(|c| c.agent_id.clone()),
+        running_run_id: state
+            .runs
+            .iter()
+            .find(|r| r.status.is_active() && r.task_id.as_deref() == Some(t.id.as_str()))
+            .map(|r| r.id.clone()),
+        waits_for_stage: false,
+        capacity_wait: false,
+    });
+    let now_iso = utc_now_iso();
+    let today = today_utc();
+    let today = today.get(..10).unwrap_or(today.as_str());
+    let running_runs = state
+        .runs
+        .iter()
+        .filter(|r| r.agent_id == wake.agent_id && r.status.is_active())
+        .count();
+    let runs_today = state
+        .runs
+        .iter()
+        .filter(|r| r.agent_id == wake.agent_id && r.created_at.starts_with(today))
+        .count();
+    let cost_today_cents: f64 = state
+        .cost_events
+        .iter()
+        .filter(|e| e.agent_id.as_deref() == Some(wake.agent_id.as_str()))
+        .filter(|e| e.occurred_at.starts_with(today))
+        .map(|e| e.billed_cents)
+        .sum();
+    let mut no_progress_streak = 0usize;
+    let mut last_run_finished_ms = None;
+    for r in state
+        .runs
+        .iter()
+        .rev()
+        .filter(|r| r.agent_id == wake.agent_id && r.task_id == wake.task_id)
+    {
+        if last_run_finished_ms.is_none() {
+            last_run_finished_ms = r.finished_ms;
+        }
+        if r.status.is_active() {
+            continue;
+        }
+        if r.outcome.as_deref() == Some("no_progress") {
+            no_progress_streak += 1;
+        } else {
+            break;
+        }
+    }
+    let actionable_tasks = state
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.status.is_actionable() && t.assignee.as_ref().is_some_and(|a| a.id == wake.agent_id)
+        })
+        .count();
+    Some(AdmissionSnapshot {
+        instance_draining: false,
+        agent: AdmissionAgent {
+            id: agent.id.clone(),
+            name: agent.name.clone(),
+            status: agent.status,
+            pause_reason: agent.pause_reason.clone(),
+            last_error: agent.last_error.clone(),
+            heartbeat: agent.heartbeat.clone(),
+        },
+        harness_configured: company_harness_configured(&agent),
+        wake: AdmissionWake {
+            reason: wake.reason.clone(),
+            task_id: wake.task_id.clone(),
+            answered_after_done: false,
+        },
+        running_runs,
+        runs_today,
+        cost_today_cents,
+        budget: budget_refusal(state, &now_iso),
+        task: admission_task,
+        actionable_tasks,
+        no_progress_streak,
+        last_run_finished_ms,
+        now_ms,
+    })
+}
+
+fn promote_scheduled_tasks(state: &mut CompanyState, now_ms: u64) {
+    let due: Vec<(String, Option<String>)> = state
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.status == TaskStatus::Scheduled && t.starts_at_ms.is_some_and(|ms| ms <= now_ms)
+        })
+        .map(|t| (t.id.clone(), t.assignee.clone().map(|a| a.id)))
+        .collect();
+    for (task_id, assignee) in due {
+        if let Some(t) = state.task_mut(&task_id) {
+            t.status = TaskStatus::Todo;
+            t.updated_at = utc_now_iso();
+            t.updated_ms = now_ms;
+        }
+        if let Some(aid) = assignee {
+            let _ = crate::company::wakes::enqueue_wake(
+                state,
+                &aid,
+                Some(&task_id),
+                "scheduled_start",
+                Some(&task_id),
+            );
+        }
+    }
+}
+
+fn enqueue_due_timers(state: &mut CompanyState, now_ms: u64) {
+    let agents: Vec<Agent> = state
+        .agents
+        .iter()
+        .filter(|a| {
+            a.status == AgentStatus::Active && a.heartbeat.enabled && a.heartbeat.interval_sec > 0
+        })
+        .cloned()
+        .collect();
+    for agent in agents {
+        let interval_ms = agent.heartbeat.interval_sec.saturating_mul(1000);
+        let last = state
+            .wakes
+            .iter()
+            .filter(|w| w.agent_id == agent.id && w.reason == "timer")
+            .map(|w| w.created_ms)
+            .max()
+            .unwrap_or(0);
+        if now_ms < last.saturating_add(interval_ms) {
+            continue;
+        }
+        let actionable = state
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.status.is_actionable() && t.assignee.as_ref().is_some_and(|a| a.id == agent.id)
+            })
+            .count();
+        if actionable == 0 && agent.heartbeat.skip_timer_when_no_actionable_work {
+            continue;
+        }
+        let bucket = now_ms / interval_ms.max(1);
+        let cause = format!("timer:{bucket}");
+        let _ = crate::company::wakes::enqueue_wake(state, &agent.id, None, "timer", Some(&cause));
+    }
+}
+
+/// Run one scheduler tick: promote scheduled work, fire due timers, claim and
+/// run due pending wakes (optionally filtered to one agent/task).
+pub fn tick_once(store: &CompanyStore, filter: Option<TickFilter>) -> Result<TickReport, String> {
+    let now_ms = crate::company::ids::now_ms();
+    store.with_state(|st| {
+        promote_scheduled_tasks(st, now_ms);
+        enqueue_due_timers(st, now_ms);
+        Ok(())
+    })?;
+    let state = store.load()?;
+    let mut queue: Vec<Wake> = state
+        .wakes
+        .iter()
+        .filter(|w| w.status == WakeStatus::Pending)
+        .filter(|w| w.not_before_ms.is_none_or(|t| t <= now_ms))
+        .filter(|w| {
+            filter.as_ref().is_none_or(|f| {
+                f.agent_id.as_deref().is_none_or(|a| w.agent_id == a)
+                    && f.task_id
+                        .as_ref()
+                        .is_none_or(|t| w.task_id.as_deref() == Some(t.as_str()))
+            })
+        })
+        .cloned()
+        .collect();
+    queue.sort_by_key(|w| w.created_ms);
+    let mut report = TickReport::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    for wake in queue {
+        if !seen.insert(wake.id.clone()) {
+            continue;
+        }
+        let now_ms = crate::company::ids::now_ms();
+        let state = store.load()?;
+        let Some(current) = state.wakes.iter().find(|w| w.id == wake.id) else {
+            continue;
+        };
+        if current.status != WakeStatus::Pending {
+            continue;
+        }
+        let Some(snapshot) = build_snapshot(&state, current, now_ms) else {
+            continue;
+        };
+        match decide_admission(&snapshot) {
+            AdmissionDecision::Admit => {
+                let (run_id, key) = claim_wake(store, &wake.id)?;
+                let _ = store.write_private(&store.run_dir(&run_id).join("key"), &key);
+                report.started_runs.push(run_id.clone());
+                match execute_run(store, &run_id) {
+                    Ok(run) => {
+                        report.processed_wakes += 1;
+                        report.runs.push(run);
+                    }
+                    Err(e) => {
+                        report.processed_wakes += 1;
+                        report.notes.push(format!("run {run_id} failed: {e}"));
+                    }
+                }
+            }
+            AdmissionDecision::Refuse {
+                code,
+                message,
+                keep,
+                set_status_blocked,
+                not_before_ms,
+            } => {
+                report.processed_wakes += 1;
+                let status = if keep {
+                    WakeStatus::Pending
+                } else {
+                    WakeStatus::Refused
+                };
+                store.with_state(|st| {
+                    if let Some(w) = st.wakes.iter_mut().find(|w| w.id == wake.id) {
+                        w.status = status;
+                        w.note = Some(format!("{code}: {message}"));
+                        w.not_before_ms = not_before_ms;
+                        w.updated_at = utc_now_iso();
+                    }
+                    if set_status_blocked {
+                        if let Some(task_id) = &wake.task_id {
+                            if let Some(t) = st.task_mut(task_id) {
+                                if t.status.is_open() {
+                                    t.status = TaskStatus::Blocked;
+                                    t.updated_at = utc_now_iso();
+                                    t.updated_ms = now_ms;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+                report.refused.push(json!({
+                    "wakeId": wake.id,
+                    "code": code,
+                    "message": message,
+                    "keep": keep,
+                }));
+            }
+            AdmissionDecision::Drop { why } => {
+                report.processed_wakes += 1;
+                store.with_state(|st| {
+                    if let Some(w) = st.wakes.iter_mut().find(|w| w.id == wake.id) {
+                        w.status = WakeStatus::Dropped;
+                        w.note = Some(why.clone());
+                        w.updated_at = utc_now_iso();
+                    }
+                    Ok(())
+                })?;
+                report.dropped.push(json!({"wakeId": wake.id, "why": why}));
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn claim_wake(store: &CompanyStore, wake_id: &str) -> Result<(String, String), String> {
+    let run_id = crate::company::ids::new_id("run");
+    let key = crate::company::ids::token("uh_ak_");
+    let key_hash = sha256_hex(key.as_bytes());
+    store.with_state(|st| {
+        let Some(wake) = st.wakes.iter_mut().find(|w| w.id == wake_id) else {
+            return Err(format!("wake not found: {wake_id}"));
+        };
+        if wake.status != WakeStatus::Pending {
+            return Err(format!("wake {wake_id} is not pending"));
+        }
+        wake.status = WakeStatus::Claimed;
+        wake.updated_at = utc_now_iso();
+        let agent_id = wake.agent_id.clone();
+        let task_id = wake.task_id.clone();
+        let reason = wake.reason.clone();
+        let harness = st
+            .agent(&agent_id)
+            .map(|a| a.harness.kind.clone())
+            .unwrap_or_else(|| "uh_local".to_string());
+        let model = st
+            .agent(&agent_id)
+            .and_then(|a| a.harness.str_config("model").map(str::to_string));
+        let now = utc_now_iso();
+        st.runs.push(Run {
+            id: run_id.clone(),
+            agent_id,
+            task_id,
+            wake_id: Some(wake_id.to_string()),
+            wake_reason: reason,
+            status: RunStatus::Queued,
+            harness,
+            model,
+            key_hash: Some(key_hash),
+            created_at: now.clone(),
+            created_ms: crate::company::ids::now_ms(),
+            ..Default::default()
+        });
+        Ok(())
+    })?;
+    Ok((run_id, key))
+}
+
+/// Run a freshly created or manually triggered wake immediately (filtered tick).
+pub fn wake_now(
+    store: &CompanyStore,
+    agent_ref: &str,
+    task_ref: Option<&str>,
+    reason: &str,
+) -> Result<(Value, TickReport), String> {
+    let (enqueue, agent_id, task_id) = store.with_state(|st| {
+        let agent = st
+            .agent(agent_ref)
+            .ok_or_else(|| format!("agent not found: {agent_ref}"))?;
+        let aid = agent.id.clone();
+        let tid = match task_ref {
+            Some(raw) => {
+                let t = st
+                    .task(raw)
+                    .ok_or_else(|| format!("task not found: {raw}"))?;
+                Some(t.id.clone())
+            }
+            None => {
+                // Default to the agent's single actionable task if one exists.
+                let mut actionable = st.tasks.iter().filter(|t| {
+                    t.status.is_actionable() && t.assignee.as_ref().is_some_and(|a| a.id == aid)
+                });
+                let first = actionable.next().map(|t| t.id.clone());
+                if actionable.next().is_some() {
+                    None
+                } else {
+                    first
+                }
+            }
+        };
+        let enqueue = crate::company::wakes::enqueue_wake(st, &aid, tid.as_deref(), reason, None);
+        Ok((enqueue, aid, tid))
+    })?;
+    let filter = TickFilter {
+        agent_id: Some(agent_id),
+        task_id,
+    };
+    let report = tick_once(store, Some(filter))?;
+    Ok((
+        serde_json::to_value(&enqueue).unwrap_or(Value::Null),
+        report,
+    ))
+}
+
+struct FinalizeResult {
+    ok: bool,
+    summary: Option<String>,
+    failure_code: Option<String>,
+    failure_message: Option<String>,
+    usage: RunUsage,
+    cost_usd: Option<f64>,
+    session_id: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+pub fn execute_run(store: &CompanyStore, run_id: &str) -> Result<Run, String> {
+    // Mark running and capture prompt inputs under the state lock.
+    let (run, agent, task, prompt, sys) = store.with_state(|st| {
+        let idx = st
+            .runs
+            .iter()
+            .position(|r| r.id == run_id)
+            .ok_or_else(|| format!("run not found: {run_id}"))?;
+        if st.runs[idx].status != RunStatus::Queued {
+            return Err(format!(
+                "run {run_id} is {} not queued",
+                st.runs[idx].status.as_str()
+            ));
+        }
+        let now = utc_now_iso();
+        let now_ms = crate::company::ids::now_ms();
+        st.runs[idx].status = RunStatus::Running;
+        st.runs[idx].started_at = Some(now);
+        st.runs[idx].started_ms = Some(now_ms);
+        let run = st.runs[idx].clone();
+        let agent = st
+            .agent(&run.agent_id)
+            .ok_or_else(|| format!("agent not found: {}", run.agent_id))?
+            .clone();
+        let task = run.task_id.as_deref().and_then(|id| st.task(id)).cloned();
+        let prompt = build_run_prompt(st, &agent, &run, task.as_ref());
+        let sys = system_prompt(st, &agent);
+        Ok((run, agent, task, prompt, sys))
+    })?;
+
+    let work_key = task
+        .as_ref()
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| run.id.clone());
+    let workdir = store.work_dir(&work_key);
+    let run_dir = store.run_dir(run_id);
+    crate::company::store::ensure_private_dir(&workdir)?;
+    crate::company::store::ensure_private_dir(&run_dir)?;
+    store.write_private(&run_dir.join("prompt.txt"), &prompt)?;
+    store.write_private(
+        &run_dir.join("meta.json"),
+        &serde_json::to_string_pretty(&json!({
+            "runId": run.id,
+            "agentId": run.agent_id,
+            "taskId": run.task_id,
+            "wakeReason": run.wake_reason,
+            "harness": run.harness,
+        }))
+        .unwrap_or_default(),
+    )?;
+    let _ = store.append_run_event(
+        run_id,
+        &json!({"type": "run_started", "agentId": run.agent_id, "taskId": run.task_id}),
+    );
+
+    let binding = AgentBinding {
+        home: store.home.clone(),
+        run_id: run_id.to_string(),
+        agent_id: run.agent_id.clone(),
+        task_id: run.task_id.clone(),
+        claims: agent.claims.clone(),
+    };
+
+    let cfg_json = &agent.harness.config;
+    let provider = cfg_json
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let model = cfg_json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let base_url = cfg_json
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let max_steps = cfg_json
+        .get("max_steps")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(12)
+        .clamp(1, 60) as usize;
+    let timeout_secs = cfg_json
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(180)
+        .clamp(10, 1800);
+
+    let config = Config {
+        max_steps,
+        timeout_secs,
+        max_retries: 1,
+        forced_final: true,
+        ..Config::default()
+    };
+    let options = AgentOptions {
+        provider,
+        model,
+        base_url,
+        max_steps: Some(max_steps),
+        approval: ApprovalMode::Auto,
+        yes: true,
+        quiet: true,
+        timeout_secs: Some(timeout_secs),
+        ..AgentOptions::default()
+    };
+
+    let finalize = match AgentSession::new(&workdir, config, options) {
+        Ok(mut session) => {
+            session.system_prompt = sys;
+            session.company = Some(binding);
+            session.company_tools_only = true;
+            session.quiet = true;
+            session.max_steps = max_steps;
+            let before_prompt = session.total_prompt_tokens;
+            let before_completion = session.total_completion_tokens;
+            let before_cost = session.total_cost_usd;
+            let before_cost_known = session.cost_known;
+            match session.send(&prompt) {
+                Ok(out) => {
+                    let prompt_tokens = session.total_prompt_tokens.saturating_sub(before_prompt);
+                    let completion_tokens = session
+                        .total_completion_tokens
+                        .saturating_sub(before_completion);
+                    let cost_usd = if session.cost_known
+                        && (before_cost_known || session.total_cost_usd != before_cost)
+                    {
+                        Some(
+                            session.total_cost_usd
+                                - if before_cost_known { before_cost } else { 0.0 },
+                        )
+                    } else {
+                        out.cost_usd
+                    };
+                    FinalizeResult {
+                        ok: true,
+                        summary: Some(out.text),
+                        failure_code: None,
+                        failure_message: None,
+                        usage: RunUsage {
+                            input_tokens: prompt_tokens,
+                            output_tokens: completion_tokens,
+                            cached_tokens: 0,
+                            cache_write_tokens: 0,
+                            provider: Some(session.provider_id.clone()),
+                            model: Some(session.model.clone()),
+                            billing: cfg_json
+                                .get("billing")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
+                        },
+                        cost_usd,
+                        session_id: Some(session.session_id.clone()),
+                        provider: Some(session.provider_id.clone()),
+                        model: Some(session.model.clone()),
+                    }
+                }
+                Err(e) => {
+                    let prompt_tokens = session.total_prompt_tokens.saturating_sub(before_prompt);
+                    let completion_tokens = session
+                        .total_completion_tokens
+                        .saturating_sub(before_completion);
+                    FinalizeResult {
+                        ok: false,
+                        summary: None,
+                        failure_code: Some("adapter_failed".to_string()),
+                        failure_message: Some(e),
+                        usage: RunUsage {
+                            input_tokens: prompt_tokens,
+                            output_tokens: completion_tokens,
+                            provider: Some(session.provider_id.clone()),
+                            model: Some(session.model.clone()),
+                            billing: None,
+                            ..RunUsage::default()
+                        },
+                        cost_usd: None,
+                        session_id: Some(session.session_id.clone()),
+                        provider: Some(session.provider_id.clone()),
+                        model: Some(session.model.clone()),
+                    }
+                }
+            }
+        }
+        Err(e) => FinalizeResult {
+            ok: false,
+            summary: None,
+            failure_code: Some("configuration".to_string()),
+            failure_message: Some(e),
+            usage: RunUsage::default(),
+            cost_usd: None,
+            session_id: None,
+            provider: None,
+            model: None,
+        },
+    };
+
+    let finalized = finalize_run(store, run_id, finalize, cfg_json)?;
+    let _ = store.append_run_event(
+        run_id,
+        &json!({
+            "type": "run_finished",
+            "status": finalized.status.as_str(),
+            "outcome": finalized.outcome,
+            "costCents": finalized.cost_cents,
+            "billedCents": finalized.billed_cents,
+            "failureCode": finalized.failure_code,
+        }),
+    );
+    Ok(finalized)
+}
+
+fn finalize_run(
+    store: &CompanyStore,
+    run_id: &str,
+    res: FinalizeResult,
+    harness_config: &Value,
+) -> Result<Run, String> {
+    let now = utc_now_iso();
+    let now_ms = crate::company::ids::now_ms();
+    let run = store.with_state(|st| {
+        let idx = st
+            .runs
+            .iter()
+            .position(|r| r.id == run_id)
+            .ok_or_else(|| format!("run not found: {run_id}"))?;
+        let agent_id = st.runs[idx].agent_id.clone();
+        let task_id = st.runs[idx].task_id.clone();
+        let wake_id = st.runs[idx].wake_id.clone();
+
+        let task_status = task_id
+            .as_deref()
+            .and_then(|id| st.task(id))
+            .map(|t| t.status);
+        let comments = st
+            .comments
+            .iter()
+            .filter(|c| c.run_id.as_deref() == Some(run_id))
+            .count();
+        let task_patches = st
+            .activities
+            .iter()
+            .filter(|a| {
+                a.run_id.as_deref() == Some(run_id)
+                    && matches!(a.kind.as_str(), "status_changed" | "task_updated")
+            })
+            .count();
+        let child_tasks = st
+            .activities
+            .iter()
+            .filter(|a| a.run_id.as_deref() == Some(run_id) && a.kind == "task_created")
+            .count();
+        let documents = st
+            .activities
+            .iter()
+            .filter(|a| a.run_id.as_deref() == Some(run_id) && a.kind == "document_written")
+            .count();
+        let outcome = if !res.ok {
+            "failed".to_string()
+        } else if task_status == Some(TaskStatus::Done) {
+            "completed".to_string()
+        } else if task_status == Some(TaskStatus::Blocked) {
+            "blocked".to_string()
+        } else if comments + task_patches + child_tasks + documents > 0 {
+            "advanced".to_string()
+        } else {
+            "no_progress".to_string()
+        };
+
+        let (cost_cents, billed_cents, cost_status) = if let Some(usd) = res.cost_usd {
+            let cents = usd * 100.0;
+            (cents, cents, "estimated".to_string())
+        } else if harness_config.get("billing").and_then(|v| v.as_str()) == Some("subscription") {
+            (0.0, 0.0, "included".to_string())
+        } else {
+            (0.0, 0.0, "unpriced".to_string())
+        };
+
+        {
+            let run = &mut st.runs[idx];
+            run.status = if res.ok {
+                RunStatus::Completed
+            } else {
+                RunStatus::Failed
+            };
+            run.outcome = Some(outcome.clone());
+            run.summary = res.summary.clone();
+            run.failure_code = res.failure_code.clone();
+            run.failure_message = res.failure_message.clone();
+            run.session_id = res.session_id.clone();
+            run.provider = res.provider.clone().or(run.provider.clone());
+            run.model = res.model.clone().or(run.model.clone());
+            run.usage = res.usage.clone();
+            run.cost_cents = cost_cents;
+            run.billed_cents = billed_cents;
+            run.cost_status = Some(cost_status.clone());
+            run.finished_at = Some(now.clone());
+            run.finished_ms = Some(now_ms);
+        }
+
+        let usage_has_tokens =
+            res.usage.input_tokens > 0 || res.usage.output_tokens > 0 || res.cost_usd.is_some();
+        let already_booked = st
+            .cost_events
+            .iter()
+            .any(|e| e.run_id.as_deref() == Some(run_id));
+        if usage_has_tokens && !already_booked {
+            st.cost_events.push(CostEvent {
+                id: crate::company::ids::new_id("cost"),
+                run_id: Some(run_id.to_string()),
+                agent_id: Some(agent_id.clone()),
+                task_id: task_id.clone(),
+                provider: res
+                    .provider
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+                model: res.model.clone().unwrap_or_else(|| "unknown".to_string()),
+                input_tokens: res.usage.input_tokens,
+                output_tokens: res.usage.output_tokens,
+                cached_tokens: res.usage.cached_tokens,
+                cache_write_tokens: res.usage.cache_write_tokens,
+                cost_cents,
+                billed_cents,
+                status: cost_status,
+                occurred_at: now.clone(),
+                occurred_ms: now_ms,
+            });
+        }
+
+        if let Some(wid) = &wake_id {
+            if let Some(w) = st.wakes.iter_mut().find(|w| w.id == *wid) {
+                if w.status == WakeStatus::Claimed {
+                    w.status = WakeStatus::Done;
+                    w.updated_at = now.clone();
+                }
+            }
+        }
+
+        // Release deferred wakes for this (agent, task), then queue a continuation
+        // when a task run made no progress (max 2 continuations).
+        crate::company::wakes::drain_deferred_wakes(st, &agent_id, task_id.as_deref());
+        if res.ok && outcome == "no_progress" {
+            if let Some(tid) = task_id.as_deref() {
+                if st.task(tid).is_some_and(|t| t.status.is_open()) {
+                    let prior_no_progress = st
+                        .runs
+                        .iter()
+                        .filter(|r| {
+                            r.id != run_id
+                                && r.task_id.as_deref() == Some(tid)
+                                && r.outcome.as_deref() == Some("no_progress")
+                        })
+                        .count();
+                    if prior_no_progress < 2 {
+                        let _ = crate::company::wakes::enqueue_wake(
+                            st,
+                            &agent_id,
+                            Some(tid),
+                            "continuation",
+                            Some(run_id),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(st.runs[idx].clone())
+    })?;
+    Ok(run)
+}
+
+/// Runtime timer wake name known to admission (kept here for tests).
+pub fn is_person_wake(reason: &str) -> bool {
+    PERSON_WAKES.contains(&reason)
+}
+
+/// Used by the dashboard/CLI summary; kept public so M1 can reuse it.
+pub fn run_events_tail(store: &CompanyStore, run_id: &str, max: usize) -> Vec<Value> {
+    let path = store.run_dir(run_id).join("events.jsonl");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut events: Vec<Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    if events.len() > max {
+        events.drain(0..events.len() - max);
+    }
+    events
+}

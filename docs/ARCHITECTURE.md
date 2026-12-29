@@ -49,6 +49,7 @@ Concrete influences adopted in this code:
 | Interop | `mcp.rs` | MCP stdio server: JSON-RPC 2.0 newline protocol, read-only default tool set, explicit write/exec flags |
 | Update | `update.rs` | Version compare, GitHub release parsing, asset selection, checksum lookup, secure binary replacement |
 | CLI/REPL | `cli.rs` | Manual argument parser per command, human/JSON output, interactive slash commands, banner/status/doctor/trace |
+| Company add-on | `company/` (`model`, `store`, `claims`, `wakes`, `admission`, `executor`, `prompt`, `tools`, `mcp`, `agents`, `cli`) | M0 standalone team orchestration: locked JSON company state + audit, wake queue + pure admission gates, scheduler tick, `uh_local` runs via `AgentSession` with claim-filtered `flywheel_*` tools, tasks/work products/documents/inbox/skills/costs/budgets, stdio MCP per run, read-only company dashboard. See `docs/COMPANY.md` |
 | Shared utilities | `util.rs`, `exec.rs`, `ui.rs` | Time/ISO formatting, path normalization/containment, atomic writes, git helpers, command execution with timeout/process-group kill, ANSI UI |
 
 Dependencies are deliberately minimal: `serde` + `serde_json` at runtime; `tempfile` for tests.

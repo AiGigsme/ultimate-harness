@@ -412,6 +412,10 @@ pub struct AgentSession {
     pub tool_call_counter: u64,
     lock_path: Option<std::path::PathBuf>,
     require_writes: bool,
+    /// Company agent binding (`uh company` runs): enables the `flywheel_*` tools.
+    pub company: Option<crate::company::AgentBinding>,
+    /// When true only the company tools are offered (no workspace file/shell tools).
+    pub company_tools_only: bool,
 }
 
 /// A final reply that says files are about to be written ("Writing report.md
@@ -750,6 +754,8 @@ impl AgentSession {
             tool_call_counter: 0,
             lock_path: Some(lock_path),
             require_writes: options.require_writes,
+            company: None,
+            company_tools_only: false,
         };
         if !config_warnings.is_empty() {
             let _ = memory::log_event(
@@ -1097,13 +1103,18 @@ impl AgentSession {
         include_tools: bool,
         budget_note: Option<&str>,
     ) -> Result<ModelReply, CompleteError> {
-        let mut tool_defs = if include_tools {
+        let mut tool_defs = if include_tools && !self.company_tools_only {
             tools::tool_definitions_for(&self.paths).map_err(CompleteError::Other)?
         } else {
             Vec::new()
         };
-        if include_tools {
+        if include_tools && !self.company_tools_only {
             tool_defs.extend(self.mcp.definitions.iter().cloned());
+        }
+        if include_tools {
+            if let Some(binding) = &self.company {
+                tool_defs.extend(crate::company::tool_definitions(binding));
+            }
         }
         let req = provider::ModelRequest {
             model: &self.model,
@@ -1384,7 +1395,16 @@ impl AgentSession {
                 return (msg, true);
             }
         }
-        let mut result = if name == "delegate" {
+        let mut result = if name.starts_with("flywheel_") {
+            match &self.company {
+                Some(binding) => crate::company::execute_tool_for_binding(binding, name, &args),
+                None => tools::ToolResult::err(format!("Unknown tool `{name}`")),
+            }
+        } else if self.company_tools_only {
+            tools::ToolResult::err(format!(
+                "Tool `{name}` is not available to this company agent; use the flywheel_* company tools."
+            ))
+        } else if name == "delegate" {
             self.run_delegate(&args)
         } else if name.starts_with("mcp_") || self.mcp.tools.iter().any(|t| t.exposed_name == name)
         {

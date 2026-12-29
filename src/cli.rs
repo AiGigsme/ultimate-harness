@@ -2710,6 +2710,19 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         .map(|s| s.name)
         .collect();
     let mind_caps = mind_stats_info(&cfg);
+    let mut company_items = Vec::new();
+    let companies_dir = harness_home().join("companies");
+    if let Ok(entries) = fs::read_dir(&companies_dir) {
+        for entry in entries.flatten() {
+            let store = crate::company::store::CompanyStore::new(entry.path());
+            if store.is_initialized() {
+                if let Ok(summary) = store.summary() {
+                    company_items.push(summary);
+                }
+            }
+        }
+    }
+    let company_block = json!({"addon": "m0", "companies": company_items});
     let inv = json!({
         "workspace": root,
         "profile": profile.label(),
@@ -2733,6 +2746,7 @@ fn cmd_capabilities(args: &[String]) -> i32 {
         "roles": roles,
         "hierarchy": hierarchy,
         "mind": mind_caps.clone(),
+        "company": company_block,
         "config": {"auto_learn": cfg.auto_learn, "stream": cfg.stream, "max_retries": cfg.max_retries, "build_network": cfg.sandbox.build_network},
     });
     if p.flag("--json") {
@@ -2808,6 +2822,14 @@ fn cmd_capabilities(args: &[String]) -> i32 {
             ),
         );
         ui::key_value("mind", &mind_info_line(&mind_caps));
+        ui::key_value(
+            "company add-on",
+            &format!(
+                "M0 · {} initialized company state(s) under {}",
+                company_items.len(),
+                companies_dir.display()
+            ),
+        );
     }
     0
 }
@@ -9166,6 +9188,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "site" | "sites" | "connect" => cmd_site(rest),
         "self" | "self-improve" => cmd_self(rest),
         "hierarchy" | "team" => cmd_hierarchy(rest),
+        "company" | "companies" => crate::company::run_cli(rest),
         "eval" => crate::eval::run_cli(rest),
         "memory" => cmd_memory(rest),
         "gc" => cmd_gc(rest),

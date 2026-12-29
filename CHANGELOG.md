@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased — `uh company` add-on (M0): standalone Flywheel-style team orchestration
+
+Ported Flywheel's core engine to Rust as a built-in add-on (`uh company`) with a standalone
+`uh_local` harness (UH providers + `AgentSession`, no Claude Code / Codex CLI required):
+
+- **Company storage & model:** locked atomic `state.json` per company under
+  `~/.ultimate-harness/companies/<slug>/` (or `--home`), private dirs/files, append-only
+  `audit.jsonl`, per-run `prompt.txt`/`meta.json`/`key` (0600)/`events.jsonl`; entities for agents,
+  tasks, comments/activity, work-product types/stages/products, documents/revisions, inbox
+  interactions, wakes, runs, cost events, budgets, skills, rules.
+- **Runtime:** durable wake enqueue (refused/duplicate/deferred/coalesced/pending), pure admission
+  gates in Flywheel order (status, harness, task state/assignment/checkout/blockers/children, daily
+  caps skipped for person wakes, budget, concurrency, no-progress cooldown), scheduler tick
+  (scheduled tasks, due timer wakes, claim + run), `uh_local` executor through `AgentSession` with
+  `company_tools_only=true`, outcome/effects, one cost event per run, continuation wakes (max 2),
+  deferred-wake drain.
+- **P0 tools (31):** `flywheel_*` claim-filtered tools — me/inbox/agents/tasks/comments, documents
+  (upsert/edit/outline/section), work products (create/move/update/list/get, stage transitions),
+  deliverables (read/write with base revision + operation replay), skills, ask_user_questions,
+  request_approval; every write audited including refusals.
+- **Claims & security:** 21 claims, standard/empty-low-trust presets; per-run key sha256 validation
+  for `uh company mcp --run <id>` stdio server; low-trust agents get no tools; `in_review` refused
+  from agents; done requires resolution.
+- **CLI/UI:** `uh company init|show|agent|task|work|doc|inbox|skill|run|budget|mcp|serve` with
+  `--json`; read-only loopback dashboard/API (`/api/company`); `uh capabilities` lists company
+  add-on + initialized companies.
+- **Tests/docs:** 33 company unit tests + 4 end-to-end `tests/company.rs` tests (real binary,
+  scripted local model server, MCP stdio); `docs/COMPANY.md`, README/ARCHITECTURE/CHANGELOG updated.
+  Full suite 423 tests (337 unit + 75 CLI + 4 company + 1 integration + 6 property); standalone live
+  smoke on Ollama `gpt-oss:20b` completed `LOCAL-1` in ~8.5s with comment + done.
+
 ## v0.28.2 — Constructor verification cleanup + Code Map test-command budget
 
 Fixes harness issues surfaced by the `ai-music-earner` Constructor run:
