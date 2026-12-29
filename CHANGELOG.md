@@ -64,8 +64,8 @@ work moving without a human initiating each run:
 - **Tests:** 50 company unit tests (new: skills versions/edit, measures/readings/north star/goals,
   experiment medians/decisions, routines CRUD, cron next-time, routine firing/overlap/paused,
   experiment review job) + 7 company e2e tests (new routine create + due scheduling + agent run);
-  full suite 448 tests (359 unit + 75 CLI + 7 company + 1 integration + 6 property); fmt/clippy
-  clean; release build; eval 29/29 166/166; E2E 6/6.
+  full suite 449 tests (359 unit + 75 CLI + 7 company + 1 emulator + 1 integration + 6 property);
+  fmt/clippy clean; release build; eval 29/29 166/166; E2E 6/6.
 - **M1b simplifications:** cron is evaluated in UTC (timezone stored only), skills keep
   SKILL.md-only bodies, experiments group readings by `choiceValue` (or copied work-product field),
   routines fire once per scheduler tick, no hypotheses entity yet.
@@ -79,7 +79,8 @@ work moving without a human initiating each run:
   model plays CEO Maya, engineer Devon and analyst Ada through real `uh_local` runs/tools:
   daily pulse readings (`engaged-sessions`, `orders`, `revenue-usd`, `net-profit-usd`), redirect
   fix, storefront completion, headline A/B experiment with review-day decision, goal met on
-  simulated day 10 ($205/day ≥ $150 target). The emulator computes deterministic traffic/orders/
+  simulated day 10 ($205/day ≥ $150 target). `tests/diesel_parts_emulator.rs` runs the same
+  simulation under `cargo test` (449 tests total). The emulator computes deterministic traffic/orders/
   profit from the `diesel-site-spec` document the agents write, writes an `external-feedback`
   company document daily, and drives scheduler ticks/routines/review jobs. Documented in
   `docs/DIESEL_PARTS_EMULATOR.md` (no network/API keys needed; fails non-zero if not profitable

@@ -1602,7 +1602,7 @@ Surfaces and wiring:
   creates `Decide the test: ...` review tasks on experiment review days.
 - Validation: 50 company unit tests + `tests/company.rs` (7 e2e tests with scripted local model
   server, review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio); full suite
-  448 tests (359 unit + 75 CLI + 7 company + 1 integration + 6 property), release eval 29/29
+  449 tests (359 unit + 75 CLI + 7 company + 1 emulator + 1 integration + 6 property), release eval 29/29
   scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone Ollama `gpt-oss:20b` run completing
   a task via `flywheel_add_comment` + `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,

@@ -5,6 +5,7 @@ against a simulated outside world for a startup diesel-parts store, `diesel.part
 
 ```bash
 cargo run --release --example diesel_parts_emulator
+cargo test --test diesel_parts_emulator   # regression test calling the same simulation
 ```
 
 It needs no network, API keys, or real LLM: the example starts a scripted
@@ -71,7 +72,9 @@ The run exits non-zero if profitability is not reached within 30 simulated days.
 - Company docs/revisions (`diesel-site-spec`, `external-feedback`), readings, experiments and
   medians, goal set/decide, activity/outcomes, and state persistence under the lock.
 
-The emulator is deterministic and fast (seconds). It is an example/test app, so the "team brain"
+The emulator is deterministic and fast (seconds); `tests/diesel_parts_emulator.rs` runs the same
+simulation in `cargo test` and asserts the day-10 success, goal met, headline kept, task/reading
+counts. Implemented in `examples/support/diesel_parts_emulator.rs`. It is an example/test app, so the "team brain"
 is a scripted model server rather than a real LLM; the world model and scripted policy live in the
 single Rust file and can be edited to test other site fixes, prices, experiments or stronger
 requirements (e.g., multi-day profitability, more products, ads, support tickets).

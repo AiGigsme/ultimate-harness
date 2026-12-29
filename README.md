@@ -1417,8 +1417,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 359 unit + 75 end-to-end CLI + 7 company end-to-end + 1 integration + 6 property tests
-  (**448 total** on main after M1a/M1b; v0.29.0 shipped 428); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
+- **Tests:** 359 unit + 75 end-to-end CLI + 7 company end-to-end + 1 emulator + 1 integration + 6 property tests
+  (**449 total** on main after M1a/M1b; v0.29.0 shipped 428); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
   (`sandbox-exec`) and Linux; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.

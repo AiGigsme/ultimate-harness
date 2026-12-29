@@ -175,7 +175,7 @@ wake due promotion, inbox thread messages, and `needs_followup` outcomes for in-
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --locked` — 448 tests on main after M1b: 359 unit (50 company), 75 CLI, 7 company
+- `cargo test --locked` — 449 tests on main after M1b: 359 unit (50 company), 75 CLI, 7 company
   end-to-end (scripted local model HTTP server, MCP stdio, multi-run review→changes→approval loop,
   scheduled-wake due timing, routine create+fire), 1 integration, 6 property. Company unit coverage
   includes cron next-time, routine overlap/paused refusal, experiment review-job creation, skills
