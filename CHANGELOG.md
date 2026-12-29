@@ -71,6 +71,20 @@ work moving without a human initiating each run:
   routines fire once per scheduler tick, no hypotheses entity yet.
 
 
+### M1b emulator test app
+
+- **`examples/diesel_parts_emulator.rs`** (`cargo run --release --example diesel_parts_emulator`):
+  Rust simulation/test app running the real `uh company` loop for a startup diesel-parts store
+  (`diesel.parts`) that starts as a redirect to another site. A scripted local OpenAI-compatible
+  model plays CEO Maya, engineer Devon and analyst Ada through real `uh_local` runs/tools:
+  daily pulse readings (`engaged-sessions`, `orders`, `revenue-usd`, `net-profit-usd`), redirect
+  fix, storefront completion, headline A/B experiment with review-day decision, goal met on
+  simulated day 10 ($205/day ≥ $150 target). The emulator computes deterministic traffic/orders/
+  profit from the `diesel-site-spec` document the agents write, writes an `external-feedback`
+  company document daily, and drives scheduler ticks/routines/review jobs. Documented in
+  `docs/DIESEL_PARTS_EMULATOR.md` (no network/API keys needed; fails non-zero if not profitable
+  within 30 days).
+
 ## v0.29.0 — `uh company` add-on (M0) + v0.28.3 safety fixes
 
 Standalone Flywheel-style team orchestration in Rust, plus the reviewed v0.28.3 task-retention,

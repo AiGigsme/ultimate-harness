@@ -193,6 +193,10 @@ wake due promotion, inbox thread messages, and `needs_followup` outcomes for in-
 
 ## Not yet implemented (next milestones, see the port blueprint)
 
+- **Loop emulator/test app:** `examples/diesel_parts_emulator.rs` + `docs/DIESEL_PARTS_EMULATOR.md`
+  runs a simulated `diesel.parts` startup (redirect → storefront → headline experiment → goal met
+  on day 10, $205/day net profit) through the real company scheduler, routines, `uh_local` runs,
+  tools, readings, experiments and review job with a scripted local model server.
 - **M1b simplifications:** cron evaluated in UTC (timezone stored only), skills flat `SKILL.md`
   only (no extra skill files/agent assignment), experiments group by `choiceValue`/copied
   work-product field, no hypotheses entity yet, routines fire once per scheduler tick.
