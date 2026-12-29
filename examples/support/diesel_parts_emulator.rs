@@ -44,8 +44,35 @@ const EXPERIMENT_MIN_SAMPLES: u64 = 3;
 const OUTAGE_START_DAY: u32 = 8;
 const CHECKOUT_RELEASE_FIXED: u32 = 2;
 const DAILY_OVERHEAD: f64 = 200.0;
+const INITIAL_INVENTORY_UNITS: u32 = 32;
+const REORDER_THRESHOLD: u32 = 12;
+const RESTOCK_UNITS: u32 = 240;
+const SUPPLIER_PRICE_CHANGE_DAY: u32 = 12;
+const DEFAULT_SUPPLIER: &str = "midwest-diesel";
+const ALT_SUPPLIER: &str = "northstar-parts";
+const MIDWEST_LEAD_DAYS: u32 = 2;
+const NORTHSTAR_LEAD_DAYS: u32 = 3;
+const AD_VISITORS_PER_SQRT_DOLLAR: f64 = 25.0;
+const AD_INITIAL_BUDGET: f64 = 160.0;
+const AD_TUNED_BUDGET: f64 = 60.0;
+const AD_ROAS_CUT_THRESHOLD: f64 = 3.5;
+const SUPPORT_COST_PER_TICKET: f64 = 6.0;
+const REFUND_FEE_USD: f64 = 8.0;
+const BASE_AVG_PRICE: f64 = 119.0;
 const HEADLINE_A: &str = "Shop Diesel Parts";
 const HEADLINE_B: &str = "Diesel Parts In Stock";
+
+fn default_supplier() -> String {
+    DEFAULT_SUPPLIER.to_string()
+}
+
+fn supplier_lead_days(supplier: &str) -> u32 {
+    if supplier == ALT_SUPPLIER {
+        NORTHSTAR_LEAD_DAYS
+    } else {
+        MIDWEST_LEAD_DAYS
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct Product {
@@ -69,6 +96,14 @@ struct SiteSpec {
     free_shipping_over_cents: Option<u64>,
     #[serde(default)]
     checkout_release: u32,
+    #[serde(default)]
+    returns_policy_enabled: bool,
+    #[serde(default)]
+    support_center_enabled: bool,
+    #[serde(default)]
+    ad_daily_budget_usd: f64,
+    #[serde(default = "default_supplier")]
+    supplier: String,
 }
 
 impl SiteSpec {
@@ -84,6 +119,10 @@ impl SiteSpec {
             headline: String::new(),
             seo_pages: 0,
             free_shipping_over_cents: None,
+            returns_policy_enabled: false,
+            support_center_enabled: false,
+            ad_daily_budget_usd: 0.0,
+            supplier: default_supplier(),
             checkout_release: 0,
         }
     }
@@ -100,6 +139,10 @@ impl SiteSpec {
             headline: HEADLINE_A.to_string(),
             seo_pages: 0,
             free_shipping_over_cents: None,
+            returns_policy_enabled: false,
+            support_center_enabled: false,
+            ad_daily_budget_usd: 0.0,
+            supplier: default_supplier(),
             checkout_release: 0,
         }
     }
@@ -116,6 +159,10 @@ impl SiteSpec {
             headline: HEADLINE_A.to_string(),
             seo_pages: 2,
             free_shipping_over_cents: None,
+            returns_policy_enabled: false,
+            support_center_enabled: false,
+            ad_daily_budget_usd: 0.0,
+            supplier: default_supplier(),
             checkout_release: 1,
         }
     }
@@ -133,6 +180,10 @@ impl SiteSpec {
             seo_pages: 6,
             free_shipping_over_cents: Some(15_000),
             checkout_release: 1,
+            returns_policy_enabled: false,
+            support_center_enabled: false,
+            ad_daily_budget_usd: 0.0,
+            supplier: default_supplier(),
         }
     }
 }
@@ -193,6 +244,27 @@ struct DailyMetrics {
     trust_signals: bool,
     seo_pages: u32,
     checkout_release: u32,
+    inventory_units: u32,
+    pending_inventory_units: u32,
+    pending_inventory_arrival_day: u32,
+    stockout_lost_orders: f64,
+    low_stock: bool,
+    stockout: bool,
+    refunded_orders: u32,
+    refunds_usd: f64,
+    support_tickets: u32,
+    support_cost_usd: f64,
+    ad_budget_usd: f64,
+    ad_spend_usd: f64,
+    paid_visitors: f64,
+    paid_orders: f64,
+    ad_revenue_usd: f64,
+    ad_roas: f64,
+    ad_contribution_usd: f64,
+    supplier_cost_multiplier: f64,
+    supplier: String,
+    returns_policy_enabled: bool,
+    support_center_enabled: bool,
     choice: Option<String>,
     winning_headline: Option<String>,
 }
@@ -207,6 +279,12 @@ struct HistoryRow {
     cumulative_net_usd: f64,
     streak: u32,
     outage: bool,
+    inventory: u32,
+    stockout_lost: f64,
+    refunds_usd: f64,
+    support_tickets: u32,
+    ad_spend_usd: f64,
+    ad_roas: f64,
     redirect: bool,
     products: usize,
     checkout: bool,
@@ -233,7 +311,30 @@ pub struct EmulatorReport {
     pub checkout_outage_days: u32,
     pub review_changes_requested: usize,
     pub skills_written: usize,
+    pub stockout_days: u32,
+    pub stockout_lost_orders: f64,
+    pub restock_orders: u32,
+    pub refunds_usd_total: f64,
+    pub support_tickets_total: u32,
+    pub ad_spend_total_usd: f64,
+    pub final_ad_budget_usd: f64,
+    pub final_supplier: String,
+    pub repriced: bool,
+    pub final_inventory_units: u32,
     pub home: PathBuf,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PendingPo {
+    units: u32,
+    arrival_day: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct InventoryOrder {
+    po_id: String,
+    units: u32,
+    supplier: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -249,6 +350,16 @@ struct World {
     profitable_streak: u32,
     max_profitable_streak: u32,
     outage_days: u32,
+    inventory_units: u32,
+    inventory_initialized: bool,
+    pending_po: Vec<PendingPo>,
+    last_po_id: Option<String>,
+    restock_orders_seen: u32,
+    stockout_days: u32,
+    total_stockout_lost_orders: f64,
+    total_refunds_usd: f64,
+    total_support_tickets: u32,
+    total_ad_spend_usd: f64,
 }
 
 impl World {
@@ -281,19 +392,47 @@ fn day_noise(day: u32) -> f64 {
 fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
     let spec = world.site.clone();
     let noise = day_noise(day);
-    let base_visitors = 420.0 + f64::from(spec.seo_pages.min(8)) * 30.0;
-    let visitors = base_visitors * noise;
+    let storefront_live = !spec.redirect_enabled && spec.storefront_enabled;
+    let ad_budget = spec.ad_daily_budget_usd.max(0.0);
+    let base_visitors = (420.0 + f64::from(spec.seo_pages.min(8)) * 30.0) * noise;
+    let paid_visitors = if storefront_live {
+        AD_VISITORS_PER_SQRT_DOLLAR * ad_budget.sqrt() * noise
+    } else {
+        0.0
+    };
+    let visitors = base_visitors + paid_visitors;
+    let outage_active = storefront_live
+        && spec.checkout_enabled
+        && day >= OUTAGE_START_DAY
+        && spec.checkout_release < CHECKOUT_RELEASE_FIXED;
+    let supplier_cost_multiplier = if day >= SUPPLIER_PRICE_CHANGE_DAY {
+        if spec.supplier == ALT_SUPPLIER {
+            1.12
+        } else {
+            1.35
+        }
+    } else {
+        1.0
+    };
     let mut engaged_sessions = 0.0;
     let mut orders = 0.0;
     let mut revenue = 0.0;
     let mut cogs = 0.0;
     let mut shipping = 0.0;
-    let outage_active = !spec.redirect_enabled
-        && spec.storefront_enabled
-        && spec.checkout_enabled
-        && day >= OUTAGE_START_DAY
-        && spec.checkout_release < CHECKOUT_RELEASE_FIXED;
-    if !spec.redirect_enabled && spec.storefront_enabled {
+    let mut avg_price = 0.0;
+    let mut avg_cost = 0.0;
+    let mut paid_orders = 0.0;
+    let mut ad_revenue = 0.0;
+    let mut stockout_lost = 0.0;
+    let mut stockout = false;
+    let mut low_stock = false;
+    let mut refunded_orders = 0u32;
+    let mut refunds_usd = 0.0;
+    let mut support_tickets = 0u32;
+    let mut support_cost = 0.0;
+    let ad_spend = if storefront_live { ad_budget } else { 0.0 };
+
+    if storefront_live {
         engaged_sessions = visitors.round();
         let n = spec.products.len() as f64;
         let catalog_factor = if n == 0.0 {
@@ -325,6 +464,26 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
                 }
             }
         };
+        if n > 0.0 {
+            avg_price = spec
+                .products
+                .iter()
+                .map(|p| p.price_cents as f64 / 100.0)
+                .sum::<f64>()
+                / n;
+            avg_cost = spec
+                .products
+                .iter()
+                .map(|p| p.cost_cents as f64 / 100.0)
+                .sum::<f64>()
+                / n
+                * supplier_cost_multiplier;
+        }
+        let price_factor = if avg_price > 0.0 {
+            (BASE_AVG_PRICE / avg_price).clamp(0.6, 1.2).powf(1.3)
+        } else {
+            1.0
+        };
         let conversion = 0.008
             * catalog_factor
             * checkout_factor
@@ -332,27 +491,76 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
             * contact_factor
             * seo_factor
             * shipping_factor
-            * headline_factor;
-        orders = (visitors * conversion).round().max(0.0);
-        if !spec.products.is_empty() && orders > 0.0 {
-            let avg_price = spec
-                .products
-                .iter()
-                .map(|p| p.price_cents as f64 / 100.0)
-                .sum::<f64>()
-                / n;
-            let avg_cost = spec
-                .products
-                .iter()
-                .map(|p| p.cost_cents as f64 / 100.0)
-                .sum::<f64>()
-                / n;
+            * headline_factor
+            * price_factor;
+        let base_demand = if checkout_factor > 0.0 && n > 0.0 && avg_price > 0.0 {
+            (base_visitors * conversion).round().max(0.0)
+        } else {
+            0.0
+        };
+        let paid_demand = if checkout_factor > 0.0 && n > 0.0 && avg_price > 0.0 {
+            (paid_visitors * conversion).round().max(0.0)
+        } else {
+            0.0
+        };
+        let total_demand = base_demand + paid_demand;
+        let available = world.inventory_units;
+        let fulfilled = total_demand.min(available as f64);
+        stockout_lost = total_demand - fulfilled;
+        world.inventory_units = available.saturating_sub(fulfilled as u32);
+        if stockout_lost > 0.0 {
+            stockout = true;
+            world.stockout_days += 1;
+            world.total_stockout_lost_orders += stockout_lost;
+        }
+        low_stock = storefront_live && world.inventory_units <= REORDER_THRESHOLD;
+        orders = fulfilled;
+        if orders > 0.0 && avg_price > 0.0 {
             revenue = orders * avg_price;
             cogs = orders * avg_cost;
             shipping = orders * 6.0;
         }
+        let paid_ratio = if total_demand > 0.0 {
+            fulfilled / total_demand
+        } else {
+            0.0
+        };
+        paid_orders = paid_demand * paid_ratio;
+        ad_revenue = paid_orders * avg_price;
+        let refund_rate = if spec.returns_policy_enabled && spec.trust_signals {
+            0.03
+        } else {
+            0.10
+        };
+        refunded_orders = if orders > 0.0 {
+            (orders * refund_rate + 0.5).floor() as u32
+        } else {
+            0
+        };
+        refunds_usd = refunded_orders as f64 * avg_price;
+        let support_rate = if spec.support_center_enabled {
+            0.03
+        } else {
+            0.08
+        };
+        let order_tickets = if orders > 0.0 {
+            (orders * support_rate + 0.5).floor() as u32
+        } else {
+            0
+        };
+        let extra_tickets =
+            if stockout_lost > 0.0 { 2 } else { 0 } + if outage_active { 2 } else { 0 };
+        support_tickets = order_tickets + extra_tickets;
+        support_cost = support_tickets as f64 * SUPPORT_COST_PER_TICKET;
     }
-    let net = revenue - cogs - shipping - DAILY_OVERHEAD;
+    let net = revenue
+        - refunds_usd
+        - refunded_orders as f64 * REFUND_FEE_USD
+        - cogs
+        - shipping
+        - support_cost
+        - ad_spend
+        - DAILY_OVERHEAD;
     world.cumulative_net_usd = round2(world.cumulative_net_usd + net);
     if net >= GOAL_TARGET_NET_PROFIT {
         world.profitable_streak += 1;
@@ -363,6 +571,22 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
     if outage_active {
         world.outage_days += 1;
     }
+    world.total_refunds_usd += refunds_usd;
+    world.total_support_tickets += support_tickets;
+    world.total_ad_spend_usd += ad_spend;
+    let pending_units: u32 = world.pending_po.iter().map(|p| p.units).sum();
+    let pending_arrival = world
+        .pending_po
+        .iter()
+        .map(|p| p.arrival_day)
+        .min()
+        .unwrap_or(0);
+    let ad_roas = if ad_spend > 0.0 {
+        round2(ad_revenue / ad_spend)
+    } else {
+        0.0
+    };
+    let ad_contribution = paid_orders * (avg_price - avg_cost - 6.0) - ad_spend;
     DailyMetrics {
         day,
         visitors,
@@ -383,46 +607,115 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
         trust_signals: spec.trust_signals,
         seo_pages: spec.seo_pages,
         checkout_release: spec.checkout_release,
+        inventory_units: world.inventory_units,
+        pending_inventory_units: pending_units,
+        pending_inventory_arrival_day: pending_arrival,
+        stockout_lost_orders: round2(stockout_lost),
+        low_stock,
+        stockout,
+        refunded_orders,
+        refunds_usd: round2(refunds_usd),
+        support_tickets,
+        support_cost_usd: round2(support_cost),
+        ad_budget_usd: ad_budget,
+        ad_spend_usd: round2(ad_spend),
+        paid_visitors,
+        paid_orders,
+        ad_revenue_usd: round2(ad_revenue),
+        ad_roas,
+        ad_contribution_usd: round2(ad_contribution),
+        supplier_cost_multiplier,
+        supplier: spec.supplier.clone(),
+        returns_policy_enabled: spec.returns_policy_enabled,
+        support_center_enabled: spec.support_center_enabled,
         choice: world.current_choice.clone(),
         winning_headline: world.winning_headline.clone(),
     }
 }
 
 fn feedback_body(m: &DailyMetrics) -> String {
-    let signal = if m.outage_active {
-        "Payment provider outage: checkout returns HTTP 500 and no orders can complete. Fix the checkout release.".to_string()
-    } else if m.redirect_enabled {
-        "Visitors report landing on diesel.parts and being forwarded to another site before they can shop.".to_string()
+    let mut signals: Vec<String> = Vec::new();
+    if m.outage_active {
+        signals.push("Payment provider outage: checkout returns HTTP 500 and no orders can complete. Fix the checkout release.".to_string());
+    }
+    if m.redirect_enabled {
+        signals.push("Visitors report landing on diesel.parts and being forwarded to another site before they can shop.".to_string());
     } else if !m.checkout_enabled {
-        format!(
+        signals.push(format!(
             "{} visitors reached the catalog, but there is no checkout — browsers leave without ordering.",
             m.engaged_sessions
-        )
-    } else if m.orders == 0.0 {
-        "Traffic reached the storefront but no orders were completed today.".to_string()
-    } else if m.net_profit_usd < GOAL_TARGET_NET_PROFIT {
-        format!(
-            "{} orders arrived; customers like the catalog but the site still misses the profit goal. Current headline variant: {:?}.",
-            m.orders, m.choice
-        )
-    } else if m.cumulative_net_usd < GOAL_TARGET_CUMULATIVE_PROFIT {
-        format!(
-            "Daily net profit is ${:.2} (above target ${:.2}) but cumulative profit is still ${:.2}; keep the profitable streak going to recover startup losses.",
-            m.net_profit_usd, GOAL_TARGET_NET_PROFIT, m.cumulative_net_usd
-        )
-    } else if m.profitable_streak < PROFITABLE_STREAK_REQUIRED {
-        format!(
-            "Daily net profit is ${:.2} for {} consecutive day(s); sustain at least {} profitable days before closing the goal.",
-            m.net_profit_usd, m.profitable_streak, PROFITABLE_STREAK_REQUIRED
-        )
-    } else {
-        format!(
-            "{} orders closed today and daily net profit is ${:.2} (streak {} day(s), cumulative ${:.2}). Customers say the store finally feels trustworthy.",
-            m.orders, m.net_profit_usd, m.profitable_streak, m.cumulative_net_usd
-        )
-    };
+        ));
+    }
+    if m.stockout_lost_orders > 0.0 {
+        signals.push(format!(
+            "STOCKOUT: {:.0} orders could not be fulfilled because inventory hit zero; place a restock purchase order.",
+            m.stockout_lost_orders
+        ));
+    } else if m.low_stock {
+        signals.push(format!(
+            "Low inventory: {} units left (reorder threshold {}). Place a purchase order before the next sales day.",
+            m.inventory_units, REORDER_THRESHOLD
+        ));
+    }
+    if m.pending_inventory_units > 0 {
+        signals.push(format!(
+            "Restock in transit: {} units arriving on simulated day {}.",
+            m.pending_inventory_units, m.pending_inventory_arrival_day
+        ));
+    }
+    if m.supplier_cost_multiplier > 1.2 {
+        signals.push(format!(
+            "Supplier price increase: {} parts cost multiplier is {:.2} (up from 1.00); margins are compressed. Consider switching to {} or repricing.",
+            m.supplier, m.supplier_cost_multiplier, ALT_SUPPLIER
+        ));
+    }
+    if !m.returns_policy_enabled || !m.support_center_enabled {
+        signals.push(format!(
+            "Refunds and support load: {} refunded order(s) costing ${:.2} plus {} support ticket(s) costing ${:.2}; returns policy={}, support center={}.",
+            m.refunded_orders, m.refunds_usd, m.support_tickets, m.support_cost_usd,
+            m.returns_policy_enabled, m.support_center_enabled
+        ));
+    }
+    if m.ad_spend_usd > 0.0 && m.ad_roas > 0.0 && m.ad_roas < AD_ROAS_CUT_THRESHOLD {
+        signals.push(format!(
+            "Paid ads show diminishing returns: ${:.2}/day spend produced {:.1} paid orders and ${:.2} revenue (ROAS {:.2}). Consider lowering the daily budget.",
+            m.ad_spend_usd, m.paid_orders, m.ad_revenue_usd, m.ad_roas
+        ));
+    }
+    if m.orders == 0.0 && signals.is_empty() {
+        signals
+            .push("Traffic reached the storefront but no orders were completed today.".to_string());
+    }
+    if signals.is_empty() {
+        if m.net_profit_usd < GOAL_TARGET_NET_PROFIT {
+            signals.push(format!(
+                "{} orders arrived; customers like the catalog but the site still misses the profit goal. Current headline variant: {:?}.",
+                m.orders, m.choice
+            ));
+        } else if m.cumulative_net_usd < GOAL_TARGET_CUMULATIVE_PROFIT {
+            signals.push(format!(
+                "Daily net profit is ${:.2} (above target ${:.2}) but cumulative profit is still ${:.2}; keep the profitable streak going to recover startup losses.",
+                m.net_profit_usd, GOAL_TARGET_NET_PROFIT, m.cumulative_net_usd
+            ));
+        } else if m.profitable_streak < PROFITABLE_STREAK_REQUIRED {
+            signals.push(format!(
+                "Daily net profit is ${:.2} for {} consecutive day(s); sustain at least {} profitable days before closing the goal.",
+                m.net_profit_usd, m.profitable_streak, PROFITABLE_STREAK_REQUIRED
+            ));
+        } else {
+            signals.push(format!(
+                "{} orders closed today and daily net profit is ${:.2} (streak {} day(s), cumulative ${:.2}). Customers say the store finally feels trustworthy.",
+                m.orders, m.net_profit_usd, m.profitable_streak, m.cumulative_net_usd
+            ));
+        }
+    }
+    let signal_lines = signals
+        .iter()
+        .map(|s| format!("- {s}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
-        "Simulated outside-world feedback — day {}\n\nredirect: {}\nstorefront: {}\nproducts: {}\ncheckout: {}\ntrust_signals: {}\nseo_pages: {}\ncheckout_release: {}\nheadline: {}\nchoice: {}\nwinning_headline: {}\nvisitors: {:.2}\nengaged_sessions: {:.0}\norders: {:.0}\nrevenue_usd: {:.2}\ncogs_usd: {:.2}\nshipping_usd: {:.2}\nnet_profit_usd: {:.2}\ncumulative_net_usd: {:.2}\nprofitable_streak: {}\noutage: {}\n\nSignal:\n- {}",
+        "Simulated outside-world feedback — day {}\n\nredirect: {}\nstorefront: {}\nproducts: {}\ncheckout: {}\ntrust_signals: {}\nseo_pages: {}\ncheckout_release: {}\nreturns_policy_enabled: {}\nsupport_center_enabled: {}\nheadline: {}\nchoice: {}\nwinning_headline: {}\nvisitors: {:.2}\nengaged_sessions: {:.0}\norders: {:.0}\nrevenue_usd: {:.2}\ncogs_usd: {:.2}\nshipping_usd: {:.2}\nrefunded_orders: {}\nrefunds_usd: {:.2}\nsupport_tickets: {}\nsupport_cost_usd: {:.2}\nad_budget_usd: {:.2}\nad_spend_usd: {:.2}\npaid_visitors: {:.0}\npaid_orders: {:.1}\nad_revenue_usd: {:.2}\nad_roas: {:.2}\nad_contribution_usd: {:.2}\ninventory_units: {}\npending_inventory_units: {}\npending_inventory_arrival_day: {}\nstockout: {}\nstockout_lost_orders: {:.2}\nlow_stock: {}\nsupplier: {}\nsupplier_cost_multiplier: {:.2}\nnet_profit_usd: {:.2}\ncumulative_net_usd: {:.2}\nprofitable_streak: {}\noutage: {}\n\nSignal:\n{}",
         m.day,
         m.redirect_enabled,
         m.storefront_enabled,
@@ -431,6 +724,8 @@ fn feedback_body(m: &DailyMetrics) -> String {
         m.trust_signals,
         m.seo_pages,
         m.checkout_release,
+        m.returns_policy_enabled,
+        m.support_center_enabled,
         m.headline_or_unknown(),
         m.choice.as_deref().unwrap_or("-"),
         m.winning_headline.as_deref().unwrap_or("-"),
@@ -440,11 +735,30 @@ fn feedback_body(m: &DailyMetrics) -> String {
         m.revenue_usd,
         m.cogs_usd,
         m.shipping_usd,
+        m.refunded_orders,
+        m.refunds_usd,
+        m.support_tickets,
+        m.support_cost_usd,
+        m.ad_budget_usd,
+        m.ad_spend_usd,
+        m.paid_visitors,
+        m.paid_orders,
+        m.ad_revenue_usd,
+        m.ad_roas,
+        m.ad_contribution_usd,
+        m.inventory_units,
+        m.pending_inventory_units,
+        m.pending_inventory_arrival_day,
+        m.stockout,
+        m.stockout_lost_orders,
+        m.low_stock,
+        m.supplier,
+        m.supplier_cost_multiplier,
         m.net_profit_usd,
         m.cumulative_net_usd,
         m.profitable_streak,
         m.outage_active,
-        signal
+        signal_lines
     )
 }
 
@@ -474,6 +788,20 @@ struct Feedback {
     cumulative_net_usd: f64,
     profitable_streak: u32,
     outage_active: bool,
+    inventory_units: u32,
+    pending_inventory_units: u32,
+    stockout_lost_orders: f64,
+    low_stock: bool,
+    stockout: bool,
+    returns_policy_enabled: bool,
+    support_center_enabled: bool,
+    refunds_usd: f64,
+    support_tickets: u32,
+    ad_spend_usd: f64,
+    ad_roas: f64,
+    ad_contribution_usd: f64,
+    supplier: String,
+    supplier_cost_multiplier: f64,
 }
 
 fn feedback_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
@@ -506,6 +834,22 @@ fn parse_feedback(body: &str) -> Option<Feedback> {
         cumulative_net_usd: parse_f64("cumulative_net_usd")?,
         profitable_streak: parse_u32("profitable_streak")?,
         outage_active: bool_field("outage"),
+        inventory_units: parse_u32("inventory_units")?,
+        pending_inventory_units: parse_u32("pending_inventory_units")?,
+        stockout_lost_orders: parse_f64("stockout_lost_orders")?,
+        low_stock: bool_field("low_stock"),
+        stockout: bool_field("stockout"),
+        returns_policy_enabled: bool_field("returns_policy_enabled"),
+        support_center_enabled: bool_field("support_center_enabled"),
+        refunds_usd: parse_f64("refunds_usd")?,
+        support_tickets: parse_u32("support_tickets")?,
+        ad_spend_usd: parse_f64("ad_spend_usd")?,
+        ad_roas: parse_f64("ad_roas")?,
+        ad_contribution_usd: parse_f64("ad_contribution_usd")?,
+        supplier: feedback_field(body, "supplier")
+            .unwrap_or(DEFAULT_SUPPLIER)
+            .to_string(),
+        supplier_cost_multiplier: parse_f64("supplier_cost_multiplier")?,
     })
 }
 
@@ -522,6 +866,12 @@ fn begin_day(
         .rev()
         .find(|d| d.owner_kind == "company" && d.key == "diesel-site-spec")
         .and_then(|d| serde_json::from_str::<SiteSpec>(&d.body).ok());
+    let inventory_order = state
+        .documents
+        .iter()
+        .rev()
+        .find(|d| d.owner_kind == "company" && d.key == "inventory-order")
+        .and_then(|d| serde_json::from_str::<InventoryOrder>(&d.body).ok());
     let mut desired_review: Vec<(String, String)> = Vec::new();
     let (metrics, feedback) = {
         let mut w = world
@@ -530,6 +880,31 @@ fn begin_day(
         w.day = day;
         if let Some(spec) = spec_from_doc {
             w.site = spec;
+        }
+        if w.site.storefront_enabled && !w.inventory_initialized {
+            w.inventory_units = INITIAL_INVENTORY_UNITS;
+            w.inventory_initialized = true;
+        }
+        if let Some(order) = &inventory_order {
+            if w.last_po_id.as_deref() != Some(order.po_id.as_str()) {
+                let lead = supplier_lead_days(&w.site.supplier);
+                w.pending_po.push(PendingPo {
+                    units: order.units,
+                    arrival_day: day + lead.saturating_sub(1),
+                });
+                w.last_po_id = Some(order.po_id.clone());
+                w.restock_orders_seen += 1;
+            }
+        }
+        let arrived: u32 = w
+            .pending_po
+            .iter()
+            .filter(|p| p.arrival_day <= day)
+            .map(|p| p.units)
+            .sum();
+        if arrived > 0 {
+            w.inventory_units = w.inventory_units.saturating_add(arrived);
+            w.pending_po.retain(|p| p.arrival_day > day);
         }
         let running: Vec<_> = state
             .experiments
@@ -1017,6 +1392,16 @@ fn site_spec_step(
     None
 }
 
+fn parse_dollar_amount(text: &str) -> Option<f64> {
+    let idx = text.find('$')?;
+    let rest = &text[idx + 1..];
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    digits.parse::<f64>().ok()
+}
+
 fn decide_brain(messages: &[Value], state: &CompanyState) -> Value {
     let called_tools = called_names(messages);
     let prompt = messages
@@ -1143,10 +1528,14 @@ fn decide_brain(messages: &[Value], state: &CompanyState) -> Value {
             .find(|a| a.name == "Devon")
             .map(|a| a.id.clone());
         let has_task = |title: &str| state.tasks.iter().any(|t| t.title == title);
-        if fb.outage_active
-            && !has_task("Fix diesel.parts checkout outage")
-            && !called(&called_tools, "flywheel_create_task")
-        {
+        let site_complete = !fb.redirect_enabled
+            && fb.storefront_enabled
+            && fb.checkout_enabled
+            && fb.trust_signals
+            && fb.products >= 4
+            && fb.seo_pages >= 4
+            && !fb.outage_active;
+        if fb.outage_active && !has_task("Fix diesel.parts checkout outage") {
             if let Some(dev) = &dev_id {
                 return tool_response(
                     messages,
@@ -1161,10 +1550,69 @@ fn decide_brain(messages: &[Value], state: &CompanyState) -> Value {
                 );
             }
         }
-        if fb.redirect_enabled
-            && !has_task("Fix diesel.parts redirect")
-            && !called(&called_tools, "flywheel_create_task")
+        if !fb.redirect_enabled
+            && fb.storefront_enabled
+            && fb.checkout_enabled
+            && fb.trust_signals
+            && (!fb.returns_policy_enabled || !fb.support_center_enabled)
+            && (fb.refunds_usd > 0.0 || fb.support_tickets > 0)
+            && !has_task("Improve diesel.parts support and returns")
         {
+            if let Some(dev) = &dev_id {
+                return tool_response(
+                    messages,
+                    "flywheel_create_task",
+                    json!({
+                        "title": "Improve diesel.parts support and returns",
+                        "description": "Customers are filing refunds and support tickets. Add a returns policy and a support center to the diesel.parts site spec to cut refunds and ticket volume.",
+                        "assigneeAgentId": dev,
+                        "parentTaskId": null
+                    }),
+                );
+            }
+        }
+        if (fb.low_stock || fb.stockout || fb.stockout_lost_orders > 0.0)
+            && fb.pending_inventory_units == 0
+            && !has_task("Restock diesel.parts inventory")
+        {
+            if let Some(dev) = &dev_id {
+                return tool_response(
+                    messages,
+                    "flywheel_create_task",
+                    json!({
+                        "title": "Restock diesel.parts inventory",
+                        "description": format!(
+                            "Inventory is {} units and {:.0} orders were lost to stockouts. Place a purchase order for {} units with the current supplier and publish the inventory order document.",
+                            fb.inventory_units, fb.stockout_lost_orders, RESTOCK_UNITS
+                        ),
+                        "assigneeAgentId": dev,
+                        "parentTaskId": null,
+                        "priority": 3
+                    }),
+                );
+            }
+        }
+        if fb.supplier != ALT_SUPPLIER
+            && fb.supplier_cost_multiplier > 1.2
+            && !has_task("Switch diesel.parts supplier to Northstar and reprice")
+        {
+            if let Some(dev) = &dev_id {
+                return tool_response(
+                    messages,
+                    "flywheel_create_task",
+                    json!({
+                        "title": "Switch diesel.parts supplier to Northstar and reprice",
+                        "description": format!(
+                            "Supplier {} raised parts costs to {:.2}x. Switch to {} and raise catalog prices 10% to protect margin.",
+                            fb.supplier, fb.supplier_cost_multiplier, ALT_SUPPLIER
+                        ),
+                        "assigneeAgentId": dev,
+                        "parentTaskId": null
+                    }),
+                );
+            }
+        }
+        if fb.redirect_enabled && !has_task("Fix diesel.parts redirect") {
             if let Some(dev) = &dev_id {
                 return tool_response(
                     messages,
@@ -1181,7 +1629,6 @@ fn decide_brain(messages: &[Value], state: &CompanyState) -> Value {
         if !fb.redirect_enabled
             && (!fb.checkout_enabled || fb.products < 4)
             && !has_task("Complete diesel.parts storefront")
-            && !called(&called_tools, "flywheel_create_task")
         {
             if let Some(dev) = &dev_id {
                 return tool_response(
@@ -1196,13 +1643,43 @@ fn decide_brain(messages: &[Value], state: &CompanyState) -> Value {
                 );
             }
         }
-        let site_complete = !fb.redirect_enabled
-            && fb.storefront_enabled
-            && fb.checkout_enabled
-            && fb.trust_signals
-            && fb.products >= 4
-            && fb.seo_pages >= 4
-            && !fb.outage_active;
+        let running_experiment = state.experiments.iter().any(|e| e.status == "running");
+        let experiment_kept = state.experiments.iter().any(|e| e.status == "kept");
+        if site_complete && !fb.outage_active && !running_experiment && experiment_kept {
+            let current_ad = current_site_spec(state)
+                .map(|s| s.ad_daily_budget_usd)
+                .unwrap_or(0.0);
+            let desired_ad = if fb.ad_spend_usd <= 0.0 && current_ad <= 0.0 {
+                Some(AD_INITIAL_BUDGET)
+            } else if current_ad > AD_TUNED_BUDGET
+                && fb.ad_spend_usd > 0.0
+                && (fb.ad_roas < AD_ROAS_CUT_THRESHOLD || fb.ad_contribution_usd < 0.0)
+            {
+                Some(AD_TUNED_BUDGET)
+            } else {
+                None
+            };
+            if let Some(target) = desired_ad {
+                let title = format!("Adjust diesel.parts ad spend to ${}", target as u32);
+                if !has_task(&title) {
+                    if let Some(dev) = &dev_id {
+                        return tool_response(
+                            messages,
+                            "flywheel_create_task",
+                            json!({
+                                "title": title,
+                                "description": format!(
+                                    "Review ROAS in external-feedback and set the daily ad budget to ${target:.0}. Paid traffic has diminishing returns; cut spend if ROAS falls below {:.1}.",
+                                    AD_ROAS_CUT_THRESHOLD
+                                ),
+                                "assigneeAgentId": dev,
+                                "parentTaskId": null
+                            }),
+                        );
+                    }
+                }
+            }
+        }
         if site_complete
             && state.experiments.is_empty()
             && !called(&called_tools, "flywheel_start_experiment")
@@ -1264,6 +1741,179 @@ fn decide_brain(messages: &[Value], state: &CompanyState) -> Value {
             );
         }
         return final_response("Checkout hotfix deployed.");
+    }
+
+    if title.starts_with("Improve diesel.parts support and returns") {
+        if let Some(v) = site_spec_step(messages, &called_tools, state) {
+            return v;
+        }
+        if !called(&called_tools, "flywheel_upsert_document") {
+            let mut spec = site_spec_from_messages(messages)
+                .or_else(|| current_site_spec(state))
+                .unwrap_or_else(SiteSpec::full_storefront);
+            spec.returns_policy_enabled = true;
+            spec.support_center_enabled = true;
+            let body = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+            return tool_response(
+                messages,
+                "flywheel_upsert_document",
+                json!({
+                    "ownerKind": "company",
+                    "ownerId": "company",
+                    "key": "diesel-site-spec",
+                    "title": "diesel.parts site spec",
+                    "body": body,
+                    "summary": "add returns policy and support center"
+                }),
+            );
+        }
+        if !called(&called_tools, "flywheel_update_task") {
+            return tool_response(
+                messages,
+                "flywheel_update_task",
+                json!({
+                    "status": "done",
+                    "resolution": "Added a 30-day returns policy and support center to reduce refunds and ticket volume."
+                }),
+            );
+        }
+        return final_response("Support and returns policies published.");
+    }
+
+    if title.starts_with("Restock diesel.parts inventory") {
+        if let Some(v) = site_spec_step(messages, &called_tools, state) {
+            return v;
+        }
+        if !called(&called_tools, "flywheel_upsert_document") {
+            let spec = site_spec_from_messages(messages)
+                .or_else(|| current_site_spec(state))
+                .unwrap_or_else(SiteSpec::full_storefront);
+            let order = InventoryOrder {
+                po_id: format!("PO-{}", task.identifier),
+                units: RESTOCK_UNITS,
+                supplier: spec.supplier.clone(),
+            };
+            let body = serde_json::to_string(&order).unwrap_or_else(|_| "{}".into());
+            return tool_response(
+                messages,
+                "flywheel_upsert_document",
+                json!({
+                    "ownerKind": "company",
+                    "ownerId": "company",
+                    "key": "inventory-order",
+                    "title": "diesel.parts inventory purchase order",
+                    "body": body,
+                    "summary": format!(
+                        "purchase order {} for {} units with {}",
+                        order.po_id, order.units, order.supplier
+                    )
+                }),
+            );
+        }
+        if !called(&called_tools, "flywheel_update_task") {
+            return tool_response(
+                messages,
+                "flywheel_update_task",
+                json!({
+                    "status": "done",
+                    "resolution": format!(
+                        "Placed purchase order {} for {} units with supplier {} (lead time {} days).",
+                        format!("PO-{}", task.identifier),
+                        RESTOCK_UNITS,
+                        site_spec_from_messages(messages)
+                            .or_else(|| current_site_spec(state))
+                            .map(|s| s.supplier)
+                            .unwrap_or_else(default_supplier),
+                        supplier_lead_days(
+                            &site_spec_from_messages(messages)
+                                .or_else(|| current_site_spec(state))
+                                .map(|s| s.supplier)
+                                .unwrap_or_else(default_supplier)
+                        )
+                    )
+                }),
+            );
+        }
+        return final_response("Inventory purchase order placed.");
+    }
+
+    if title.starts_with("Switch diesel.parts supplier") {
+        if let Some(v) = site_spec_step(messages, &called_tools, state) {
+            return v;
+        }
+        if !called(&called_tools, "flywheel_upsert_document") {
+            let mut spec = site_spec_from_messages(messages)
+                .or_else(|| current_site_spec(state))
+                .unwrap_or_else(SiteSpec::full_storefront);
+            spec.supplier = ALT_SUPPLIER.to_string();
+            let base_catalog = product_catalog();
+            for product in &mut spec.products {
+                if let Some(base) = base_catalog.iter().find(|b| b.sku == product.sku) {
+                    product.price_cents = (base.price_cents as f64 * 1.10).round() as u64;
+                }
+            }
+            let body = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+            return tool_response(
+                messages,
+                "flywheel_upsert_document",
+                json!({
+                    "ownerKind": "company",
+                    "ownerId": "company",
+                    "key": "diesel-site-spec",
+                    "title": "diesel.parts site spec",
+                    "body": body,
+                    "summary": "switch to northstar-parts and raise catalog prices 10%"
+                }),
+            );
+        }
+        if !called(&called_tools, "flywheel_update_task") {
+            return tool_response(
+                messages,
+                "flywheel_update_task",
+                json!({
+                    "status": "done",
+                    "resolution": "Switched to northstar-parts supply contract and repriced catalog +10%."
+                }),
+            );
+        }
+        return final_response("Supplier switched and catalog repriced.");
+    }
+
+    if title.starts_with("Adjust diesel.parts ad spend") {
+        if let Some(v) = site_spec_step(messages, &called_tools, state) {
+            return v;
+        }
+        let target = parse_dollar_amount(title).unwrap_or(AD_TUNED_BUDGET);
+        if !called(&called_tools, "flywheel_upsert_document") {
+            let mut spec = site_spec_from_messages(messages)
+                .or_else(|| current_site_spec(state))
+                .unwrap_or_else(SiteSpec::full_storefront);
+            spec.ad_daily_budget_usd = target;
+            let body = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+            return tool_response(
+                messages,
+                "flywheel_upsert_document",
+                json!({
+                    "ownerKind": "company",
+                    "ownerId": "company",
+                    "key": "diesel-site-spec",
+                    "title": "diesel.parts site spec",
+                    "body": body,
+                    "summary": format!("set daily ad budget to ${target:.0}")
+                }),
+            );
+        }
+        if !called(&called_tools, "flywheel_update_task") {
+            return tool_response(
+                messages,
+                "flywheel_update_task",
+                json!({
+                    "status": "done",
+                    "resolution": format!("Set daily ad budget to ${target:.0} based on ROAS feedback.")
+                }),
+            );
+        }
+        return final_response("Ad budget updated.");
     }
 
     if title.starts_with("Fix diesel.parts redirect") {
@@ -1490,7 +2140,7 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
     setup_company(&store, &base_url)?;
     println!("diesel.parts emulator — home {}", home.display());
     println!(
-        "day | redir | prod | chk | rel | trust | seo | choice | engaged | orders | revenue | net | cum | strk | out | runs | experiment | goal"
+        "day | redir | prod | chk | rel | trust | seo | choice | inv | stock | orders | revenue | refunds | tix | ads | roas | net | cum | strk | supplier | out | runs | experiment | goal"
     );
     let max_days = 30u32;
     let mut succeeded = false;
@@ -1524,7 +2174,7 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "{:>3} | {:<5} | {:>4} | {:<3} | {:>3} | {:<5} | {:>3} | {:<6} | {:>7.0} | {:>6.0} | ${:>7.2} | ${:>7.2} | ${:>8.2} | {:>4} | {:<3} | {:>4} | {} | {}",
+            "{:>3} | {:<5} | {:>4} | {:<3} | {:>3} | {:<5} | {:>3} | {:<6} | {:>3} | {:<5} | {:>6.0} | ${:>7.2} | ${:>6.2} | {:>3} | ${:>5.2} | {:>4.2} | ${:>7.2} | ${:>8.2} | {:>4} | {:<8} | {:<3} | {:>4} | {} | {}",
             day,
             m.redirect_enabled.to_string(),
             m.products,
@@ -1533,12 +2183,26 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
             m.trust_signals.to_string(),
             m.seo_pages,
             m.choice.as_deref().unwrap_or("-"),
-            m.engaged_sessions,
+            m.inventory_units,
+            if m.stockout_lost_orders > 0.0 {
+                format!("-{:.0}", m.stockout_lost_orders)
+            } else {
+                "-".to_string()
+            },
             m.orders,
             m.revenue_usd,
+            m.refunds_usd,
+            m.support_tickets,
+            m.ad_spend_usd,
+            m.ad_roas,
             m.net_profit_usd,
             m.cumulative_net_usd,
             m.profitable_streak,
+            if m.supplier == ALT_SUPPLIER {
+                "northstar"
+            } else {
+                "midwest"
+            },
             if m.outage_active { "yes" } else { "-" },
             report.runs.len(),
             if experiment_status.is_empty() {
@@ -1585,6 +2249,12 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
             cumulative_net_usd: m.cumulative_net_usd,
             streak: m.profitable_streak,
             outage: m.outage_active,
+            inventory: m.inventory_units,
+            stockout_lost: m.stockout_lost_orders,
+            refunds_usd: m.refunds_usd,
+            support_tickets: m.support_tickets,
+            ad_spend_usd: m.ad_spend_usd,
+            ad_roas: m.ad_roas,
             redirect: m.redirect_enabled,
             products: m.products,
             checkout: m.checkout_enabled,
@@ -1666,6 +2336,18 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
     println!("  review changes requested: {review_changes_requested}");
     println!("  skills written: {skills_written}");
     println!(
+        "  stockout days: {} · lost orders: {:.0} · restock orders: {}",
+        world_snapshot.stockout_days,
+        world_snapshot.total_stockout_lost_orders,
+        world_snapshot.restock_orders_seen
+    );
+    println!(
+        "  refunds: ${:.2} · support tickets: {} · ad spend: ${:.2}",
+        world_snapshot.total_refunds_usd,
+        world_snapshot.total_support_tickets,
+        world_snapshot.total_ad_spend_usd
+    );
+    println!(
         "  cumulative net profit: ${:.2} · profitable streak: {}",
         world_snapshot.today.cumulative_net_usd, world_snapshot.today.profitable_streak
     );
@@ -1687,6 +2369,31 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
     let profitable_streak = world_snapshot.today.profitable_streak;
     let checkout_outage_days = world_snapshot.outage_days;
     let final_day = world_snapshot.day;
+    let stockout_days = world_snapshot.stockout_days;
+    let stockout_lost_orders = round2(world_snapshot.total_stockout_lost_orders);
+    let restock_orders = world_snapshot.restock_orders_seen;
+    let refunds_usd_total = round2(world_snapshot.total_refunds_usd);
+    let support_tickets_total = world_snapshot.total_support_tickets;
+    let ad_spend_total_usd = round2(world_snapshot.total_ad_spend_usd);
+    let final_inventory_units = world_snapshot.inventory_units;
+    let final_spec = current_site_spec(&state);
+    let final_ad_budget_usd = final_spec
+        .as_ref()
+        .map(|s| s.ad_daily_budget_usd)
+        .unwrap_or(0.0);
+    let final_supplier = final_spec
+        .as_ref()
+        .map(|s| s.supplier.clone())
+        .unwrap_or_else(default_supplier);
+    let base_catalog = product_catalog();
+    let repriced = final_spec.as_ref().is_some_and(|s| {
+        s.products.iter().any(|p| {
+            base_catalog
+                .iter()
+                .find(|b| b.sku == p.sku)
+                .is_some_and(|b| p.price_cents > b.price_cents)
+        })
+    });
     let goal_status = state
         .goals
         .first()
@@ -1719,6 +2426,16 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
         checkout_outage_days,
         review_changes_requested,
         skills_written,
+        stockout_days,
+        stockout_lost_orders,
+        restock_orders,
+        refunds_usd_total,
+        support_tickets_total,
+        ad_spend_total_usd,
+        final_ad_budget_usd,
+        final_supplier,
+        repriced,
+        final_inventory_units,
         home,
     })
 }

@@ -1615,10 +1615,13 @@ Surfaces and wiring:
   `examples/support/diesel_parts_emulator.rs` + `tests/diesel_parts_emulator.rs` simulate a
   `diesel.parts` startup (redirect → basic storefront → draft review changes → trust/SEO/shipping
   revision → approval → headline experiment with 6 days / min 3 samples → 2-day checkout outage
-  hotfix → winning B headline → 3-day profitable streak + cumulative loss recovery → goal met day
-  16 at $205/day) through the real scheduler/routines/tools/readings/experiments/reviews with a
-  scripted local model server that only sees company state/tool results, never hidden world state;
-  documented in `docs/DIESEL_PARTS_EMULATOR.md`.
+  hotfix → inventory/stockout with purchase-order restock → refunds/support tickets + returns
+  policy/support center → supplier price shock + switch to `northstar-parts` + 10% reprice → paid
+  ads with diminishing returns, $160/day ROAS 3.27 cut to $60/day ROAS 6.55 → winning B headline →
+  6-day profitable streak + cumulative loss recovery → goal met day 19 at $276.14/day) through the
+  real scheduler/routines/tools/readings/experiments/reviews with a scripted local model server
+  that only sees company state/tool results, never hidden world state; documented in
+  `docs/DIESEL_PARTS_EMULATOR.md`.
 - Validation: 57 company unit tests (including harness validation/args/stream parsers/env
   identity/availability) + `tests/company.rs` (11 e2e tests with scripted local model server,
   review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio, process harness

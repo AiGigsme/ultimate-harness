@@ -232,13 +232,17 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
 
 - `examples/diesel_parts_emulator.rs` + `examples/support/diesel_parts_emulator.rs` +
   `docs/DIESEL_PARTS_EMULATOR.md`: simulated `diesel.parts` startup starting as a redirect; the real
-  company scheduler/routines/`uh_local` runs/tools/readings/experiments/review job/incident fix
-  drive it through a reviewed storefront, a 2-day payment-provider checkout outage, noisy demand,
-  contaminated-but-resolved A/B medians, and sustained profitability (4-day streak, cumulative
-  profit $130 recovered startup losses) with the goal met on simulated day 16. The scripted model
-  only consumes company state and documents via tools, never the hidden world struct.
-  `tests/diesel_parts_emulator.rs` runs the same simulation under `cargo test` and asserts the
-  outage/review/skill/streak/cumulative/task/reading outcomes.
+  company scheduler/routines/`uh_local` runs/tools/readings/experiments/review job/incident fixes
+  drive it through a reviewed storefront, a 2-day payment checkout outage, noisy demand,
+  contaminated-but-resolved A/B medians, and operational realism: initial inventory (32 units) with
+  low-stock alerts and a stockout (day 12, 6 lost orders) + purchase-order restock delivery (240
+  units, lead time), refunds/support tickets with returns-policy and support-center fixes, a
+  supplier price shock (Midwest 1.35x) with switch to `northstar-parts` + 10% catalog reprice, and
+  paid ads with diminishing returns ($160/day ROAS 3.27 cut to $60/day ROAS 6.55). Goal met on day
+  19 (`$276.14/day`, 6-day streak, cumulative `$219.88`); final totals 48/48 tasks, 95 readings,
+  3 documents, $119 refunds, 7 support tickets, $440 ad spend. The scripted model only consumes
+  company state/documents via tools, never hidden world struct. `tests/diesel_parts_emulator.rs`
+  runs the same simulation under `cargo test` and asserts all of these outcomes.
 
 ## Verification (v0.30.0 + external harness adapters on main)
 

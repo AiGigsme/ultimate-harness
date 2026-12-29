@@ -50,8 +50,50 @@ fn diesel_parts_emulator_reaches_sustainable_profitability() {
         "skills {}",
         report.skills_written
     );
-    assert!(report.readings >= 75, "readings {}", report.readings);
-    assert!(report.tasks_total >= 30, "tasks {}", report.tasks_total);
+    assert!(
+        report.stockout_days >= 1,
+        "stockout days {}",
+        report.stockout_days
+    );
+    assert!(
+        report.stockout_lost_orders >= 1.0,
+        "lost orders {}",
+        report.stockout_lost_orders
+    );
+    assert!(
+        report.restock_orders >= 1,
+        "restock orders {}",
+        report.restock_orders
+    );
+    assert!(
+        report.refunds_usd_total > 0.0,
+        "refunds ${}",
+        report.refunds_usd_total
+    );
+    assert!(
+        report.support_tickets_total >= 1,
+        "support tickets {}",
+        report.support_tickets_total
+    );
+    assert!(
+        report.ad_spend_total_usd > 0.0,
+        "ad spend ${}",
+        report.ad_spend_total_usd
+    );
+    assert!(
+        report.final_ad_budget_usd > 0.0 && report.final_ad_budget_usd <= 100.0,
+        "final ad budget ${}",
+        report.final_ad_budget_usd
+    );
+    assert_eq!(report.final_supplier, "northstar-parts");
+    assert!(report.repriced, "catalog was not repriced");
+    assert!(
+        report.final_inventory_units > 0,
+        "inventory {}",
+        report.final_inventory_units
+    );
+    assert!(report.readings >= 90, "readings {}", report.readings);
+    assert!(report.tasks_total >= 45, "tasks {}", report.tasks_total);
     assert_eq!(report.tasks_done, report.tasks_total);
     let _ = std::fs::remove_dir_all(&report.home);
 }

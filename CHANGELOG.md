@@ -43,17 +43,31 @@ Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loo
 - **More realistic world:** deterministic ±5% daily demand noise; 5 measures incl
   `cumulative-net-usd`; draft storefront with review changes (trust/SEO/free shipping) before
   approval; 2-day payment-provider checkout outage (HTTP 500) fixed by checkout release 2; 6-day
-  A/B experiment (3 samples/variant, outage zeros remain in the data) deciding B by median; goal
-  requires daily net ≥ $150, 3 consecutive profitable days and cumulative profit ≥ $0 (startup
-  losses recovered), met on day 16 with cumulative +$130.
-- **Tool-grounded scripted team:** the model server no longer reads the hidden `World` struct;
-  Maya/Ada/Devon read `external-feedback` and `diesel-site-spec` via `list_documents` /
-  `get_document`, Ada authors an `outside-world-reporting` skill, Devon uses
-  `request_review` and Maya uses `request_task_changes` then approves; outage task and checkout
-  hotfix are driven from the feedback document.
-- **Regression test:** asserts day ≤ 20, cumulative ≥ 0, streak ≥ 3, goal met, headline B,
-  outage days ≥ 2, review changes ≥ 1, skills ≥ 1, readings ≥ 75, tasks ≥ 30 all done. Docs
-  updated in `docs/DIESEL_PARTS_EMULATOR.md`, `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
+  A/B experiment (3 samples/variant, outage/stockout zeros remain in the data) deciding B by median;
+  goal requires daily net ≥ $150, 3 consecutive profitable days and cumulative profit ≥ $0 (startup
+  losses recovered).
+- **Operational realism:** inventory starts at 32 units, low stock at ≤ 12 triggers a restock task,
+  and a day-12 stockout loses 6 orders until a 240-unit purchase order arrives (2-day Midwest lead
+  time); refunds (10% of orders without returns policy, 3% with it, +$8 fee) and support tickets
+  (8% without support center, 3% with it, +2 on stockout/outage, $6 each) push returns-policy and
+  support-center fixes; a day-12 supplier price shock (Midwest parts cost 1.35x) triggers a switch
+  to `northstar-parts` (1.12x) + 10% catalog reprice with price elasticity; paid ads use
+  diminishing-returns traffic (`25 * sqrt($/day)`), so $160/day yields ROAS 3.27 and is cut to
+  $60/day yielding ROAS 6.55.
+- **Tool-grounded scripted team:** the model server no longer reads hidden `World` state;
+  Maya/Ada/Devon read `external-feedback`, `diesel-site-spec` and `inventory-order` via
+  `list_documents` / `get_document`, write purchase orders/spec revisions via `upsert_document`,
+  author an `outside-world-reporting` skill, use `request_review` / `request_task_changes` then
+  approve, and react to outage, stockout, supplier, support and ROAS signals. Goal met on day 19
+  ($276.14/day, 6-day streak, cumulative $219.88); final totals 48/48 tasks, 95 readings, 3
+  documents, $119 refunds, 7 support tickets, $440 ad spend, 1 stockout day/6 lost orders, 1
+  restock order.
+- **Regression test:** asserts day ≤ 20, net ≥ target, cumulative ≥ 0, streak ≥ 3, goal met,
+  headline B, outage days ≥ 2, review changes ≥ 1, skills ≥ 1, stockout days ≥ 1, lost orders ≥ 1,
+  restock orders ≥ 1, refunds > 0, support tickets ≥ 1, ad spend > 0, final ad budget ≤ $100,
+  supplier `northstar-parts`, repriced, final inventory > 0, readings ≥ 90, tasks ≥ 45 all done.
+  Docs updated in `docs/DIESEL_PARTS_EMULATOR.md`, `docs/COMPANY.md`, `docs/ARCHITECTURE.md`,
+  README.
 
 ## v0.30.0 — `uh company` M1a/M1b loops (55 tools), routines/skills/goals/experiments + diesel.parts emulator
 

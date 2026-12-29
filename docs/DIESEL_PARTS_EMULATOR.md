@@ -19,11 +19,12 @@ tools, routines, readings, experiments, goals, reviews and scheduler ticks.
 - Agents:
   - **Maya** (CEO): daily growth standup — reads the `external-feedback` company document via
     `list_documents` / `get_document`, reads north star/progress, sets the sustainable profit goal,
-    creates fix tasks for Devon, reviews storefront changes, starts and decides the headline
-    experiment, and closes the goal only when profitability is sustained.
-  - **Devon** (engineer): fixes incidents by reading the `diesel-site-spec` document, writing
-    updated specs, requesting review for storefront changes, addressing review feedback and
-    deploying checkout hotfixes.
+    creates fix/restock/supplier/ad/policy tasks for Devon, reviews storefront changes, starts and
+    decides the headline experiment, and closes the goal only when profitability is sustained.
+  - **Devon** (engineer): executes operational fixes by reading the `diesel-site-spec` and
+    `inventory-order` documents, writing updated specs/orders, requesting review for storefront
+    changes, addressing review feedback, hotfixing checkout, enabling returns/support policies,
+    placing restock purchase orders, switching suppliers and repricing, and tuning ad budget.
   - **Ada** (analyst): daily pulse — reads the feedback document, authors the
     `outside-world-reporting` skill on the first day, records `engaged-sessions`, `orders`,
     `revenue-usd`, `net-profit-usd` and `cumulative-net-usd` readings (including the active
@@ -43,75 +44,100 @@ The world starts as the real problem: `diesel.parts` redirects every visitor to 
 (`redirect_enabled=true`, no storefront, no products, no checkout) → zero engaged sessions, zero
 orders, daily net profit `-$200` overhead.
 
-The emulator computes each simulated day's metrics from the site spec document the agents publish,
-writes an `external-feedback` company document with structured fields and a signal, resets daily
-routines to due, updates experiment review dates, and calls the real scheduler tick. The scripted
-model server no longer receives the world state directly: it only sees the company state and the
-tool responses it actually requested, and parses the persisted feedback/site-spec documents.
+The emulator computes each simulated day's metrics from the site spec and inventory-order documents
+the agents publish, writes an `external-feedback` company document with structured fields and
+signals, resets daily routines to due, updates experiment review dates, and calls the real scheduler
+tick. The scripted model server does not receive world state directly: it only sees the company
+state and the tool responses it requested, and parses the persisted feedback/site-spec documents.
 
-Deterministic economics (see `compute_metrics` in the example):
+Deterministic economics (`compute_metrics`):
 
-- Deterministic daily demand noise ±5% seeded by simulation day (`day_noise`).
-- Visitors = `(420 + min(seo_pages, 8) * 30) * noise`
-- Conversion = `0.8% * catalog * checkout * trust(1.15) * contact(1.03) * seo * shipping(1.06 if
-  free shipping ≤ $200) * headline(1.25 for the winning headline)`
-- Orders = `round(visitors * conversion)`; avg price $119, avg cost $68, shipping $6/order,
-  overhead $200/day; cumulative net profit tracks the running total.
-- **Checkout draft review:** Devon's first complete-storefront spec adds checkout but misses trust
-  signals, SEO pages and free shipping; Maya requests changes and Devon revises before approval.
-- **Payment-provider outage:** on day 8 checkout release 1 starts returning HTTP 500 (only for
-  stores already in checkout). Orders drop to 0 and daily net profit is `-$200` until Devon ships
-  `checkout_release: 2` (day 9 tick; metrics recover on day 10). The outage days still produce
-  experiment readings with 0 orders, so the team must rely on medians and enough samples.
-- **Headline experiment:** A/B alternates for 6 days (3 samples per variant); the review job is due
-  after 6 days and requires at least 3 readings per value. A median is 7 orders, B median is 9
-  orders; the review task keeps B (`Diesel Parts In Stock`).
+- **Demand noise:** deterministic ±5% daily variation seeded by simulation day (`day_noise`).
+- **Organic traffic:** `(420 + min(seo_pages, 8) * 30) * noise` visitors.
+- **Paid traffic with diminishing returns:** `25 * sqrt(ad_daily_budget_usd) * noise` extra
+  visitors; ad spend is charged whenever the storefront is live. At $160/day ROAS is ~3.27; at
+  $60/day ROAS rises to ~6.55, so the scripted team cuts the budget after feedback warns about
+  diminishing returns.
+- **Conversion:** `0.8% * catalog * checkout * trust(1.15) * contact(1.03) * seo * shipping(1.06 if
+  free shipping ≤ $200) * headline(1.25 for the winning headline) * price_factor`, where
+  `price_factor = (119 / avg_price)^1.3` (price elasticity) and `trust_signals` plus checkout/contact
+  are required. Base and paid demand are computed separately so paid orders and ROAS are
+  attributable.
+- **Inventory / stockouts:** the store starts with **32 units**; order fulfillment is capped by
+  available inventory. End-of-day inventory ≤ 12 triggers a low-stock signal; 0 inventory creates
+  lost orders (`stockout_lost_orders`), extra support tickets, and a stockout signal. A restock PO
+  (`inventory-order` JSON document with `poId`, `units`, `supplier`) adds 240 units after supplier
+  lead time (2 days Midwest, 3 days Northstar). The team places one PO in time for delivery on day
+  13 after a one-day stockout on day 12.
+- **Refunds / support tickets:** refund rate is **10%** of fulfilled orders without a returns
+  policy (3% with returns policy + trust signals); each refund reverses average order revenue and
+  adds an $8 processing fee. Support tickets are **8%** of orders without a support center (3% with
+  it), plus 2 tickets on stockout and 2 on outage; each ticket costs $6. Devon publishes returns
+  policy + support center on day 8 after day 7's refund/ticket signal.
+- **Supplier price shock:** on day 12 the default Midwest supplier raises parts costs to **1.35x**
+  (Northstar is 1.12x). Feedback flags the margin squeeze; Devon switches to Northstar and raises
+  catalog prices 10% on day 13, with price elasticity reducing orders from 9 to 8.
+- **Checkout outage:** on day 8 checkout release 1 returns HTTP 500 (2-day outage day 8–9); Devon
+  ships checkout release 2 on day 9 and orders return on day 10.
+- **Headline experiment:** A/B alternates for 6 days (3 samples per variant); review is due after 6
+  days and requires at least 3 readings per value. Outage and stockout days still produce readings
+  (0 orders and 1 order respectively), so medians are contaminated but still resolve: A median 1 vs
+  B median 9; the review keeps `Diesel Parts In Stock`.
 
-## The loop demonstrated (16 simulated days)
+## The loop demonstrated (19 simulated days)
 
-| Day | What happens | Orders | Net profit | Cumulative |
-|---:|---|---:|---:|---:|
-| 1 | Site redirects; Ada reads feedback, writes reporting skill, records measures; Maya sets the goal and creates "Fix diesel.parts redirect" for Devon | 0 | -$200 | -$200 |
-| 2 | Devon publishes a basic catalog storefront (no checkout) | 0 | -$200 | -$400 |
-| 3 | Storefront live without checkout; Maya creates "Complete diesel.parts storefront" | 0 | -$200 | -$600 |
-| 4 | Devon publishes a checkout draft and requests review; Maya later requests changes (trust, SEO, free shipping) | 0 | -$200 | -$800 |
-| 5 | Review requests changes; Ada records the draft's 4 orders; Devon's revision is queued | 4 | -$20 | -$820 |
-| 6 | Devon addresses changes: full storefront (trust, 6 SEO pages, free shipping) and re-requests review | 4 | -$20 | -$840 |
-| 7 | Maya approves the storefront; full site live with 7 orders; Maya starts the headline experiment | 7 | $115 | -$725 |
-| 8 | Payment-provider outage: checkout returns HTTP 500; 0 orders; Maya creates checkout outage fix; experiment sample A = 0 | 0 | -$200 | -$925 |
-| 9 | Outage continues; Devon ships checkout release 2; experiment sample B = 0 (outage zeros stay in the data) | 0 | -$200 | -$1,125 |
-| 10 | Release 2 checkout live; experiment sample A = 7 orders | 7 | $115 | -$1,010 |
-| 11 | Sample B = 9 orders; first profitable day in the new streak | 9 | $205 | -$805 |
-| 12 | Sample A = 7 orders; streak resets | 7 | $115 | -$690 |
-| 13 | Sample B = 9; review job creates "Decide the test": medians A=7 (n=3) vs B=9 (n=3) → keep B | 9 | $205 | -$485 |
-| 14 | Winning headline applied: 9 orders; streak 2 | 9 | $205 | -$280 |
-| 15 | Winning headline: streak 3; cumulative still negative | 9 | $205 | -$75 |
-| 16 | Winning headline: streak 4, cumulative positive $130 ≥ $0; Maya decides the goal `met`; success | 9 | **$205** | **$130** |
+| Day | What happens | Inv | Orders | Refunds | Tickets | Ads | Net | Cumulative |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Redirect; Ada reads feedback, writes reporting skill, records measures; Maya sets goal + "Fix diesel.parts redirect" | 0 | 0 | $0 | 0 | $0 | -$200 | -$200 |
+| 2 | Devon publishes basic catalog storefront (no checkout) | 0 | 0 | $0 | 0 | $0 | -$200 | -$400 |
+| 3 | Basic storefront live; Maya creates "Complete diesel.parts storefront" | 32 | 0 | $0 | 0 | $0 | -$200 | -$600 |
+| 4 | Devon publishes checkout draft and requests review | 32 | 0 | $0 | 0 | $0 | -$200 | -$800 |
+| 5 | Maya requests changes (trust, SEO, free shipping); Ada records draft's 4 orders | 28 | 4 | $0 | 0 | $0 | -$20 | -$820 |
+| 6 | Devon adds trust/SEO/free shipping and re-requests review | 24 | 4 | $0 | 0 | $0 | -$20 | -$840 |
+| 7 | Maya approves storefront; full site 7 orders; creates support/returns task; starts headline experiment | 17 | 7 | $119 | 1 | $0 | -$18 | -$858 |
+| 8 | Checkout outage day 1; Devon enables returns/support policies; Maya creates outage fix task | 17 | 0 | $0 | 2 | $0 | -$212 | -$1,070 |
+| 9 | Outage day 2; Devon ships checkout release 2; experiment sample B = 0 | 17 | 0 | $0 | 2 | $0 | -$212 | -$1,282 |
+| 10 | Release 2 live; sample A = 7; low stock signal; Maya creates restock task | 10 | 7 | $0 | 0 | $0 | $115 | -$1,167 |
+| 11 | Sample B = 9; Devon places PO for 240 units; first profitable day | 1 | 9 | $0 | 0 | $0 | $205 | -$962 |
+| 12 | Stockout: 6 orders lost, 1 fulfilled; supplier price shock (Midwest 1.35x); Maya creates supplier switch task | 0 | 1 | $0 | 2 | $0 | -$190.80 | -$1,152.80 |
+| 13 | PO delivers 240 units; old supplier cost still high; Devon switches to Northstar + reprices 10%; review job keeps B (A median 1 vs B median 9) | 231 | 9 | $0 | 0 | $0 | -$9.20 | -$1,162 |
+| 14 | Northstar + 10% prices live; 8 orders; Maya creates ad-budget task ($160) | 223 | 8 | $0 | 0 | $0 | $189.92 | -$972.08 |
+| 15 | Devon sets daily ad budget to $160; 8 orders | 215 | 8 | $0 | 0 | $0 | $189.92 | -$782.16 |
+| 16 | Ads live: 12 orders, $160 ad spend, ROAS 3.27 (< 3.5 threshold); Maya creates task to cut ad budget to $60 | 203 | 12 | $0 | 0 | $160 | $224.88 | -$557.28 |
+| 17 | Devon cuts ad budget to $60 during tick; day still on $160 spend; 12 orders | 191 | 12 | $0 | 0 | $160 | $224.88 | -$332.40 |
+| 18 | $60 ads: 11 orders, ROAS 6.55; streak 5 | 180 | 11 | $0 | 0 | $60 | $276.14 | -$56.26 |
+| 19 | $60 ads: 11 orders; streak 6; cumulative +$219.88 ≥ $0; Maya closes goal `met`; success | 169 | 11 | $0 | 0 | $60 | **$276.14** | **$219.88** |
 
-The run exits non-zero if profitability is not reached within 30 simulated days.
+The run exits non-zero if the goal is not reached within 30 simulated days.
+
+Final totals: 48/48 tasks done, 95 readings, 3 company documents (`diesel-site-spec`,
+`external-feedback`, `inventory-order`), 2 checkout outage days, 1 stockout day with 6 lost orders,
+1 restock PO, $119 refunds, 7 support tickets, $440 total ad spend (final $60/day), supplier
+`northstar-parts` with repriced catalog, final inventory 169 units, approved headline
+`Diesel Parts In Stock`.
 
 ## What this exercises
 
 - Real `tick_once` scheduler with routine materialization, assigned wakes, task creation,
-  stale/overlap handling, review-task creation and experiment review-day task creation.
-- Real `uh_local` `AgentSession` loop, prompt builder, 55-tool catalog (only the tools the scripted
-  team calls), candidate tool schema/JSON handling, audit, run events/costs.
-- Tool-driven world feedback: `list_documents` + `get_document` for both `external-feedback` and
-  `diesel-site-spec`, `write_skill` skill authoring, `request_review` +
-  `request_task_changes` + review approval loop, `upsert_document` revisions, `record_reading`
-  including experiment `choiceValue`, `start_experiment`/`list_experiments`/`decide_experiment`,
-  `set_goal`/`decide_goal`, task creation/completion and audit.
-- Company docs/revisions (`diesel-site-spec`, `external-feedback`), readings, experiments and
-  medians, goal set/decide, activity/outcomes, and state persistence under the lock.
-- Regression handling: draft review rejection, checkout outage detection and hotfix, noisy daily
-  demand, contaminated experiment samples that still resolve by median, and sustained profitability
-  + cumulative-loss recovery as goal criteria.
+  review-task creation and experiment review-day task creation.
+- Real `uh_local` `AgentSession` loop, prompt builder, 55-tool catalog, candidate tool schemas,
+  audit, run events/costs.
+- Document-driven operations through real tools: `list_documents` / `get_document` for
+  `external-feedback`, `diesel-site-spec`, `inventory-order`; `write_skill`,
+  `request_review` / `request_task_changes` / approval; `upsert_document` revisions;
+  `record_reading` with experiment `choiceValue`; `start_experiment` / `list_experiments` /
+  `decide_experiment`; `set_goal` / `decide_goal`; task creation/completion.
+- Operational realism: stockout detection and lead-time restocking; diminishing ad returns with
+  ROAS-driven budget cut; refunds/support tickets with policy fixes; supplier price shock with
+  supplier switch + catalog reprice; checkout outage hotfix; noisy demand; contaminated experiment
+  medians; sustained profitability + cumulative loss recovery.
+- Regression test (`tests/diesel_parts_emulator.rs`) asserts day ≤ 20, net ≥ target, cumulative ≥ 0,
+  streak ≥ 3, goal met, headline B, outage days ≥ 2, review changes ≥ 1, skill ≥ 1, stockout days
+  ≥ 1, lost orders ≥ 1, restock orders ≥ 1, refunds > 0, support tickets ≥ 1, ad spend > 0, final
+  ad budget ≤ $100, supplier `northstar-parts`, repriced, final inventory > 0, readings ≥ 90, tasks
+  ≥ 45 all done.
 
-The emulator is deterministic and fast (seconds in release); `tests/diesel_parts_emulator.rs` runs
-the same simulation in `cargo test` and asserts day ≤ 20 success, cumulative profit ≥ 0, profitable
-streak ≥ 3, goal met, winning headline kept, outage days ≥ 2, review changes requested ≥ 1, skill
-written ≥ 1, readings ≥ 75, all tasks done. Implemented in
-`examples/support/diesel_parts_emulator.rs`. It is an example/test app, so the "team brain" is a
-scripted model server rather than a real LLM; the world model and scripted policy live in the
-single Rust file and can be edited to test other site fixes, prices, experiments, outages or
-stronger requirements (e.g. ads, inventory, support tickets, multi-product pricing).
+The emulator is deterministic and fast (seconds in release). Implemented in
+`examples/support/diesel_parts_emulator.rs`; the world model and scripted policy live in that single
+Rust file and can be edited to test other site fixes, prices, experiments, outages or stronger
+requirements (e.g. multi-SKU inventory, ad channels, more supplier tiers).
