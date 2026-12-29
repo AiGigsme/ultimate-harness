@@ -108,7 +108,7 @@ Behavior implemented in M0:
   `low_trust_review` is empty and receives **no tools**. Tool lists and calls are claim-filtered;
   request_approval requires `governance:approvals:request`.
 
-## M0 verification
+## M0 verification (shipped in v0.29.0)
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
@@ -118,6 +118,12 @@ Behavior implemented in M0:
   `Local Co`, hired LocalBot, ran task `LOCAL-1` in one tick (~8.5s): `flywheel_add_comment`
   → `"hello from uh_local"`, `flywheel_update_task` done → resolution `"local run completed"`,
   run status `completed`, outcome `completed`, 15,567 input / 336 output tokens.
+- Merged with the reviewed `fix/v0.28.3-core-safety` commit (`4d1502f`) on macOS:
+  the review branch alone passed 391 tests, release eval 29/29 (166 checks), E2E 6/6 with
+  `sandbox-exec`, and the explicit sandbox/env/compaction/timeout/self-improve safety tests; merged
+  main passes 428 tests, release eval 29/29, E2E 6/6, and the live standalone company smoke again.
+  `HARNESS_ENV_PASSTHROUGH` (v0.28.3) applies to child commands spawned by UH; company `uh_local`
+  runs call company tools in-process.
 
 ## Not in M0 (next milestones, see the port blueprint)
 

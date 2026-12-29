@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased — `uh company` add-on (M0): standalone Flywheel-style team orchestration
+## v0.29.0 — `uh company` add-on (M0) + v0.28.3 safety fixes
+
+Standalone Flywheel-style team orchestration in Rust, plus the reviewed v0.28.3 task-retention,
+environment, sandbox, timeout and self-improve protections merged into the same release.
 
 Ported Flywheel's core engine to Rust as a built-in add-on (`uh company`) with a standalone
 `uh_local` harness (UH providers + `AgentSession`, no Claude Code / Codex CLI required):
@@ -28,8 +31,10 @@ Ported Flywheel's core engine to Rust as a built-in add-on (`uh company`) with a
   add-on + initialized companies.
 - **Tests/docs:** 33 company unit tests + 4 end-to-end `tests/company.rs` tests (real binary,
   scripted local model server, MCP stdio); `docs/COMPANY.md`, README/ARCHITECTURE/CHANGELOG updated.
-  Full suite 428 tests (342 unit + 75 CLI + 4 company + 1 integration + 6 property) after merging v0.28.3; standalone live
-  smoke on Ollama `gpt-oss:20b` completed `LOCAL-1` in ~8.5s with comment + done.
+  Full suite 428 tests (342 unit + 75 CLI + 4 company + 1 integration + 6 property) after merging
+  v0.28.3; release eval 29/29 scenarios / 166 checks; E2E 6/6 on macOS (`sandbox-exec`); standalone
+  live smoke on Ollama `gpt-oss:20b` completed `LOCAL-1` in ~8.5s with comment + done. The v0.28.3 commit was also
+  verified independently on macOS (391 tests, eval 29/29, E2E 6/6) before merge.
 
 ## v0.28.3 — Workers keep their task, and tighter command safety
 

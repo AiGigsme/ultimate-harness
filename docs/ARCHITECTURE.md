@@ -1574,3 +1574,24 @@ Surfaces and wiring:
 - `sandbox::toolchain_secret_files` masks credential files inside readable toolchain folders.
 - `self_improve::violates_protection` judges each changed file's diff: protected files may not
   change, and existing lines under `tests/` may not be removed.
+
+## 40. Company add-on (`uh company`, v0.29.0)
+
+- `src/company/` is a standalone, dependency-light (serde/serde_json) team orchestration layer:
+  `model.rs` (company, agents, tasks, work products/types/stages, documents/revisions, inbox,
+  wakes, runs, costs, budgets, skills, rules), `store.rs` (locked atomic `state.json`, private
+  per-run dirs, `audit.jsonl`), `claims.rs` (21 claims + standard/empty low-trust presets),
+  `wakes.rs` (refused/duplicate/deferred/coalesced/pending), `admission.rs` (pure ordered gates),
+  `executor.rs` (scheduler tick + `uh_local` runs through `AgentSession` with
+  `company_tools_only=true`), `prompt.rs`, `tools.rs` (31 P0 `flywheel_*` tools, audit on writes),
+  `mcp.rs` (stdio MCP with sha256 per-run key validation), `agents.rs`, `cli.rs` (CLI + read-only
+  `serve` dashboard).
+- Integration seam in `src/agent.rs`: `company: Option<AgentBinding>` adds claim-filtered company
+  tools; `company_tools_only` removes workspace/shell/MCP tools for company agents.
+- Validation: 33 company unit tests + `tests/company.rs` (4 e2e tests with scripted local model
+  server and MCP stdio); full merged suite 428 tests (342 unit + 75 CLI + 4 company + 1 integration
+  + 6 property), release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone
+  Ollama `gpt-oss:20b` run completing a task via `flywheel_add_comment` + `flywheel_update_task`.
+- The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,
+  E2E 6/6 with `sandbox-exec`, explicit sandbox/env/compaction/timeout/self-improve tests) and
+  merged with M0 as merge commit `5d11575`; only `CHANGELOG.md` needed conflict resolution.

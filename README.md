@@ -1389,15 +1389,21 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 - **E2E operation check:** `scripts/uh-e2e-verify.sh` runs six isolated end-to-end suites against
   the built binary (`eval`, `project`, `workbench`, `dashboard`, `codemap`, `self`); CI runs it after the release build.
-- **Latest release:** [`v0.28.2`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.28.2)
-  — **Constructor verification cleanup & Code Map test-command budget:** base verification removes
-  test-created artifacts (no more untracked `out/` blocking the next merge), overly long filtered
-  test commands fall back to the full suite (no `command exceeds 2000 chars` verify refusal), and
-  site-contract prose parsing is fixed. Includes all **v0.28.0 / Proof hygiene & Phase B** features: `Proof:`/`Not checked:` final-answer
-  contract, weak-test verification gate, corrections log (`uh correct`/`uh corrections`), read-only
-  Monday audit (`uh audit`), structured skills (`when/steps/never/proof`, `uh skill add/remove`,
-  `save_skill` tool, built-in `redteam`), trust ladder (`uh ladder`), goal-restatement plan intake
-  (`restatement`/`limits`/`assumptions`), and shared-model verifier-diversity audit.
+- **Latest release:** [`v0.29.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.29.0)
+  — **`uh company` add-on (M0) + v0.28.3 task-retention and command-safety fixes:**
+  standalone Flywheel-style team orchestration (`uh company init/agent/task/work/doc/inbox/skill/run/budget/mcp/serve`)
+  with the local `uh_local` harness on UH providers (no Claude Code/Codex required), 31 P0
+  `flywheel_*` tools with claims/audit, locked JSON company state, wake queue, admission gates,
+  scheduler tick, stdio MCP per run and read-only dashboard (see [`docs/COMPANY.md`](docs/COMPANY.md)).
+  v0.28.3 keeps the real task through compaction, allowlists inherited child environment
+  (`HARNESS_ENV_PASSTHROUGH`), masks more credential files in the sandbox, bounds background
+  commands and MCP timeouts, and protects more self-improve guardrails. Includes v0.28.2
+  Constructor verification cleanup/Code Map filter budget and all **v0.28.0 / Proof hygiene & Phase B**
+  features: `Proof:`/`Not checked:` final-answer contract, weak-test verification gate, corrections
+  log (`uh correct`/`uh corrections`), read-only Monday audit (`uh audit`), structured skills
+  (`when/steps/never/proof`, `uh skill add/remove`, `save_skill` tool, built-in `redteam`), trust
+  ladder (`uh ladder`), goal-restatement plan intake (`restatement`/`limits`/`assumptions`), and
+  shared-model verifier-diversity audit.
   Also: **Code Map (v0.27.3):** local code graph (Lite + SCIP verified edges), `uh codemap` CLI, `code_*` agent &
   MCP tools, Constructor context packs + post-merge syncs, affected-tests verification with
   full-suite fallback, Orchestrator blast radius, dashboard/Builds/Mind Map/Self-improve surfaces,
@@ -1411,11 +1417,14 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 301 unit + 75 end-to-end CLI + 1 integration + 6 property tests (**383 total**); offline `uh eval` =
-  **29 scenarios / 166 checks**; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+- **Tests:** 342 unit + 75 end-to-end CLI + 4 company end-to-end + 1 integration + 6 property tests
+  (**428 total**); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
+  (`sandbox-exec`) and Linux; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
-- **Highlights:** bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
+- **Highlights:** `uh company` add-on (M0) — standalone team orchestration, local `uh_local` agent
+  harness, claim-filtered `flywheel_*` tools, work products/documents/inbox/budgets, stdio MCP and
+  read-only dashboard; bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
   rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,
   `bubblewrap`, Docker); deterministic plays and repair loops; MCP server **and** MCP client;
