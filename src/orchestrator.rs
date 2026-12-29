@@ -2656,7 +2656,7 @@ fn normalize_task_kind(raw: &str) -> String {
 /// Rules appended to every Constructor worker brief on UH's self copy.
 pub fn self_brief_rules() -> String {
     format!(
-        "{}\n\nThis is Ultimate Harness's own source. Do NOT run `cargo fmt` on the whole crate and do not edit these protected files (the change is rejected if you do): {}. Format only the files you change (`rustfmt --edition 2021 <file>`).",
+        "{}\n\nThis is Ultimate Harness's own source. Do NOT run `cargo fmt` on the whole crate and do not edit these protected files (the change is rejected if you do): {}. Under tests/ you may add tests but not remove or rewrite existing ones. Format only the files you change (`rustfmt --edition 2021 <file>`).",
         crate::self_improve::SELF_DOC_GUIDANCE,
         crate::self_improve::PROTECTED.join(", ")
     )
@@ -3672,7 +3672,13 @@ fn run_constructor_job(
                         let changed: Vec<String> = if ahead > 0 {
                             tasks::git(
                                 &dest,
-                                &["diff", "--name-only", &format!("HEAD...{}", ct.branch)],
+                                // --no-renames: moving a protected file must list its old path.
+                                &[
+                                    "diff",
+                                    "--name-only",
+                                    "--no-renames",
+                                    &format!("HEAD...{}", ct.branch),
+                                ],
                             )
                             .map(|s| {
                                 s.lines()
@@ -3836,13 +3842,15 @@ fn run_constructor_job(
                             let protected_hit = if crate::self_improve::is_self_dir(&dest) {
                                 // Formatting-only edits (a crate-wide cargo fmt) are not
                                 // changes to what a protected file does.
-                                crate::self_improve::protected_changes(&changed)
-                                    .into_iter()
+                                changed
+                                    .iter()
                                     .filter(|f| {
                                         tasks::git(
                                             &dest,
                                             &[
                                                 "diff",
+                                                "--no-ext-diff",
+                                                "--no-renames",
                                                 "--ignore-all-space",
                                                 "--ignore-blank-lines",
                                                 &format!("HEAD...{}", ct.branch),
@@ -3850,22 +3858,17 @@ fn run_constructor_job(
                                                 f,
                                             ],
                                         )
-                                        .map(|d| {
-                                            d.lines().any(|l| {
-                                                (l.starts_with('+') || l.starts_with('-'))
-                                                    && !l.starts_with("+++")
-                                                    && !l.starts_with("---")
-                                            })
-                                        })
+                                        .map(|d| crate::self_improve::violates_protection(f, &d))
                                         .unwrap_or(true)
                                     })
+                                    .cloned()
                                     .collect::<Vec<_>>()
                             } else {
                                 Vec::new()
                             };
                             if !protected_hit.is_empty() {
                                 let msg = format!(
-                                    "This self-improvement changed protected UH files ({}). Those files (sandbox, credentials, site tokens, risk/run policy, self-improve and builds code) are off-limits to UH's own agents. Make the change without touching them.",
+                                    "This self-improvement changed protected UH files ({}). UH's own agents may not change its safety files (sandbox, credentials, approvals, trust, verification, self-improve and builds code) or remove or rewrite existing tests under tests/; adding tests is fine. Make the change without that.",
                                     protected_hit.join(", ")
                                 );
                                 log_job(

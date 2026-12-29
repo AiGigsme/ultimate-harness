@@ -28,8 +28,34 @@ Ported Flywheel's core engine to Rust as a built-in add-on (`uh company`) with a
   add-on + initialized companies.
 - **Tests/docs:** 33 company unit tests + 4 end-to-end `tests/company.rs` tests (real binary,
   scripted local model server, MCP stdio); `docs/COMPANY.md`, README/ARCHITECTURE/CHANGELOG updated.
-  Full suite 423 tests (337 unit + 75 CLI + 4 company + 1 integration + 6 property); standalone live
+  Full suite 428 tests (342 unit + 75 CLI + 4 company + 1 integration + 6 property) after merging v0.28.3; standalone live
   smoke on Ollama `gpt-oss:20b` completed `LOCAL-1` in ~8.5s with comment + done.
+
+## v0.28.3 — Workers keep their task, and tighter command safety
+
+- **Workers no longer lose their task near the end of a run:** harness notes ("Only 3 steps left",
+  empty-reply nudges) were logged as plain user messages, so compaction took the newest one for the
+  current request and dropped the real task with all work before it. Notes are now marked
+  (`harness: true` in the session log, never sent to providers) and the current request always
+  survives compaction.
+- **Context budget applies inside a turn:** when one task exceeds `max_context_chars`, the oldest tool
+  results are shortened (newest four kept). In a scripted 30-step run the largest request fell from
+  about 303k to 69k characters.
+- **Child commands get an allowlisted environment:** names such as `DATABASE_URL`,
+  `AWS_SECRET_ACCESS_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are no longer inherited by tools, builds,
+  hooks, adopted tools or project MCP servers. **Behavior change:** to let a command inherit a
+  variable, set `HARNESS_ENV_PASSTHROUGH=NAME1,NAME2` in your own environment (provider keys are never
+  passed). `env` entries in `.harness/mcp_servers.json` still work.
+- **Sandbox hides more credentials:** only specific toolchain folders in `~/.local` are readable (not
+  `~/.local/share/opencode`), and Cargo, Git and Hugging Face credential files are masked. Maven and
+  Gradle user settings stay readable because those tools fail without them.
+- **Timeouts hold with background processes:** `server &` no longer blocks a command until the server
+  exits; a process still holding the output 2 seconds after the shell ends is stopped and reported.
+- **MCP servers can time out:** 120 s to start, 300 s per call (`HARNESS_MCP_TIMEOUT_SECS`).
+- **Self-improve cannot edit more of its guardrails:** `orchestrator.rs`, `tools.rs`, `config.rs`,
+  `exec.rs`, `hooks.rs`, `testquality.rs` and `update.rs` are protected, renames are caught, and
+  existing tests under `tests/` can be added to but not removed or rewritten. Unit tests inside
+  unprotected `src/` files are not covered.
 
 ## v0.28.2 — Constructor verification cleanup + Code Map test-command budget
 

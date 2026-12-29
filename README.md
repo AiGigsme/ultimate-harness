@@ -181,6 +181,10 @@ other platforms `~/.ultimate-harness/secrets.json` mode 0600) or supplied via en
 `HARNESS_API_KEY` overrides any provider key. Keys are never written to project config, memory, logs,
 or output.
 
+Commands run by UH (tools, builds, tests, hooks, MCP servers) inherit only a short list of ordinary
+variables. If a project needs another one, such as `DATABASE_URL`, opt in from your own shell with
+`HARNESS_ENV_PASSTHROUGH=DATABASE_URL`.
+
 ## Command map
 
 | Command | What it does |

@@ -437,6 +437,9 @@ fn openai_body(req: &ModelRequest) -> Value {
     messages.push(json!({"role": "system", "content": req.system}));
     for m in req.messages {
         let mut val = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
+        if let Value::Object(ref mut map) = val {
+            map.remove("harness"); // local bookkeeping, not part of the wire format
+        }
         if m.role == "assistant" && m.content.is_none() && m.tool_calls.is_some() {
             if let Value::Object(ref mut map) = val {
                 map.insert("content".into(), Value::Null);
@@ -1533,6 +1536,7 @@ mod tests {
                 content: Some("read a file".into()),
                 tool_calls: None,
                 tool_call_id: None,
+                ..Default::default()
             },
             Message {
                 role: "assistant".into(),
@@ -1546,12 +1550,14 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                ..Default::default()
             },
             Message {
                 role: "tool".into(),
                 content: Some("hello".into()),
                 tool_calls: None,
                 tool_call_id: Some("toolu_1".into()),
+                ..Default::default()
             },
         ];
         let defs = vec![ToolDefinition {
@@ -1631,6 +1637,7 @@ mod tests {
             content: Some("hi".into()),
             tool_calls: None,
             tool_call_id: None,
+            ..Default::default()
         }];
         let req = ModelRequest {
             model: "m",

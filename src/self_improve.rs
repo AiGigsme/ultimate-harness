@@ -30,6 +30,15 @@ pub const SELF_NAME: &str = "uh-self";
 
 /// Files a self-improvement task may not change.
 pub const PROTECTED: &[&str] = &[
+    // Enforces this list and the verify/merge gates.
+    "src/orchestrator.rs",
+    // Approval, trust, secret stripping, hooks, weak-test gate, updates.
+    "src/tools.rs",
+    "src/config.rs",
+    "src/exec.rs",
+    "src/hooks.rs",
+    "src/testquality.rs",
+    "src/update.rs",
     "src/sandbox.rs",
     "src/credentials.rs",
     "src/sites.rs",
@@ -183,12 +192,31 @@ pub fn is_self_dir(dest: &Path) -> bool {
 }
 
 /// Changed files a self-improvement task may not touch.
-pub fn protected_changes(changed: &[String]) -> Vec<String> {
-    changed
-        .iter()
-        .filter(|f| PROTECTED.iter().any(|p| f.trim_start_matches("./") == *p))
-        .cloned()
-        .collect()
+/// True when `file`'s unified `diff` breaks the self-improvement rules: any
+/// real change to a [`PROTECTED`] file, or removing/rewriting lines of an
+/// existing test under `tests/` (adding tests is welcome).
+/// Formatting-only edits are filtered by the caller's whitespace-blind diff.
+pub fn violates_protection(file: &str, diff: &str) -> bool {
+    let file = file.trim_start_matches("./");
+    // Only hunk bodies count; `---`/`+++` headers come before the first `@@`.
+    let mut in_hunk = false;
+    let (mut added, mut removed) = (false, false);
+    for l in diff.lines() {
+        if l.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if l.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk {
+            added |= l.starts_with('+');
+            removed |= l.starts_with('-');
+        } else if l.starts_with("Binary files ") || l.starts_with("deleted file mode") {
+            removed = true;
+        }
+    }
+    if PROTECTED.contains(&file) {
+        return added || removed;
+    }
+    file.starts_with("tests/") && removed
 }
 
 /// Create the self copy: a clone of the live repo on branch `uh-self`,
@@ -2522,16 +2550,27 @@ mod tests {
     }
 
     #[test]
-    fn protected_files_are_flagged() {
-        let changed = vec![
-            "src/sandbox.rs".to_string(),
-            "src/dashboard.rs".to_string(),
-            "build.rs".to_string(),
-        ];
-        assert_eq!(
-            protected_changes(&changed),
-            vec!["src/sandbox.rs".to_string(), "build.rs".to_string()]
-        );
+    fn guardrails_and_existing_tests_cannot_be_weakened() {
+        let add = "--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n ctx\n+new\n";
+        let del = "--- a/f\n+++ b/f\n@@ -1,2 +1 @@\n ctx\n-old\n";
+        // Removed line whose own text starts with `--` must still count.
+        let sneaky = "--- a/f\n+++ b/f\n@@ -1,2 +1 @@\n ctx\n--- old\n";
+        for f in [
+            "src/orchestrator.rs",
+            "src/tools.rs",
+            "src/config.rs",
+            "src/exec.rs",
+            "src/sandbox.rs",
+            "build.rs",
+        ] {
+            assert!(violates_protection(f, add), "{f}");
+            assert!(violates_protection(f, sneaky), "{f}");
+            assert!(!violates_protection(f, ""), "formatting only: {f}");
+        }
+        assert!(!violates_protection("tests/cli.rs", add));
+        assert!(violates_protection("tests/cli.rs", del));
+        assert!(violates_protection("tests/cli.rs", sneaky));
+        assert!(!violates_protection("src/dashboard.rs", del));
     }
 
     #[test]

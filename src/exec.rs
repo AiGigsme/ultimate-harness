@@ -5,8 +5,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -32,33 +32,172 @@ pub const SECRET_ENV_VARS: &[&str] = &[
     "GH_TOKEN",
 ];
 
-/// Strip harness/provider credentials from a child command's environment.
-/// Covers the known list plus credential-shaped names (provider roles can use
-/// arbitrary `api_key_env` names and sites use `UH_SITE_*`).
-pub fn strip_secret_env(cmd: &mut Command) {
-    fn secret_name(key: &str) -> bool {
-        let up = key.to_ascii_uppercase();
-        up.ends_with("_API_KEY")
-            || up.ends_with("_TOKEN")
-            || up.ends_with("_SECRET")
-            || up.ends_with("_PASSWORD")
-            || up.starts_with("UH_SITE_")
-            || up == "SSH_AUTH_SOCK"
+/// Variables a child command may inherit. Anything not listed here is withheld:
+/// secrets have no reliable naming convention (`DATABASE_URL`, `*_KEY`, ...).
+const ENV_ALLOW: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "COLUMNS",
+    "LINES",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "CI",
+    "EDITOR",
+    "PAGER",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    // Proxies and certificates (dependency installs).
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    // Toolchains.
+    "CC",
+    "CXX",
+    "CPP",
+    "AR",
+    "LD",
+    "CFLAGS",
+    "CXXFLAGS",
+    "CPPFLAGS",
+    "LDFLAGS",
+    "MAKEFLAGS",
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "VIRTUAL_ENV",
+    "JAVA_HOME",
+    "MAVEN_OPTS",
+    "GRADLE_OPTS",
+    "GRADLE_USER_HOME",
+    "GOPATH",
+    "GOROOT",
+    "GOBIN",
+    "GOCACHE",
+    "GOMODCACHE",
+    "GOFLAGS",
+    "GOPROXY",
+    "GOSUMDB",
+    "GOPRIVATE",
+    "GOTOOLCHAIN",
+    "GOOS",
+    "GOARCH",
+    "CGO_ENABLED",
+];
+
+/// Allowed variable families. Credential-shaped names are still withheld.
+const ENV_ALLOW_PREFIXES: &[&str] = &[
+    "LC_",
+    "XDG_",
+    "HARNESS_",
+    "UH_",
+    "GIT_",
+    "DOCKER_",
+    "CARGO_",
+    "RUST",
+    "SCCACHE_DIR",
+    "PYTHON",
+    "PYENV_",
+    "PIP_CACHE",
+    "UV_CACHE",
+    "UV_PYTHON",
+    "CONDA_",
+    "POETRY_HOME",
+    "NODE_",
+    "NVM_",
+    "FNM_",
+    "VOLTA_",
+    "PNPM_HOME",
+    "COREPACK_",
+    "BUN_INSTALL",
+    "DENO_DIR",
+    "HOMEBREW_",
+    "PKG_CONFIG",
+    "CMAKE_",
+    "DOTNET_",
+    "MISE_",
+    "ASDF_",
+];
+
+/// User-level opt-in (never project config): comma-separated variable names
+/// that child commands may inherit, e.g. `HARNESS_ENV_PASSTHROUGH=DATABASE_URL`.
+pub const ENV_PASSTHROUGH_VAR: &str = "HARNESS_ENV_PASSTHROUGH";
+
+fn secret_name(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    SECRET_ENV_VARS.contains(&up.as_str())
+        || ["_KEY", "_TOKEN", "_PAT", "_AUTH", "_ASKPASS"]
+            .iter()
+            .any(|s| up.ends_with(s))
+        || ["SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY"]
+            .iter()
+            .any(|s| up.contains(s))
+        || up.starts_with("UH_SITE_")
+        || up.starts_with("UH_DASHBOARD")
+        || up == "SSH_AUTH_SOCK"
+}
+
+fn env_inheritable(key: &str, passthrough: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    // Harness/provider credentials are never inheritable, even by opt-in.
+    if SECRET_ENV_VARS.contains(&up.as_str()) {
+        return false;
     }
+    if passthrough.split(',').any(|p| p.trim() == key) {
+        return true;
+    }
+    !secret_name(key)
+        && (ENV_ALLOW.contains(&up.as_str())
+            || ENV_ALLOW_PREFIXES.iter().any(|p| up.starts_with(p)))
+}
+
+/// Limit a child command's environment to [`ENV_ALLOW`] plus the user's
+/// opt-ins. Variables set explicitly on `cmd` are kept unless their name is
+/// credential-shaped; callers that must hand over a credential set it after.
+pub fn strip_secret_env(cmd: &mut Command) {
+    let passthrough = std::env::var(ENV_PASSTHROUGH_VAR).unwrap_or_default();
+    let explicit: Vec<std::ffi::OsString> = cmd
+        .get_envs()
+        .filter(|(_, v)| v.is_some())
+        .map(|(k, _)| k.to_os_string())
+        .collect();
     for key in SECRET_ENV_VARS {
         cmd.env_remove(key);
     }
-    for (key, _) in std::env::vars() {
-        if secret_name(&key) {
+    for (key, _) in std::env::vars_os() {
+        if explicit.contains(&key) {
+            continue;
+        }
+        if !key
+            .to_str()
+            .is_some_and(|k| env_inheritable(k, &passthrough))
+        {
             cmd.env_remove(&key);
         }
     }
-    let explicit: Vec<String> = cmd
-        .get_envs()
-        .filter_map(|(k, _)| k.to_str().map(str::to_string))
-        .collect();
     for key in explicit {
-        if secret_name(&key) {
+        if key.to_str().is_none_or(secret_name) {
             cmd.env_remove(&key);
         }
     }
@@ -126,16 +265,44 @@ impl CmdOutput {
 
 type OutputCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// After the shell exits, how long a background process may keep the output
+/// pipes open before it is stopped.
+const BACKGROUND_GRACE: Duration = Duration::from_secs(2);
+
+/// Output reader on its own thread. The buffer is shared so output can be
+/// collected even if a detached process never closes the pipe.
+struct Drain {
+    handle: JoinHandle<()>,
+    out: Arc<Mutex<String>>,
+}
+
+impl Drain {
+    fn wait_until(&self, deadline: Instant) -> bool {
+        while !self.handle.is_finished() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    fn take(self) -> String {
+        std::mem::take(&mut *self.out.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 fn drain<R: Read + Send + 'static>(
     reader: R,
     echo: bool,
     to_stderr: bool,
     on_chunk: Option<OutputCallback>,
-) -> JoinHandle<String> {
-    thread::spawn(move || {
+) -> Drain {
+    let out = Arc::new(Mutex::new(String::new()));
+    let shared = Arc::clone(&out);
+    let handle = thread::spawn(move || {
         let mut buf = BufReader::new(reader);
         let mut line = Vec::new();
-        let mut out = String::new();
         loop {
             line.clear();
             match buf.read_until(b'\n', &mut line) {
@@ -156,6 +323,7 @@ fn drain<R: Read + Send + 'static>(
                             let _ = h.flush();
                         }
                     }
+                    let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if out.len() < CAPTURE_CAP {
                         out.push_str(&s);
                     }
@@ -163,8 +331,8 @@ fn drain<R: Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        out
-    })
+    });
+    Drain { handle, out }
 }
 
 #[cfg(unix)]
@@ -382,8 +550,29 @@ pub fn run_shell_sandboxed_streaming(
             }
         }
     }
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    // A background process (`server &`) can hold the pipes open after the shell
+    // exits; waiting for EOF would ignore the timeout. Give it a short grace,
+    // stop the process group, and never wait longer than that.
+    let drains: Vec<&Drain> = out_handle.iter().chain(err_handle.iter()).collect();
+    let mut background_stopped = false;
+    let grace = Instant::now() + BACKGROUND_GRACE;
+    if !drains.iter().all(|d| d.wait_until(grace)) {
+        background_stopped = !timed_out;
+        kill_group(&mut child);
+        let last = Instant::now() + Duration::from_millis(500);
+        for d in &drains {
+            d.wait_until(last);
+        }
+    }
+    drop(drains);
+    let stdout = out_handle.map(Drain::take).unwrap_or_default();
+    let mut stderr = err_handle.map(Drain::take).unwrap_or_default();
+    if background_stopped {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str("[uh] the command left a background process running; it was stopped. Start and use a server within one command, or redirect its output to a file.\n");
+    }
     CmdOutput {
         exit_code,
         stdout,
@@ -456,6 +645,36 @@ mod tests {
         let out = run_shell(tmp.path(), "sleep 5", 1, false);
         assert!(out.timed_out);
         assert!(out.duration_ms < 4500);
+    }
+
+    #[test]
+    fn only_allowlisted_environment_is_inherited() {
+        for ok in ["PATH", "LC_ALL", "CARGO_HOME", "https_proxy", "PYTHONPATH"] {
+            assert!(env_inheritable(ok, ""), "{ok} should be inherited");
+        }
+        for bad in [
+            "SUPABASE_SERVICE_ROLE_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "DATABASE_URL",
+            "CARGO_REGISTRY_TOKEN",
+            "HARNESS_API_KEY",
+            "SOME_RANDOM_SETTING",
+        ] {
+            assert!(!env_inheritable(bad, ""), "{bad} should be withheld");
+        }
+        assert!(env_inheritable("DATABASE_URL", "FOO, DATABASE_URL"));
+        assert!(!env_inheritable("OPENAI_API_KEY", "OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn background_process_cannot_outlast_the_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = run_shell(tmp.path(), "sleep 30 & echo started", 20, false);
+        assert!(out.duration_ms < 8000, "took {}ms", out.duration_ms);
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "started\n");
+        assert!(out.stderr.contains("background process"), "{}", out.stderr);
     }
 
     #[test]

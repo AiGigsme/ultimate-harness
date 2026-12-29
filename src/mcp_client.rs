@@ -9,6 +9,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use crate::VERSION;
 use crate::config::HarnessPaths;
@@ -123,11 +125,46 @@ pub fn load_server_configs(paths: &HarnessPaths) -> Result<Vec<McpServerConfig>,
     Ok(file.servers.into_iter().filter(|s| s.enabled).collect())
 }
 
+/// Time allowed for `initialize` / `tools/list` (first runs may download the
+/// server through npx or uvx).
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+const CALL_TIMEOUT_VAR: &str = "HARNESS_MCP_TIMEOUT_SECS";
+
+fn call_timeout() -> Duration {
+    let secs = std::env::var(CALL_TIMEOUT_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    Duration::from_secs(secs.clamp(1, 3600))
+}
+
+fn read_lines(stdout: ChildStdout) -> Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
 pub struct McpClient {
     server: String,
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// Lines from the server, read on a separate thread so waits can time out.
+    lines: Receiver<String>,
+    timeout: Duration,
     next_id: u64,
 }
 
@@ -143,9 +180,7 @@ impl McpClient {
         cmd.args(args).current_dir(root);
         // Do not leak harness/provider API keys to project-configured MCP servers;
         // only the manifest's explicit `env` entries are passed.
-        for key in crate::exec::SECRET_ENV_VARS {
-            cmd.env_remove(key);
-        }
+        crate::exec::strip_secret_env(&mut cmd);
         cmd.envs(env);
         let child = cmd
             .stdin(Stdio::piped())
@@ -186,7 +221,8 @@ impl McpClient {
             server: server.to_string(),
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines: read_lines(stdout),
+            timeout: START_TIMEOUT.min(call_timeout()),
             next_id: 1,
         };
         let init = client.request(
@@ -196,6 +232,7 @@ impl McpClient {
         let _ = init;
         client.notify("notifications/initialized", json!({}))?;
         let list = client.request("tools/list", json!({}))?;
+        client.timeout = call_timeout();
         let mut tools = Vec::new();
         for t in list
             .get("tools")
@@ -252,19 +289,30 @@ impl McpClient {
         self.write_message(
             &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
         )?;
-        let mut line = String::new();
+        let deadline = Instant::now() + self.timeout;
         loop {
-            line.clear();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| format!("read from MCP server `{}`: {e}", self.server))?;
-            if n == 0 {
-                return Err(format!(
-                    "MCP server `{}` closed stdout before responding to `{method}`",
-                    self.server
-                ));
-            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = match self.lines.recv_timeout(left) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => {
+                    // The request may still finish; a late reply is skipped by id.
+                    let _ = self.notify(
+                        "notifications/cancelled",
+                        json!({"requestId": id, "reason": "timeout"}),
+                    );
+                    return Err(format!(
+                        "MCP server `{}` did not answer `{method}` within {}s (set {CALL_TIMEOUT_VAR} to change this)",
+                        self.server,
+                        self.timeout.as_secs()
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "MCP server `{}` closed stdout before responding to `{method}`",
+                        self.server
+                    ));
+                }
+            };
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
@@ -497,5 +545,28 @@ mod tests {
         let cfgs = load_server_configs(&paths).unwrap();
         assert_eq!(cfgs.len(), 1);
         assert_eq!(cfgs[0].name, "on");
+    }
+
+    #[test]
+    fn silent_server_times_out_instead_of_hanging() {
+        // Answers initialize and tools/list, then ignores every call.
+        let script = r#"read a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+read b; read c; echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t"}]}}'
+while read x; do :; done"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, tools) = McpClient::start(
+            "quiet",
+            "sh",
+            &["-c".to_string(), script.to_string()],
+            &HashMap::new(),
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(tools.len(), 1);
+        client.timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let err = client.call_tool("t", &json!({})).unwrap_err();
+        assert!(err.contains("did not answer"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

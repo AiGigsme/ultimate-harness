@@ -89,7 +89,19 @@ fn toolchain_read_paths(home: &Path) -> Vec<PathBuf> {
         ".volta",
         ".m2",
         ".gradle",
-        ".local",
+        // Not all of ~/.local: ~/.local/share holds other tools' credentials
+        // (e.g. opencode/auth.json).
+        ".local/bin",
+        ".local/lib",
+        ".local/include",
+        ".local/pipx",
+        ".local/share/pipx",
+        ".local/share/uv/python",
+        ".local/share/uv/tools",
+        ".local/share/pnpm",
+        ".local/share/fnm",
+        ".local/share/mise",
+        ".local/share/virtualenvs",
         "go",
         ".gitconfig",
         ".config/git",
@@ -100,6 +112,37 @@ fn toolchain_read_paths(home: &Path) -> Vec<PathBuf> {
     .map(|rel| home.join(rel))
     .filter(|p| p.exists())
     .collect()
+}
+
+/// Credential files that sit inside otherwise readable toolchain directories.
+/// They are masked after the read allowances above.
+fn toolchain_secret_files(home: &Path) -> Vec<PathBuf> {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|c| !c.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cargo"));
+    let mut files: Vec<PathBuf> = [cargo_home, home.join(".cargo")]
+        .iter()
+        .flat_map(|c| [c.join("credentials.toml"), c.join("credentials")])
+        .collect();
+    files.extend(
+        [
+            ".config/git/credentials",
+            ".cache/huggingface/token",
+            ".cache/huggingface/stored_tokens",
+        ]
+        .iter()
+        .map(|rel| home.join(rel)),
+    );
+    // Resolve symlinks (dotfile managers): rules apply to the real path.
+    let mut out: Vec<PathBuf> = files
+        .iter()
+        .filter(|p| p.is_file())
+        .map(|p| canonical_or_self(p))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Toolchain environment variables to preserve in a sandboxed child whose
@@ -477,6 +520,13 @@ impl ResolvedSandbox {
                     for p in toolchain_read_paths(h) {
                         let ps = p.to_string_lossy().to_string();
                         args.extend(["--ro-bind".into(), ps.clone(), ps]);
+                    }
+                    for f in toolchain_secret_files(h) {
+                        args.extend([
+                            "--ro-bind-try".into(),
+                            "/dev/null".into(),
+                            f.to_string_lossy().to_string(),
+                        ]);
                     }
                 }
                 for hh in hidden_read_roots(&root) {
@@ -902,6 +952,13 @@ pub fn sandbox_exec_profile_with_reads(
         ));
     }
     profile.push_str(")\n");
+    // Later rules win: mask credential files inside the allowed toolchains.
+    for f in env_home().iter().flat_map(|h| toolchain_secret_files(h)) {
+        profile.push_str(&format!(
+            "(deny file-read* (literal \"{}\"))\n",
+            escape_profile_path(&f.to_string_lossy())
+        ));
+    }
     profile.push_str("(deny file-write*)\n(allow file-write*\n");
     let mut paths: Vec<String> = writable
         .iter()
@@ -1056,6 +1113,35 @@ mod tests {
             writable: Vec::new(),
             read_only_binds: Vec::new(),
         }
+    }
+
+    #[test]
+    fn toolchain_paths_exclude_credential_stores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        for f in [
+            ".local/bin/tool",
+            ".local/share/opencode/auth.json",
+            ".local/share/uv/tools/x",
+            ".local/share/uv/credentials/c",
+            ".cargo/credentials.toml",
+            ".cargo/config.toml",
+        ] {
+            let p = home.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let secrets = toolchain_secret_files(&home);
+        let readable = |rel: &str| {
+            let p = home.join(rel);
+            toolchain_read_paths(&home).iter().any(|r| p.starts_with(r)) && !secrets.contains(&p)
+        };
+        assert!(readable(".local/bin/tool"));
+        assert!(readable(".local/share/uv/tools/x"));
+        assert!(readable(".cargo/config.toml"));
+        assert!(!readable(".local/share/opencode/auth.json"));
+        assert!(!readable(".local/share/uv/credentials/c"));
+        assert!(!readable(".cargo/credentials.toml"));
     }
 
     #[test]
