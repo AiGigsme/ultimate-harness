@@ -45,6 +45,7 @@ impl CompanyEnv {
             "HARNESS_API_KEY",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
+            "CODEX_API_KEY",
             "XAI_API_KEY",
             "GEMINI_API_KEY",
             "GROQ_API_KEY",
@@ -88,6 +89,20 @@ impl CompanyEnv {
             )
         })
     }
+}
+
+fn write_script(path: &std::path::Path, body: &str) {
+    fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn read_http_request(stream: &mut TcpStream) -> String {
@@ -820,4 +835,498 @@ fn company_routine_create_and_due_fire_e2e() {
     let tasks = env.json(&["task", "list", "--json"]);
     assert_eq!(tasks["items"].as_array().unwrap().len(), 1);
     let _ = requests;
+}
+
+#[cfg(unix)]
+#[test]
+fn company_process_harness_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Process Co", "--key", "PRC", "--json"]);
+
+    // Missing required process command is rejected at hire time.
+    let bad = env.run(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Bad",
+        "--harness",
+        "process",
+        "--json",
+    ]);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("process harness requires config.command"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    let script = env._base.path().join("proc-harness.sh");
+    write_script(
+        &script,
+        r#"#!/bin/sh
+cat > stdin.txt
+{
+  echo "run=$UH_COMPANY_RUN_ID"
+  echo "agent=$UH_COMPANY_AGENT_ID"
+  echo "task=$UH_COMPANY_TASK_ID"
+  echo "reason=$UH_COMPANY_WAKE_REASON"
+  echo "claims=$UH_COMPANY_AGENT_CLAIMS"
+  echo "key=$UH_COMPANY_API_KEY"
+  echo "home=$UH_COMPANY_HOME"
+  echo "flywheel=$FLYWHEEL_RUN_ID"
+  echo "args=$*"
+} > env.txt
+echo "process harness finished"
+"#,
+    );
+    let cmd = script.to_string_lossy().to_string();
+    let agent = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Proc",
+        "--harness",
+        "process",
+        "--command",
+        &cmd,
+        "--args",
+        "one two",
+        "--timeout",
+        "30",
+        "--json",
+    ]);
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    assert_eq!(agent["harness"]["kind"], "process");
+    assert_eq!(agent["harness"]["config"]["args"], json!(["one", "two"]));
+
+    let created = env.json(&[
+        "task",
+        "create",
+        "Process task",
+        "--assignee",
+        "Proc",
+        "--json",
+    ]);
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    let tick = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    let run = &tick["runs"][0];
+    assert_eq!(run["status"], "completed", "run: {run}");
+    assert_eq!(run["harness"], "process");
+    assert_eq!(run["summary"], "process harness finished");
+    assert_eq!(run["cost_status"], "unpriced");
+    let run_id = run["id"].as_str().unwrap().to_string();
+
+    let run_dir = env.company_home.join("runs").join(&run_id);
+    let key = fs::read_to_string(run_dir.join("key"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(env.company_home.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["runs"][0]["key_hash"], sha256_hex(key.as_bytes()));
+    assert_eq!(state["runs"][0]["cost_status"], "unpriced");
+
+    let workdir = env.company_home.join("work").join(&task_id);
+    let stdin = fs::read_to_string(workdir.join("stdin.txt")).unwrap();
+    assert!(stdin.contains("Process task"), "stdin: {stdin}");
+    let env_txt = fs::read_to_string(workdir.join("env.txt")).unwrap();
+    assert!(env_txt.contains(&format!("run={run_id}")), "{env_txt}");
+    assert!(env_txt.contains(&format!("agent={agent_id}")), "{env_txt}");
+    assert!(env_txt.contains(&format!("task={task_id}")), "{env_txt}");
+    assert!(env_txt.contains("reason=assigned"), "{env_txt}");
+    assert!(env_txt.contains(&format!("key={key}")), "{env_txt}");
+    assert!(env_txt.contains(&format!("flywheel={run_id}")), "{env_txt}");
+    assert!(env_txt.contains("args=one two"), "{env_txt}");
+    assert!(
+        env_txt.contains(&format!("home={}", env.company_home.display())),
+        "{env_txt}"
+    );
+}
+
+#[test]
+fn company_external_harness_gate_failure_and_http_e2e() {
+    // Missing process binary is refused by the admission harness gate.
+    let gate_env = CompanyEnv::new();
+    gate_env.json(&["init", "Gate Co", "--key", "GAT", "--json"]);
+    let _ = gate_env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Ghost",
+        "--harness",
+        "process",
+        "--command",
+        "definitely-missing-uh-harness-binary-xyz",
+        "--json",
+    ]);
+    let gate_created = gate_env.json(&[
+        "task",
+        "create",
+        "Gate task",
+        "--assignee",
+        "Ghost",
+        "--json",
+    ]);
+    assert_eq!(
+        gate_created["wake"]["status"], "refused",
+        "created: {gate_created}"
+    );
+    assert!(
+        gate_created["wake"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("no working harness"),
+        "created: {gate_created}"
+    );
+    let tick = gate_env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 0, "tick: {tick}");
+    assert_eq!(tick["processed_wakes"], 0, "tick: {tick}");
+
+    // Failing process command records adapter_failed + stderr detail.
+    let fail_env = CompanyEnv::new();
+    fail_env.json(&["init", "Fail Co", "--key", "FAIL", "--json"]);
+    let fail_script = fail_env._base.path().join("fail-harness.sh");
+    write_script(
+        &fail_script,
+        "#!/bin/sh\necho 'process blew up' >&2\nexit 2\n",
+    );
+    let fail_cmd = fail_script.to_string_lossy().to_string();
+    let _ = fail_env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Failer",
+        "--harness",
+        "process",
+        "--command",
+        &fail_cmd,
+        "--json",
+    ]);
+    let _ = fail_env.json(&[
+        "task",
+        "create",
+        "Fail task",
+        "--assignee",
+        "Failer",
+        "--json",
+    ]);
+    let tick = fail_env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    let run = &tick["runs"][0];
+    assert_eq!(run["status"], "failed", "run: {run}");
+    assert_eq!(run["failure_code"], "adapter_failed");
+    assert_eq!(run["failure_message"], "process blew up");
+
+    // HTTP webhook adapter: sends run context + key, records usage/cost.
+    let env = CompanyEnv::new();
+    env.json(&["init", "Http Co", "--key", "HTTP", "--json"]);
+    let resp = json!({
+        "summary": "http harness done",
+        "usage": {"inputTokens": 12, "outputTokens": 5, "cachedInputTokens": 2},
+        "costCents": 3.5
+    })
+    .to_string();
+    let (base_url, requests) = scripted_server(vec![resp]);
+    let url = format!("{base_url}/hook");
+    let agent = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Web",
+        "--harness",
+        "http",
+        "--url",
+        &url,
+        "--method",
+        "POST",
+        "--headers",
+        r#"{"X-Test":"ok"}"#,
+        "--json",
+    ]);
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    assert_eq!(agent["harness"]["kind"], "http");
+    assert_eq!(agent["harness"]["config"]["headers"]["X-Test"], "ok");
+    let created = env.json(&[
+        "task",
+        "create",
+        "Webhook task",
+        "--assignee",
+        "Web",
+        "--json",
+    ]);
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    let tick = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    let run = &tick["runs"][0];
+    assert_eq!(run["status"], "completed", "run: {run}");
+    assert_eq!(run["harness"], "http");
+    assert_eq!(run["provider"], "http");
+    assert_eq!(run["summary"], "http harness done");
+    assert_eq!(run["usage"]["input_tokens"], 12);
+    assert_eq!(run["usage"]["output_tokens"], 5);
+    assert_eq!(run["usage"]["cached_tokens"], 2);
+    assert!((run["cost_cents"].as_f64().unwrap() - 3.5).abs() < 1e-9);
+    assert!((run["billed_cents"].as_f64().unwrap() - 3.5).abs() < 1e-9);
+    assert_eq!(run["cost_status"], "reported");
+    let run_id = run["id"].as_str().unwrap().to_string();
+
+    let key = fs::read_to_string(env.company_home.join("runs").join(&run_id).join("key"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let body = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["runId"], run_id);
+    assert_eq!(body["agentId"], agent_id);
+    assert_eq!(body["taskId"], task_id);
+    assert_eq!(body["companyId"], "http-co");
+    assert_eq!(body["api"]["key"], key);
+    assert_eq!(body["api"]["runIdHeader"], "x-uh-company-run-id");
+    assert!(
+        body["prompt"].as_str().unwrap().contains("Webhook task"),
+        "body: {body}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn company_claude_local_harness_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Claude Co", "--key", "CLD", "--json"]);
+    let script = env._base.path().join("fake-claude.sh");
+    let body = r#"#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done > args.txt
+cat > stdin.txt
+{
+  echo "home=$UH_COMPANY_HOME"
+  echo "agent=$UH_COMPANY_AGENT_ID"
+  echo "run=$UH_COMPANY_RUN_ID"
+  echo "task=$UH_COMPANY_TASK_ID"
+  echo "reason=$UH_COMPANY_WAKE_REASON"
+  echo "key=$UH_COMPANY_API_KEY"
+  echo "autmem=$CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+  echo "apikey=${ANTHROPIC_API_KEY:-unset}"
+} > env.txt
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"flywheel_update_task","arguments":{"status":"done","resolution":"claude completed"}}}' | __BIN__ company --home "$UH_COMPANY_HOME" mcp --run "$UH_COMPANY_RUN_ID" > mcp_out.txt
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-claude-1","model":"claude-fake","apiKeySource":"none"}'
+printf '%s\n' '{"type":"assistant","message":{"id":"msg-1","model":"claude-fake","usage":{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":3,"cache_creation_input_tokens":2},"content":[{"type":"text","text":"working"}]}}'
+printf '%s\n' '{"type":"result","session_id":"sess-claude-1","result":"claude harness done","total_cost_usd":0.25,"is_error":false}'
+"#
+    .replace("__BIN__", &shell_quote(bin()));
+    write_script(&script, &body);
+    let cmd = script.to_string_lossy().to_string();
+    let agent = env.json(&[
+        "agent",
+        "hire",
+        "engineer",
+        "--name",
+        "Claude",
+        "--harness",
+        "claude_local",
+        "--command",
+        &cmd,
+        "--model",
+        "claude-test",
+        "--permission-mode",
+        "acceptEdits",
+        "--json",
+    ]);
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    assert_eq!(agent["harness"]["kind"], "claude_local");
+    assert_eq!(agent["harness"]["config"]["permissionMode"], "acceptEdits");
+
+    let created = env.json(&[
+        "task",
+        "create",
+        "Claude task",
+        "--assignee",
+        "Claude",
+        "--json",
+    ]);
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    let tick = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    let run = &tick["runs"][0];
+    assert_eq!(run["status"], "completed", "run: {run}");
+    assert_eq!(run["outcome"], "completed", "run: {run}");
+    assert_eq!(run["harness"], "claude_local");
+    assert_eq!(run["session_id"], "sess-claude-1");
+    assert_eq!(run["provider"], "anthropic");
+    assert_eq!(run["model"], "claude-test");
+    assert_eq!(run["summary"], "claude harness done");
+    assert_eq!(run["usage"]["input_tokens"], 10);
+    assert_eq!(run["usage"]["output_tokens"], 4);
+    assert_eq!(run["usage"]["cached_tokens"], 3);
+    assert_eq!(run["usage"]["cache_write_tokens"], 2);
+    assert_eq!(run["usage"]["billing"], "subscription");
+    assert!((run["cost_cents"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+    assert!((run["billed_cents"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+    assert_eq!(run["cost_status"], "reported");
+    let run_id = run["id"].as_str().unwrap().to_string();
+
+    let run_dir = env.company_home.join("runs").join(&run_id);
+    let key = fs::read_to_string(run_dir.join("key"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let workdir = env.company_home.join("work").join(&task_id);
+    let args = fs::read_to_string(workdir.join("args.txt")).unwrap();
+    assert!(args.contains("-p"), "args: {args}");
+    assert!(args.contains("stream-json"), "args: {args}");
+    assert!(args.contains("--append-system-prompt"), "args: {args}");
+    assert!(args.contains("--permission-mode"), "args: {args}");
+    assert!(args.contains("acceptEdits"), "args: {args}");
+    assert!(args.contains("--allowedTools"), "args: {args}");
+    assert!(args.contains("mcp__flywheel"), "args: {args}");
+    assert!(args.contains("--disallowedTools"), "args: {args}");
+    assert!(args.contains("Bash"), "args: {args}");
+    assert!(args.contains("--mcp-config"), "args: {args}");
+    assert!(args.contains("--strict-mcp-config"), "args: {args}");
+    assert!(args.contains("claude-test"), "args: {args}");
+
+    let stdin = fs::read_to_string(workdir.join("stdin.txt")).unwrap();
+    assert!(stdin.contains("Claude task"), "stdin: {stdin}");
+    let mcp_out = fs::read_to_string(workdir.join("mcp_out.txt")).unwrap();
+    assert!(mcp_out.contains("\"isError\":false"), "mcp_out: {mcp_out}");
+    let task = env.json(&["task", "show", &task_id, "--json"]);
+    assert_eq!(task["status"], "done", "task: {task}");
+    assert_eq!(task["resolution"], "claude completed");
+    let env_txt = fs::read_to_string(workdir.join("env.txt")).unwrap();
+    assert!(env_txt.contains(&format!("run={run_id}")), "{env_txt}");
+    assert!(env_txt.contains(&format!("agent={agent_id}")), "{env_txt}");
+    assert!(env_txt.contains(&format!("task={task_id}")), "{env_txt}");
+    assert!(env_txt.contains("reason=assigned"), "{env_txt}");
+    assert!(env_txt.contains(&format!("key={key}")), "{env_txt}");
+    assert!(env_txt.contains("autmem=1"), "{env_txt}");
+    assert!(env_txt.contains("apikey=unset"), "{env_txt}");
+
+    let mcp: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("mcp.json")).unwrap()).unwrap();
+    let server = &mcp["mcpServers"]["flywheel"];
+    assert!(!server["command"].as_str().unwrap().is_empty());
+    assert_eq!(server["args"][0], "company");
+    assert_eq!(server["args"][1], "mcp");
+    assert_eq!(server["args"][2], "--run");
+    assert_eq!(server["args"][3], run_id);
+    assert_eq!(server["args"][4], "--home");
+    assert_eq!(
+        server["args"][5].as_str().unwrap(),
+        env.company_home.to_string_lossy()
+    );
+    assert_eq!(server["env"]["UH_COMPANY_API_KEY"], key);
+}
+
+#[cfg(unix)]
+#[test]
+fn company_codex_local_harness_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Codex Co", "--key", "CDX", "--json"]);
+    let script = env._base.path().join("fake-codex.sh");
+    write_script(
+        &script,
+        r#"#!/bin/sh
+if [ "$1" = "login" ]; then
+  echo "Logged in with ChatGPT"
+  exit 0
+fi
+for a in "$@"; do printf '%s\n' "$a"; done > args.txt
+cat > stdin.txt
+{
+  echo "home=$UH_COMPANY_HOME"
+  echo "agent=$UH_COMPANY_AGENT_ID"
+  echo "run=$UH_COMPANY_RUN_ID"
+  echo "task=$UH_COMPANY_TASK_ID"
+  echo "reason=$UH_COMPANY_WAKE_REASON"
+  echo "key=$UH_COMPANY_API_KEY"
+} > env.txt
+printf '%s\n' '{"type":"thread.started","thread_id":"thr-fake-1"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"codex harness done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":5,"output_tokens":9}}'
+"#,
+    );
+    let cmd = script.to_string_lossy().to_string();
+    let agent = env.json(&[
+        "agent",
+        "hire",
+        "engineer",
+        "--name",
+        "Codex",
+        "--harness",
+        "codex_local",
+        "--command",
+        &cmd,
+        "--model",
+        "gpt-test",
+        "--harness-config",
+        r#"{"reasoningEffort":"high"}"#,
+        "--json",
+    ]);
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    assert_eq!(agent["harness"]["kind"], "codex_local");
+    assert_eq!(agent["harness"]["config"]["reasoningEffort"], "high");
+
+    let created = env.json(&[
+        "task",
+        "create",
+        "Codex task",
+        "--assignee",
+        "Codex",
+        "--json",
+    ]);
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    let tick = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    let run = &tick["runs"][0];
+    assert_eq!(run["status"], "completed", "run: {run}");
+    assert_eq!(run["harness"], "codex_local");
+    assert_eq!(run["session_id"], "thr-fake-1");
+    assert_eq!(run["provider"], "openai");
+    assert_eq!(run["model"], "gpt-test");
+    assert_eq!(run["summary"], "codex harness done");
+    assert_eq!(run["usage"]["input_tokens"], 50);
+    assert_eq!(run["usage"]["output_tokens"], 9);
+    assert_eq!(run["usage"]["cached_tokens"], 5);
+    assert_eq!(run["usage"]["billing"], "subscription");
+    assert_eq!(run["cost_status"], "included");
+    assert_eq!(run["cost_cents"], 0.0);
+    let run_id = run["id"].as_str().unwrap().to_string();
+
+    let key = fs::read_to_string(env.company_home.join("runs").join(&run_id).join("key"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let workdir = env.company_home.join("work").join(&task_id);
+    let args = fs::read_to_string(workdir.join("args.txt")).unwrap();
+    let lines: Vec<&str> = args.lines().collect();
+    assert_eq!(lines.first().copied(), Some("exec"));
+    assert!(args.contains("--json"));
+    assert!(args.contains("--skip-git-repo-check"));
+    assert!(args.contains("--ignore-user-config"));
+    assert!(args.contains("approval_policy=\"never\""));
+    assert!(args.contains("workspace-write"));
+    assert!(args.contains("sandbox_workspace_write.network_access=true"));
+    assert!(args.contains("sandbox_workspace_write.writable_roots="));
+    assert!(args.contains("gpt-test"));
+    assert!(args.contains("model_reasoning_effort=\"high\""));
+    assert!(args.contains("mcp_servers.flywheel.command="));
+    assert!(args.contains("mcp_servers.flywheel.args="));
+    assert!(args.contains("mcp_servers.flywheel.env="));
+    assert_eq!(lines.last().copied(), Some("-"));
+    assert!(!lines.contains(&"resume"), "args: {args}");
+
+    let stdin = fs::read_to_string(workdir.join("stdin.txt")).unwrap();
+    assert!(stdin.contains("Codex task"), "stdin: {stdin}");
+    let env_txt = fs::read_to_string(workdir.join("env.txt")).unwrap();
+    assert!(env_txt.contains(&format!("run={run_id}")), "{env_txt}");
+    assert!(env_txt.contains(&format!("agent={agent_id}")), "{env_txt}");
+    assert!(env_txt.contains(&format!("task={task_id}")), "{env_txt}");
+    assert!(env_txt.contains("reason=assigned"), "{env_txt}");
+    assert!(env_txt.contains(&format!("key={key}")), "{env_txt}");
 }

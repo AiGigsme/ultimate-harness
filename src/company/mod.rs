@@ -10,6 +10,7 @@ pub mod agents;
 pub mod claims;
 pub mod cli;
 pub mod executor;
+pub mod harness;
 pub mod ids;
 pub mod mcp;
 pub mod model;
@@ -24,7 +25,8 @@ pub use tools::{AgentBinding, execute_tool_for_binding, tool_definitions};
 
 use crate::company::model::Agent;
 
-/// Whether an agent's harness is supported in M0 (only `uh_local`).
+/// Whether an agent's harness is configured and runnable (`uh_local`, `claude_local`,
+/// `codex_local`, `process`, `http`).
 pub fn harness_configured(agent: &Agent) -> bool {
     executor::company_harness_configured(agent)
 }

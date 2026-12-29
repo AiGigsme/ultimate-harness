@@ -31,14 +31,7 @@ pub fn hire_agent(
     if name.is_empty() {
         return Err("agent name is required".to_string());
     }
-    if harness_kind != "uh_local" {
-        return Err(format!(
-            "harness `{harness_kind}` is not implemented in M0 (only uh_local)"
-        ));
-    }
-    if !harness_config.is_object() {
-        return Err("harness config must be a JSON object".to_string());
-    }
+    crate::company::harness::validate_config(harness_kind, &harness_config)?;
     let now = utc_now_iso();
     let agent = Agent {
         id: crate::company::ids::new_id("agt"),
@@ -114,14 +107,41 @@ mod tests {
         assert!(a.claims.iter().any(|c| c == "discovery:tasks:read"));
         let paused = set_status(&mut st, &a.id, AgentStatus::Paused).unwrap();
         assert_eq!(paused.status, AgentStatus::Paused);
+        let bob = hire_agent(
+            &mut st,
+            "Bob",
+            "general",
+            None,
+            None,
+            "claude_local",
+            serde_json::json!({}),
+            TrustPreset::Standard,
+            Heartbeat::default(),
+        )
+        .unwrap();
+        assert_eq!(bob.harness.kind, "claude_local");
         assert!(
             hire_agent(
                 &mut st,
-                "Bob",
+                "Cara",
                 "general",
                 None,
                 None,
-                "claude_local",
+                "bogus_harness",
+                serde_json::json!({}),
+                TrustPreset::Standard,
+                Heartbeat::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            hire_agent(
+                &mut st,
+                "Dan",
+                "general",
+                None,
+                None,
+                "process",
                 serde_json::json!({}),
                 TrustPreset::Standard,
                 Heartbeat::default(),

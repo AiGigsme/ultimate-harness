@@ -10,6 +10,7 @@ use crate::company::admission::{
     AdmissionAgent, AdmissionDecision, AdmissionSnapshot, AdmissionTask, AdmissionWake,
     BudgetRefusal, PERSON_WAKES, decide_admission,
 };
+use crate::company::harness::{AdapterInput, run_adapter};
 use crate::company::model::{
     Agent, AgentStatus, CompanyState, CostEvent, Run, RunStatus, RunUsage, TaskStatus, Wake,
     WakeStatus,
@@ -41,7 +42,7 @@ pub struct TickReport {
 }
 
 pub fn company_harness_configured(agent: &Agent) -> bool {
-    agent.harness.kind == "uh_local"
+    crate::company::harness::is_configured(agent)
 }
 
 fn budget_refusal(state: &CompanyState, now_iso: &str) -> Option<BudgetRefusal> {
@@ -515,6 +516,8 @@ struct FinalizeResult {
     failure_message: Option<String>,
     usage: RunUsage,
     cost_usd: Option<f64>,
+    cost_cents: Option<f64>,
+    cost_status: Option<String>,
     session_id: Option<String>,
     provider: Option<String>,
     model: Option<String>,
@@ -575,146 +578,198 @@ pub fn execute_run(store: &CompanyStore, run_id: &str) -> Result<Run, String> {
         &json!({"type": "run_started", "agentId": run.agent_id, "taskId": run.task_id}),
     );
 
-    let binding = AgentBinding {
-        home: store.home.clone(),
-        run_id: run_id.to_string(),
-        agent_id: run.agent_id.clone(),
-        task_id: run.task_id.clone(),
-        claims: agent.claims.clone(),
-    };
-
     let cfg_json = &agent.harness.config;
-    let provider = cfg_json
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let model = cfg_json
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let base_url = cfg_json
-        .get("base_url")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let max_steps = cfg_json
-        .get("max_steps")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(12)
-        .clamp(1, 60) as usize;
-    let timeout_secs = cfg_json
-        .get("timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(180)
-        .clamp(10, 1800);
+    let external_harness = agent.harness.kind != "uh_local";
+    let finalize = if external_harness {
+        let shared_dir = store.home.join("shared");
+        crate::company::store::ensure_private_dir(&shared_dir)?;
+        let state_snapshot = store.load()?;
+        let key_from_file = std::fs::read_to_string(run_dir.join("key"))
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        let run_key = key_from_file.unwrap_or_else(|| crate::company::ids::token("uh_ak_"));
+        store.with_state(|st| {
+            if let Some(r) = st.runs.iter_mut().find(|r| r.id == run_id) {
+                r.key_hash = Some(sha256_hex(run_key.as_bytes()));
+            }
+            Ok(())
+        })?;
+        let _ = store.write_private(&run_dir.join("key"), &run_key);
+        let input = AdapterInput {
+            store,
+            state: &state_snapshot,
+            run: &run,
+            agent: &agent,
+            task: task.as_ref(),
+            prompt: &prompt,
+            system_prompt: &sys,
+            workdir: &workdir,
+            shared_dir: Some(&shared_dir),
+            key: Some(&run_key),
+        };
+        let outcome = run_adapter(&input);
+        FinalizeResult {
+            ok: outcome.ok,
+            summary: outcome.summary,
+            failure_code: outcome.failure_code,
+            failure_message: outcome.failure_message,
+            usage: outcome.usage,
+            cost_usd: outcome.cost_usd,
+            cost_cents: outcome.cost_cents,
+            cost_status: outcome.cost_status,
+            session_id: outcome.session_id,
+            provider: outcome.provider,
+            model: outcome.model,
+        }
+    } else {
+        let binding = AgentBinding {
+            home: store.home.clone(),
+            run_id: run_id.to_string(),
+            agent_id: run.agent_id.clone(),
+            task_id: run.task_id.clone(),
+            claims: agent.claims.clone(),
+        };
 
-    let config = Config {
-        max_steps,
-        timeout_secs,
-        max_retries: 1,
-        forced_final: true,
-        ..Config::default()
-    };
-    let options = AgentOptions {
-        provider,
-        model,
-        base_url,
-        max_steps: Some(max_steps),
-        approval: ApprovalMode::Auto,
-        yes: true,
-        quiet: true,
-        timeout_secs: Some(timeout_secs),
-        ..AgentOptions::default()
-    };
+        let provider = cfg_json
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let model = cfg_json
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let base_url = cfg_json
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let max_steps = cfg_json
+            .get("max_steps")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(12)
+            .clamp(1, 60) as usize;
+        let timeout_secs = cfg_json
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(180)
+            .clamp(10, 1800);
 
-    let finalize = match AgentSession::new(&workdir, config, options) {
-        Ok(mut session) => {
-            session.system_prompt = sys;
-            session.company = Some(binding);
-            session.company_tools_only = true;
-            session.quiet = true;
-            session.max_steps = max_steps;
-            let before_prompt = session.total_prompt_tokens;
-            let before_completion = session.total_completion_tokens;
-            let before_cost = session.total_cost_usd;
-            let before_cost_known = session.cost_known;
-            match session.send(&prompt) {
-                Ok(out) => {
-                    let prompt_tokens = session.total_prompt_tokens.saturating_sub(before_prompt);
-                    let completion_tokens = session
-                        .total_completion_tokens
-                        .saturating_sub(before_completion);
-                    let cost_usd = if session.cost_known
-                        && (before_cost_known || session.total_cost_usd != before_cost)
-                    {
-                        Some(
-                            session.total_cost_usd
-                                - if before_cost_known { before_cost } else { 0.0 },
-                        )
-                    } else {
-                        out.cost_usd
-                    };
-                    FinalizeResult {
-                        ok: true,
-                        summary: Some(out.text),
-                        failure_code: None,
-                        failure_message: None,
-                        usage: RunUsage {
-                            input_tokens: prompt_tokens,
-                            output_tokens: completion_tokens,
-                            cached_tokens: 0,
-                            cache_write_tokens: 0,
+        let config = Config {
+            max_steps,
+            timeout_secs,
+            max_retries: 1,
+            forced_final: true,
+            ..Config::default()
+        };
+        let options = AgentOptions {
+            provider,
+            model,
+            base_url,
+            max_steps: Some(max_steps),
+            approval: ApprovalMode::Auto,
+            yes: true,
+            quiet: true,
+            timeout_secs: Some(timeout_secs),
+            ..AgentOptions::default()
+        };
+
+        match AgentSession::new(&workdir, config, options) {
+            Ok(mut session) => {
+                session.system_prompt = sys;
+                session.company = Some(binding);
+                session.company_tools_only = true;
+                session.quiet = true;
+                session.max_steps = max_steps;
+                let before_prompt = session.total_prompt_tokens;
+                let before_completion = session.total_completion_tokens;
+                let before_cost = session.total_cost_usd;
+                let before_cost_known = session.cost_known;
+                match session.send(&prompt) {
+                    Ok(out) => {
+                        let prompt_tokens =
+                            session.total_prompt_tokens.saturating_sub(before_prompt);
+                        let completion_tokens = session
+                            .total_completion_tokens
+                            .saturating_sub(before_completion);
+                        let cost_usd = if session.cost_known
+                            && (before_cost_known || session.total_cost_usd != before_cost)
+                        {
+                            Some(
+                                session.total_cost_usd
+                                    - if before_cost_known { before_cost } else { 0.0 },
+                            )
+                        } else {
+                            out.cost_usd
+                        };
+                        FinalizeResult {
+                            ok: true,
+                            summary: Some(out.text),
+                            failure_code: None,
+                            failure_message: None,
+                            usage: RunUsage {
+                                input_tokens: prompt_tokens,
+                                output_tokens: completion_tokens,
+                                cached_tokens: 0,
+                                cache_write_tokens: 0,
+                                provider: Some(session.provider_id.clone()),
+                                model: Some(session.model.clone()),
+                                billing: cfg_json
+                                    .get("billing")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                            },
+                            cost_usd,
+                            cost_cents: None,
+                            cost_status: None,
+                            session_id: Some(session.session_id.clone()),
                             provider: Some(session.provider_id.clone()),
                             model: Some(session.model.clone()),
-                            billing: cfg_json
-                                .get("billing")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string),
-                        },
-                        cost_usd,
-                        session_id: Some(session.session_id.clone()),
-                        provider: Some(session.provider_id.clone()),
-                        model: Some(session.model.clone()),
+                        }
                     }
-                }
-                Err(e) => {
-                    let prompt_tokens = session.total_prompt_tokens.saturating_sub(before_prompt);
-                    let completion_tokens = session
-                        .total_completion_tokens
-                        .saturating_sub(before_completion);
-                    FinalizeResult {
-                        ok: false,
-                        summary: None,
-                        failure_code: Some("adapter_failed".to_string()),
-                        failure_message: Some(e),
-                        usage: RunUsage {
-                            input_tokens: prompt_tokens,
-                            output_tokens: completion_tokens,
+                    Err(e) => {
+                        let prompt_tokens =
+                            session.total_prompt_tokens.saturating_sub(before_prompt);
+                        let completion_tokens = session
+                            .total_completion_tokens
+                            .saturating_sub(before_completion);
+                        FinalizeResult {
+                            ok: false,
+                            summary: None,
+                            failure_code: Some("adapter_failed".to_string()),
+                            failure_message: Some(e),
+                            usage: RunUsage {
+                                input_tokens: prompt_tokens,
+                                output_tokens: completion_tokens,
+                                provider: Some(session.provider_id.clone()),
+                                model: Some(session.model.clone()),
+                                billing: None,
+                                ..RunUsage::default()
+                            },
+                            cost_usd: None,
+                            cost_cents: None,
+                            cost_status: None,
+                            session_id: Some(session.session_id.clone()),
                             provider: Some(session.provider_id.clone()),
                             model: Some(session.model.clone()),
-                            billing: None,
-                            ..RunUsage::default()
-                        },
-                        cost_usd: None,
-                        session_id: Some(session.session_id.clone()),
-                        provider: Some(session.provider_id.clone()),
-                        model: Some(session.model.clone()),
+                        }
                     }
                 }
             }
+            Err(e) => FinalizeResult {
+                ok: false,
+                summary: None,
+                failure_code: Some("configuration".to_string()),
+                failure_message: Some(e),
+                usage: RunUsage::default(),
+                cost_usd: None,
+                cost_cents: None,
+                cost_status: None,
+                session_id: None,
+                provider: None,
+                model: None,
+            },
         }
-        Err(e) => FinalizeResult {
-            ok: false,
-            summary: None,
-            failure_code: Some("configuration".to_string()),
-            failure_message: Some(e),
-            usage: RunUsage::default(),
-            cost_usd: None,
-            session_id: None,
-            provider: None,
-            model: None,
-        },
     };
-
     let finalized = finalize_run(store, run_id, finalize, cfg_json)?;
     let _ = store.append_run_event(
         run_id,
@@ -820,10 +875,28 @@ fn finalize_run(
             "no_progress".to_string()
         };
 
-        let (cost_cents, billed_cents, cost_status) = if let Some(usd) = res.cost_usd {
-            let cents = usd * 100.0;
-            (cents, cents, "estimated".to_string())
-        } else if harness_config.get("billing").and_then(|v| v.as_str()) == Some("subscription") {
+        let (cost_cents, billed_cents, cost_status) = if let Some(cents) = res.cost_cents {
+            let cents = cents.max(0.0);
+            (
+                cents,
+                cents,
+                res.cost_status
+                    .clone()
+                    .unwrap_or_else(|| "reported".to_string()),
+            )
+        } else if let Some(usd) = res.cost_usd {
+            let cents = (usd * 100.0).max(0.0);
+            (
+                cents,
+                cents,
+                res.cost_status
+                    .clone()
+                    .unwrap_or_else(|| "estimated".to_string()),
+            )
+        } else if res.cost_status.as_deref() == Some("included")
+            || res.usage.billing.as_deref() == Some("subscription")
+            || harness_config.get("billing").and_then(|v| v.as_str()) == Some("subscription")
+        {
             (0.0, 0.0, "included".to_string())
         } else {
             (0.0, 0.0, "unpriced".to_string())
@@ -851,8 +924,10 @@ fn finalize_run(
             run.finished_ms = Some(now_ms);
         }
 
-        let usage_has_tokens =
-            res.usage.input_tokens > 0 || res.usage.output_tokens > 0 || res.cost_usd.is_some();
+        let usage_has_tokens = res.usage.input_tokens > 0
+            || res.usage.output_tokens > 0
+            || res.cost_usd.is_some()
+            || res.cost_cents.is_some();
         let already_booked = st
             .cost_events
             .iter()

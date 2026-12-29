@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased — external company harness adapters (`claude_local`, `codex_local`, `process`, `http`)
+
+Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loop:
+
+- **`claude_local`:** spawns Claude Code with `-p --output-format stream-json --verbose`, system
+  charter via `--append-system-prompt`, permission mode, model/effort/max-turns/max-budget, allowed
+  `mcp__flywheel` tools (code tools only with `codeAccess`), default `Bash` denial, per-run
+  `--mcp-config` generation, `--strict-mcp-config --setting-sources project`, previous-session
+  resume for the same task (fallback to fresh run when resume produces no records), and stream-json
+  parsing for `session_id`, model, `apiKeySource` billing, per-message usage and `total_cost_usd`.
+- **`codex_local`:** spawns `codex exec --json --skip-git-repo-check --ignore-user-config -C workdir`
+  with never-approval policy, `workspace-write`/`read-only` sandbox, network/writable-roots config,
+  model and reasoning effort, `-c mcp_servers.flywheel.*` pointing at the per-run company MCP
+  server, `codex resume <session>` for follow-up runs, and JSONL parsing for thread id, agent
+  messages, failures and turn usage; `codex login status` detects subscription vs API billing.
+- **`process`:** runs `config.command` + `args` in the task workdir (optional relative `cwd`), pipes
+  the run prompt on stdin, passes company identity env (`UH_COMPANY_*` / `FLYWHEEL_*`), supports
+  per-agent `env` and `timeoutSec` (0 = 24h), returns stdout tail as summary and first stderr line
+  as failure detail.
+- **`http`:** POST/PUT JSON run context (`runId`, company/agent/task ids, prompt, system prompt, API
+  url/key/run-id header) to `config.url` with custom headers; maps 429 to `provider_quota`
+  (retry-after), 5xx to `transient_upstream`, and parses JSON `summary` / `usage` / `costCents` /
+  `result` responses with malformed-shape errors.
+- **Shared behavior:** external adapters inherit only an allowlisted env (provider keys removed
+  unless `config.env`), receive per-run keys validated by the company MCP server, and availability
+  is checked at hire/task-creation/admission (`is_configured`; missing binaries refuse wakes with
+  `no_harness`). Executor dispatches non-`uh_local` runs to `src/company/harness.rs`, records
+  provider/model/session/usage/billing and cost statuses (`reported`/`included`/`unpriced`).
+- **CLI/API:** `uh company agent hire --harness uh_local|claude_local|codex_local|process|http`
+  with `--harness-config JSON`, `--command`, `--args`, `--cwd`, `--url`, `--method`, `--headers`,
+  `--permission-mode`, `--code-access`, `--sandbox` (plus existing `--model`/`--timeout`/`--billing`
+  etc.); `uh capabilities` lists supported harness kinds.
+- **Tests/docs:** 7 harness unit tests (config validation, CLI args, stream parsers, env identity,
+  availability) and 4 company end-to-end tests (process env/stdin/args + key hash; no-harness gate,
+  process failure and HTTP webhook; fake Claude CLI updating a task through MCP; fake Codex CLI
+  args/usage/billing); full suite 460 tests (366 unit + 75 CLI + 11 company + 1 emulator + 1
+  integration + 6 property). Docs updated in `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
+
 ## v0.30.0 — `uh company` M1a/M1b loops (55 tools), routines/skills/goals/experiments + diesel.parts emulator
 
 Adds the loop-complete M1a/M1b tools, scheduler jobs, CLI/operator commands and a Rust emulator

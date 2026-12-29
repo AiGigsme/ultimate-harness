@@ -2722,7 +2722,11 @@ fn cmd_capabilities(args: &[String]) -> i32 {
             }
         }
     }
-    let company_block = json!({"addon": "m1b", "companies": company_items});
+    let company_block = json!({
+        "addon": "m1b",
+        "harnesses": crate::company::harness::supported_kinds(),
+        "companies": company_items,
+    });
     let inv = json!({
         "workspace": root,
         "profile": profile.label(),

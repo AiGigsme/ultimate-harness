@@ -141,8 +141,11 @@ Commands:\n\
   init [name] [--name NAME] [--key KEY]   Create a company state (default slug 'default')\n\
   show | status [--json]                  Company counts, budgets and cost summary\n\
   agent hire <role> --name NAME [--title T] [--charter TEXT|--charter-file F]\n\
-             [--harness uh_local] [--provider P] [--model M] [--base-url URL]\n\
-             [--max-steps N] [--billing subscription] [--trust standard|low-trust]\n\
+             [--harness uh_local|claude_local|codex_local|process|http]\n\
+             [--harness-config JSON] [--provider P] [--model M] [--base-url URL]\n\
+             [--command CMD] [--args ARGS] [--cwd DIR] [--url URL] [--method POST|PUT]\n\
+             [--headers JSON] [--permission-mode MODE] [--code-access] [--sandbox MODE]\n\
+             [--max-steps N] [--timeout SECS] [--billing subscription] [--trust standard|low-trust]\n\
              [--interval SECS] [--max-daily-runs N] [--max-daily-cost-cents N]\n\
   agent list|show <id|name>|pause <id|name>|resume <id|name>|retire <id|name> [--json]\n\
   task create <title...> [--description TEXT] [--assignee AGENT] [--parent TASK]\n\
@@ -176,7 +179,9 @@ Commands:\n\
   help\n\
 \n\
 The default harness is uh_local: UH's own agent loop and providers (Ollama/hosted), no Claude Code\n\
-or Codex CLI needed. Run one scheduler tick with `ui company run tick`; `run wake` enqueues and runs now."
+or Codex CLI needed. External harnesses: claude_local/codex_local spawn the vendor CLI with the\n\
+per-run company MCP server; process runs a command receiving the prompt on stdin; http POSTs the\n\
+run to a webhook. Run one scheduler tick with `uh company run tick`; `run wake` enqueues and runs now."
     );
     0
 }
@@ -307,7 +312,7 @@ fn cmd_agent(store: &CompanyStore, args: &[String]) -> i32 {
     let sub = args[0].as_str();
     let p = match parse(
         &args[1..],
-        &["--json", "--help", "--soft"],
+        &["--json", "--help", "--soft", "--code-access"],
         &[
             "--name",
             "--role",
@@ -315,9 +320,18 @@ fn cmd_agent(store: &CompanyStore, args: &[String]) -> i32 {
             "--charter",
             "--charter-file",
             "--harness",
+            "--harness-config",
             "--provider",
             "--model",
             "--base-url",
+            "--command",
+            "--args",
+            "--cwd",
+            "--url",
+            "--method",
+            "--headers",
+            "--permission-mode",
+            "--sandbox",
             "--max-steps",
             "--timeout",
             "--billing",
@@ -357,6 +371,60 @@ fn cmd_agent(store: &CompanyStore, args: &[String]) -> i32 {
                 if let Some(v) = p.val(&flag) {
                     cfg.insert(key.to_string(), json!(v));
                 }
+            }
+            if let Some(raw) = p.val("--harness-config") {
+                match serde_json::from_str::<Value>(raw) {
+                    Ok(Value::Object(obj)) => {
+                        for (k, v) in obj {
+                            cfg.insert(k, v);
+                        }
+                    }
+                    Ok(_) => return fail("--harness-config must be a JSON object"),
+                    Err(e) => return fail(format!("--harness-config must be JSON: {e}")),
+                }
+            }
+            if let Some(v) = p.val("--command") {
+                cfg.insert("command".into(), json!(v));
+            }
+            if let Some(v) = p.val("--args") {
+                let arr: Vec<String> = if v.trim_start().starts_with('[') {
+                    match serde_json::from_str::<Vec<String>>(v) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return fail(format!("--args JSON must be an array of strings: {e}"));
+                        }
+                    }
+                } else {
+                    v.split_whitespace().map(str::to_string).collect()
+                };
+                cfg.insert("args".into(), json!(arr));
+            }
+            if let Some(v) = p.val("--cwd") {
+                cfg.insert("cwd".into(), json!(v));
+            }
+            if let Some(v) = p.val("--url") {
+                cfg.insert("url".into(), json!(v));
+            }
+            if let Some(v) = p.val("--method") {
+                cfg.insert("method".into(), json!(v));
+            }
+            if let Some(v) = p.val("--headers") {
+                match serde_json::from_str::<Value>(v) {
+                    Ok(Value::Object(obj)) => {
+                        cfg.insert("headers".into(), Value::Object(obj));
+                    }
+                    Ok(_) => return fail("--headers must be a JSON object"),
+                    Err(e) => return fail(format!("--headers must be JSON: {e}")),
+                }
+            }
+            if let Some(v) = p.val("--permission-mode") {
+                cfg.insert("permissionMode".into(), json!(v));
+            }
+            if p.flag("--code-access") {
+                cfg.insert("codeAccess".into(), json!(true));
+            }
+            if let Some(v) = p.val("--sandbox") {
+                cfg.insert("sandbox".into(), json!(v));
             }
             if let Some(v) = p.val("--max-steps") {
                 match v.parse::<u64>() {

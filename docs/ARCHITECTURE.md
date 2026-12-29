@@ -1575,7 +1575,7 @@ Surfaces and wiring:
 - `self_improve::violates_protection` judges each changed file's diff: protected files may not
   change, and existing lines under `tests/` may not be removed.
 
-## 40. Company add-on (`uh company`, v0.30.0)
+## 40. Company add-on (`uh company`, v0.30.0 + external harness adapters on main)
 
 - `src/company/` is a standalone, dependency-light (serde/serde_json) team orchestration layer:
   `model.rs` (company, agents, tasks, work products/types/stages, documents/revisions, inbox,
@@ -1586,7 +1586,8 @@ Surfaces and wiring:
   `company_tools_only=true`), `prompt.rs`, `tools.rs` (55 `flywheel_*` tools: 31 M0 P0 + 8 M1a + 16 M1b, audit on writes),
   `mcp.rs` (stdio MCP with sha256 per-run key validation), `agents.rs`, `cli.rs` (CLI + read-only
   `serve` dashboard), `schedule.rs` (five-field UTC cron next-time), `routine.rs` (due-routine task
-  materialization, skip overlap, refused paused agents, routine_runs).
+  materialization, skip overlap, refused paused agents, routine_runs), `harness.rs` (external
+  harness adapters: `claude_local`, `codex_local`, `process`, `http`).
 - Integration seam in `src/agent.rs`: `company: Option<AgentBinding>` adds claim-filtered company
   tools; `company_tools_only` removes workspace/shell/MCP tools for company agents.
 - **M1a loop tools:** `schedule_wake`, `block_task`, `request_review`,
@@ -1600,16 +1601,29 @@ Surfaces and wiring:
   and experiments (`start_experiment`, `list_experiments`, `decide_experiment`). Scheduler tick
   fires due routines (materialize assigned task + wake; skip overlap; refuse paused agents) and
   creates `Decide the test: ...` review tasks on experiment review days.
+- **M1 external harnesses (unreleased on main):** `src/company/harness.rs` dispatches non-`uh_local`
+  runs: `claude_local` (Claude Code `stream-json`, `--append-system-prompt`/resume, permission
+  modes, allowed/denied tools, per-run `mcp.json` pointing at `uh company mcp`, usage/session/cost
+  parsing, subscription/api billing), `codex_local` (`codex exec --json`, sandbox/network/shared
+  root, model/effort, `-c mcp_servers.flywheel.*`, resume, JSONL parser, `login status` billing),
+  `process` (command/args, task workdir, stdin prompt, env identity/allowlist, timeout, stdout
+  summary), `http` (JSON run webhook, custom headers, 429/5xx/malformed mapping, usage/cost
+  response). Availability checked at hire/assignment/admission (`no_harness`); CLI gains
+  `--harness-config`, `--command`, `--args`, `--cwd`, `--url`, `--method`, `--headers`,
+  `--permission-mode`, `--code-access`, `--sandbox`; `uh capabilities` lists supported harnesses.
 - **Emulator (v0.30.0):** `examples/diesel_parts_emulator.rs` + `examples/support/diesel_parts_emulator.rs`
   + `tests/diesel_parts_emulator.rs` simulate a `diesel.parts` startup (redirect → storefront →
   headline A/B → goal met day 10 at $205/day) through the real scheduler/routines/tools/readings/
   experiments with a scripted local model server; documented in `docs/DIESEL_PARTS_EMULATOR.md`.
-- Validation: 50 company unit tests + `tests/company.rs` (7 e2e tests with scripted local model
-  server, review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio) and
-  `tests/diesel_parts_emulator.rs` (the diesel.parts loop emulator); full suite 449 tests
-  (359 unit + 75 CLI + 7 company + 1 emulator + 1 integration + 6 property), release eval 29/29
-  scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone Ollama `gpt-oss:20b` run completing
-  a task via `flywheel_add_comment` + `flywheel_update_task`.
+- Validation: 57 company unit tests (including harness validation/args/stream parsers/env
+  identity/availability) + `tests/company.rs` (11 e2e tests with scripted local model server,
+  review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio, process harness
+  env/stdin/key, no-harness gate, process failure, HTTP webhook, fake Claude CLI updating a task
+  through MCP, fake Codex CLI args/usage/billing) and `tests/diesel_parts_emulator.rs` (the
+  diesel.parts loop emulator); full suite 460 tests (366 unit + 75 CLI + 11 company + 1 emulator +
+  1 integration + 6 property), release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a
+  live standalone Ollama `gpt-oss:20b` run completing a task via `flywheel_add_comment` +
+  `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,
   E2E 6/6 with `sandbox-exec`, explicit sandbox/env/compaction/timeout/self-improve tests) and
   merged with M0 as merge commit `5d11575`; only `CHANGELOG.md` needed conflict resolution.
