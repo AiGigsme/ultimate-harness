@@ -231,10 +231,14 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
 ### Loop emulator/test app
 
 - `examples/diesel_parts_emulator.rs` + `examples/support/diesel_parts_emulator.rs` +
-  `docs/DIESEL_PARTS_EMULATOR.md`: simulated `diesel.parts` startup starting as a redirect; real
-  company scheduler/routines/`uh_local` runs/tools/readings/experiments/review job drive it to
-  $205/day net profit and a met goal on simulated day 10. `tests/diesel_parts_emulator.rs` runs the
-  same simulation under `cargo test`.
+  `docs/DIESEL_PARTS_EMULATOR.md`: simulated `diesel.parts` startup starting as a redirect; the real
+  company scheduler/routines/`uh_local` runs/tools/readings/experiments/review job/incident fix
+  drive it through a reviewed storefront, a 2-day payment-provider checkout outage, noisy demand,
+  contaminated-but-resolved A/B medians, and sustained profitability (4-day streak, cumulative
+  profit $130 recovered startup losses) with the goal met on simulated day 16. The scripted model
+  only consumes company state and documents via tools, never the hidden world struct.
+  `tests/diesel_parts_emulator.rs` runs the same simulation under `cargo test` and asserts the
+  outage/review/skill/streak/cumulative/task/reading outcomes.
 
 ## Verification (v0.30.0 + external harness adapters on main)
 

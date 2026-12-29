@@ -37,6 +37,13 @@ use std::thread;
 use std::time::Duration;
 
 const GOAL_TARGET_NET_PROFIT: f64 = 150.0;
+const GOAL_TARGET_CUMULATIVE_PROFIT: f64 = 0.0;
+const PROFITABLE_STREAK_REQUIRED: u32 = 3;
+const EXPERIMENT_DAYS: u32 = 6;
+const EXPERIMENT_MIN_SAMPLES: u64 = 3;
+const OUTAGE_START_DAY: u32 = 8;
+const CHECKOUT_RELEASE_FIXED: u32 = 2;
+const DAILY_OVERHEAD: f64 = 200.0;
 const HEADLINE_A: &str = "Shop Diesel Parts";
 const HEADLINE_B: &str = "Diesel Parts In Stock";
 
@@ -60,6 +67,8 @@ struct SiteSpec {
     headline: String,
     seo_pages: u32,
     free_shipping_over_cents: Option<u64>,
+    #[serde(default)]
+    checkout_release: u32,
 }
 
 impl SiteSpec {
@@ -75,6 +84,7 @@ impl SiteSpec {
             headline: String::new(),
             seo_pages: 0,
             free_shipping_over_cents: None,
+            checkout_release: 0,
         }
     }
 
@@ -90,6 +100,23 @@ impl SiteSpec {
             headline: HEADLINE_A.to_string(),
             seo_pages: 0,
             free_shipping_over_cents: None,
+            checkout_release: 0,
+        }
+    }
+
+    fn draft_storefront() -> Self {
+        Self {
+            redirect_enabled: false,
+            redirect_target: String::new(),
+            storefront_enabled: true,
+            products: product_catalog(),
+            checkout_enabled: true,
+            trust_signals: false,
+            contact_enabled: true,
+            headline: HEADLINE_A.to_string(),
+            seo_pages: 2,
+            free_shipping_over_cents: None,
+            checkout_release: 1,
         }
     }
 
@@ -105,6 +132,7 @@ impl SiteSpec {
             headline: HEADLINE_A.to_string(),
             seo_pages: 6,
             free_shipping_over_cents: Some(15_000),
+            checkout_release: 1,
         }
     }
 }
@@ -154,12 +182,17 @@ struct DailyMetrics {
     cogs_usd: f64,
     shipping_usd: f64,
     net_profit_usd: f64,
+    cumulative_net_usd: f64,
+    profitable_streak: u32,
+    outage_active: bool,
+    noise_factor: f64,
     redirect_enabled: bool,
     storefront_enabled: bool,
     products: usize,
     checkout_enabled: bool,
     trust_signals: bool,
     seo_pages: u32,
+    checkout_release: u32,
     choice: Option<String>,
     winning_headline: Option<String>,
 }
@@ -171,6 +204,9 @@ struct HistoryRow {
     orders: f64,
     revenue_usd: f64,
     net_profit_usd: f64,
+    cumulative_net_usd: f64,
+    streak: u32,
+    outage: bool,
     redirect: bool,
     products: usize,
     checkout: bool,
@@ -185,6 +221,8 @@ pub struct EmulatorReport {
     pub success: bool,
     pub day: u32,
     pub final_net_profit_usd: f64,
+    pub cumulative_net_profit_usd: f64,
+    pub profitable_streak: u32,
     pub goal_target_usd: f64,
     pub goal_status: String,
     pub chosen_headline: Option<String>,
@@ -192,6 +230,9 @@ pub struct EmulatorReport {
     pub tasks_done: usize,
     pub readings: usize,
     pub experiments: usize,
+    pub checkout_outage_days: u32,
+    pub review_changes_requested: usize,
+    pub skills_written: usize,
     pub home: PathBuf,
 }
 
@@ -204,6 +245,10 @@ struct World {
     experiment_created_day: HashMap<String, u32>,
     current_choice: Option<String>,
     winning_headline: Option<String>,
+    cumulative_net_usd: f64,
+    profitable_streak: u32,
+    max_profitable_streak: u32,
+    outage_days: u32,
 }
 
 impl World {
@@ -219,31 +264,48 @@ impl World {
 #[derive(Clone)]
 struct ServerCtx {
     home: PathBuf,
-    world: Arc<Mutex<World>>,
 }
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn compute_metrics(day: u32, world: &World) -> DailyMetrics {
-    let spec = &world.site;
-    let overhead = 200.0;
-    let visitors = 420.0 + f64::from(spec.seo_pages.min(8)) * 30.0;
+fn day_noise(day: u32) -> f64 {
+    let mixed = u64::from(day)
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let bucket = (mixed >> 33) % 11;
+    0.95 + bucket as f64 * 0.01
+}
+
+fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
+    let spec = world.site.clone();
+    let noise = day_noise(day);
+    let base_visitors = 420.0 + f64::from(spec.seo_pages.min(8)) * 30.0;
+    let visitors = base_visitors * noise;
     let mut engaged_sessions = 0.0;
     let mut orders = 0.0;
     let mut revenue = 0.0;
     let mut cogs = 0.0;
     let mut shipping = 0.0;
+    let outage_active = !spec.redirect_enabled
+        && spec.storefront_enabled
+        && spec.checkout_enabled
+        && day >= OUTAGE_START_DAY
+        && spec.checkout_release < CHECKOUT_RELEASE_FIXED;
     if !spec.redirect_enabled && spec.storefront_enabled {
-        engaged_sessions = visitors;
+        engaged_sessions = visitors.round();
         let n = spec.products.len() as f64;
         let catalog_factor = if n == 0.0 {
             0.0
         } else {
             (0.4 + 0.15 * n).min(1.0)
         };
-        let checkout_factor = if spec.checkout_enabled { 1.0 } else { 0.0 };
+        let checkout_factor = if spec.checkout_enabled && !outage_active {
+            1.0
+        } else {
+            0.0
+        };
         let trust_factor = if spec.trust_signals { 1.15 } else { 1.0 };
         let contact_factor = if spec.contact_enabled { 1.03 } else { 1.0 };
         let seo_factor = 1.0 + f64::from(spec.seo_pages.min(8)) * 0.03;
@@ -272,7 +334,7 @@ fn compute_metrics(day: u32, world: &World) -> DailyMetrics {
             * shipping_factor
             * headline_factor;
         orders = (visitors * conversion).round().max(0.0);
-        if !spec.products.is_empty() {
+        if !spec.products.is_empty() && orders > 0.0 {
             let avg_price = spec
                 .products
                 .iter()
@@ -290,7 +352,17 @@ fn compute_metrics(day: u32, world: &World) -> DailyMetrics {
             shipping = orders * 6.0;
         }
     }
-    let net = revenue - cogs - shipping - overhead;
+    let net = revenue - cogs - shipping - DAILY_OVERHEAD;
+    world.cumulative_net_usd = round2(world.cumulative_net_usd + net);
+    if net >= GOAL_TARGET_NET_PROFIT {
+        world.profitable_streak += 1;
+        world.max_profitable_streak = world.max_profitable_streak.max(world.profitable_streak);
+    } else {
+        world.profitable_streak = 0;
+    }
+    if outage_active {
+        world.outage_days += 1;
+    }
     DailyMetrics {
         day,
         visitors,
@@ -300,19 +372,26 @@ fn compute_metrics(day: u32, world: &World) -> DailyMetrics {
         cogs_usd: round2(cogs),
         shipping_usd: round2(shipping),
         net_profit_usd: round2(net),
+        cumulative_net_usd: world.cumulative_net_usd,
+        profitable_streak: world.profitable_streak,
+        outage_active,
+        noise_factor: noise,
         redirect_enabled: spec.redirect_enabled,
         storefront_enabled: spec.storefront_enabled,
         products: spec.products.len(),
         checkout_enabled: spec.checkout_enabled,
         trust_signals: spec.trust_signals,
         seo_pages: spec.seo_pages,
+        checkout_release: spec.checkout_release,
         choice: world.current_choice.clone(),
         winning_headline: world.winning_headline.clone(),
     }
 }
 
 fn feedback_body(m: &DailyMetrics) -> String {
-    let signal = if m.redirect_enabled {
+    let signal = if m.outage_active {
+        "Payment provider outage: checkout returns HTTP 500 and no orders can complete. Fix the checkout release.".to_string()
+    } else if m.redirect_enabled {
         "Visitors report landing on diesel.parts and being forwarded to another site before they can shop.".to_string()
     } else if !m.checkout_enabled {
         format!(
@@ -323,17 +402,27 @@ fn feedback_body(m: &DailyMetrics) -> String {
         "Traffic reached the storefront but no orders were completed today.".to_string()
     } else if m.net_profit_usd < GOAL_TARGET_NET_PROFIT {
         format!(
-            "{} orders arrived; customers like the catalog but the site still misses the profit goal. Headline test: {:?}.",
+            "{} orders arrived; customers like the catalog but the site still misses the profit goal. Current headline variant: {:?}.",
             m.orders, m.choice
+        )
+    } else if m.cumulative_net_usd < GOAL_TARGET_CUMULATIVE_PROFIT {
+        format!(
+            "Daily net profit is ${:.2} (above target ${:.2}) but cumulative profit is still ${:.2}; keep the profitable streak going to recover startup losses.",
+            m.net_profit_usd, GOAL_TARGET_NET_PROFIT, m.cumulative_net_usd
+        )
+    } else if m.profitable_streak < PROFITABLE_STREAK_REQUIRED {
+        format!(
+            "Daily net profit is ${:.2} for {} consecutive day(s); sustain at least {} profitable days before closing the goal.",
+            m.net_profit_usd, m.profitable_streak, PROFITABLE_STREAK_REQUIRED
         )
     } else {
         format!(
-            "{} orders closed today and daily net profit is ${:.2}. Customers say the store finally feels trustworthy.",
-            m.orders, m.net_profit_usd
+            "{} orders closed today and daily net profit is ${:.2} (streak {} day(s), cumulative ${:.2}). Customers say the store finally feels trustworthy.",
+            m.orders, m.net_profit_usd, m.profitable_streak, m.cumulative_net_usd
         )
     };
     format!(
-        "Simulated outside-world feedback — day {}\n\nSite: diesel.parts (redirect={}, storefront={}, products={}, checkout={}, trust={}, seo_pages={}, headline={})\nVisitors: {:.0}\nEngaged sessions: {:.0}\nOrders: {:.0}\nRevenue: ${:.2}\nCOGS: ${:.2}\nShipping: ${:.2}\nNet profit: ${:.2}\nChoice observed: {:?}\n\nSignal:\n- {}",
+        "Simulated outside-world feedback — day {}\n\nredirect: {}\nstorefront: {}\nproducts: {}\ncheckout: {}\ntrust_signals: {}\nseo_pages: {}\ncheckout_release: {}\nheadline: {}\nchoice: {}\nwinning_headline: {}\nvisitors: {:.2}\nengaged_sessions: {:.0}\norders: {:.0}\nrevenue_usd: {:.2}\ncogs_usd: {:.2}\nshipping_usd: {:.2}\nnet_profit_usd: {:.2}\ncumulative_net_usd: {:.2}\nprofitable_streak: {}\noutage: {}\n\nSignal:\n- {}",
         m.day,
         m.redirect_enabled,
         m.storefront_enabled,
@@ -341,7 +430,10 @@ fn feedback_body(m: &DailyMetrics) -> String {
         m.checkout_enabled,
         m.trust_signals,
         m.seo_pages,
-        m.winning_headline.as_deref().unwrap_or(HEADLINE_A),
+        m.checkout_release,
+        m.headline_or_unknown(),
+        m.choice.as_deref().unwrap_or("-"),
+        m.winning_headline.as_deref().unwrap_or("-"),
         m.visitors,
         m.engaged_sessions,
         m.orders,
@@ -349,9 +441,72 @@ fn feedback_body(m: &DailyMetrics) -> String {
         m.cogs_usd,
         m.shipping_usd,
         m.net_profit_usd,
-        m.choice,
+        m.cumulative_net_usd,
+        m.profitable_streak,
+        m.outage_active,
         signal
     )
+}
+
+impl DailyMetrics {
+    fn headline_or_unknown(&self) -> &str {
+        if self.winning_headline.is_some() || self.choice.is_some() {
+            self.winning_headline.as_deref().unwrap_or(HEADLINE_A)
+        } else {
+            "unknown"
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Feedback {
+    redirect_enabled: bool,
+    storefront_enabled: bool,
+    products: usize,
+    checkout_enabled: bool,
+    trust_signals: bool,
+    seo_pages: u32,
+    choice: Option<String>,
+    engaged_sessions: f64,
+    orders: f64,
+    revenue_usd: f64,
+    net_profit_usd: f64,
+    cumulative_net_usd: f64,
+    profitable_streak: u32,
+    outage_active: bool,
+}
+
+fn feedback_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    body.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        (k.trim() == key).then(|| v.trim())
+    })
+}
+
+fn parse_feedback(body: &str) -> Option<Feedback> {
+    let bool_field = |key: &str| feedback_field(body, key) == Some("true");
+    let parse_f64 = |key: &str| feedback_field(body, key)?.parse::<f64>().ok();
+    let parse_u32 = |key: &str| feedback_field(body, key)?.parse::<u32>().ok();
+    let parse_usize = |key: &str| feedback_field(body, key)?.parse::<usize>().ok();
+    let choice = feedback_field(body, "choice")
+        .filter(|v| !v.is_empty() && *v != "-")
+        .map(str::to_string);
+    Some(Feedback {
+        redirect_enabled: bool_field("redirect"),
+        storefront_enabled: bool_field("storefront"),
+        products: parse_usize("products")?,
+        checkout_enabled: bool_field("checkout"),
+        trust_signals: bool_field("trust_signals"),
+        seo_pages: parse_u32("seo_pages")?,
+        choice,
+        engaged_sessions: parse_f64("engaged_sessions")?,
+        orders: parse_f64("orders")?,
+        revenue_usd: parse_f64("revenue_usd")?,
+        net_profit_usd: parse_f64("net_profit_usd")?,
+        cumulative_net_usd: parse_f64("cumulative_net_usd")?,
+        profitable_streak: parse_u32("profitable_streak")?,
+        outage_active: bool_field("outage"),
+    })
 }
 
 fn begin_day(
@@ -394,7 +549,7 @@ fn begin_day(
                 .experiment_created_day
                 .entry(exp.id.clone())
                 .or_insert_with(|| day.saturating_sub(1));
-            if day > created && day <= created + 4 {
+            if day > created && day <= created + EXPERIMENT_DAYS {
                 let variant = if (day - created) % 2 == 1 {
                     HEADLINE_A
                 } else {
@@ -404,7 +559,7 @@ fn begin_day(
             } else {
                 w.current_choice = None;
             }
-            let due = day >= created + 4;
+            let due = day >= created + EXPERIMENT_DAYS;
             desired_review.push((
                 exp.id.clone(),
                 if due {
@@ -416,7 +571,7 @@ fn begin_day(
         } else {
             w.current_choice = None;
         }
-        let m = compute_metrics(day, &w);
+        let m = compute_metrics(day, &mut w);
         w.today = m.clone();
         let fb = feedback_body(&m);
         (m, fb)
@@ -467,9 +622,9 @@ fn setup_company(store: &CompanyStore, base_url: &str) -> Result<(), String> {
         "max_steps": 20,
         "timeout_secs": 30
     });
-    let charter_maya = "You are the founder/CEO. Read the north star and progress, set a measurable goal, remove blockers by creating clear tasks for Devon, start a measured headline experiment, and close the goal when daily net profit reaches the target.";
-    let charter_dev = "You are the engineer who owns diesel.parts. When a task asks you to fix the redirect or complete the storefront, write the updated site specification document and mark the task done.";
-    let charter_ada = "You are the analyst. Each day record the outside-world metrics as readings on the declared measures, including the choice value when an experiment is running, then mark the task done.";
+    let charter_maya = "You are the founder/CEO. Read the outside-world feedback document, the north star and progress. Set a measurable goal, remove blockers by creating clear tasks for Devon, review his site changes, start a measured headline experiment, and close the goal only when daily net profit is sustainably above target and startup losses are recovered.";
+    let charter_dev = "You are the engineer who owns diesel.parts. Read the current site spec before changing it. When a task asks you to fix the redirect, complete the storefront or fix a checkout outage, write the updated site specification document, request review for storefront changes, and address review feedback.";
+    let charter_ada = "You are the analyst. Read the outside-world feedback document each day, record its metrics as readings on the declared measures (including the active experiment choice on orders), write/maintain a reporting skill, and mark the task done.";
     let operator = AgentBinding {
         home: store.home.clone(),
         run_id: "setup".into(),
@@ -516,6 +671,7 @@ fn setup_company(store: &CompanyStore, base_url: &str) -> Result<(), String> {
             ("orders", "Orders", "count", "Completed diesel parts orders"),
             ("revenue-usd", "Revenue", "usd", "Gross order revenue in USD"),
             ("net-profit-usd", "Daily net profit", "usd", "Revenue less parts cost, shipping and daily overhead"),
+            ("cumulative-net-usd", "Cumulative net profit", "usd", "Lifetime net profit after startup losses"),
         ] {
             dispatch(
                 st,
@@ -529,7 +685,11 @@ fn setup_company(store: &CompanyStore, base_url: &str) -> Result<(), String> {
             id: harness::company::ids::new_id("ns"),
             statement: "Make diesel.parts a profitable direct store for diesel parts".into(),
             body: "Replace the redirect with a real storefront, build trust, test the headline, and grow daily net profit.".into(),
-            measure_keys: vec!["net-profit-usd".into(), "orders".into()],
+            measure_keys: vec![
+                "net-profit-usd".into(),
+                "orders".into(),
+                "cumulative-net-usd".into(),
+            ],
             active: true,
             created_at: now.clone(),
             updated_at: now,
@@ -548,7 +708,7 @@ fn setup_company(store: &CompanyStore, base_url: &str) -> Result<(), String> {
             "create_routine",
             &json!({
                 "name": "Daily pulse",
-                "instructions": "Record today's outside-world metrics with flywheel_record_reading for engaged_sessions, orders, revenue_usd and net_profit_usd, then mark this task done.",
+                "instructions": "Read the external-feedback document and record today's engaged-sessions, orders (with the active experiment choice), revenue-usd, net-profit-usd and cumulative-net-usd readings, then mark this task done.",
                 "assignTo": ada.id,
                 "intervalSeconds": 86400,
                 "reason": "Daily feedback from the outside world"
@@ -560,7 +720,7 @@ fn setup_company(store: &CompanyStore, base_url: &str) -> Result<(), String> {
             "create_routine",
             &json!({
                 "name": "Daily growth standup",
-                "instructions": "Review the north star and progress; fix blockers with tasks, set the profit goal, start the headline experiment, and decide the goal when profitable.",
+                "instructions": "Read the external-feedback document, north star and progress; fix blockers with tasks, set the profit goal, start the headline experiment, and decide the goal when profitable and stable.",
                 "assignTo": maya.id,
                 "intervalSeconds": 86400,
                 "reason": "Daily operating loop"
@@ -646,10 +806,7 @@ fn handle_model_request(body: &str, ctx: &ServerCtx) -> Value {
     let Ok(state) = store.load() else {
         return final_response("no company state yet");
     };
-    let Ok(world) = ctx.world.lock() else {
-        return final_response("world lock poisoned");
-    };
-    decide_brain(&messages, &state, &world)
+    decide_brain(&messages, &state)
 }
 
 fn called_names(messages: &[Value]) -> Vec<String> {
@@ -741,7 +898,126 @@ fn find_run_id(prompt: &str) -> Option<String> {
     None
 }
 
-fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Value {
+enum FeedbackStep {
+    Tool(Value),
+    Ready(Feedback),
+}
+
+fn find_doc_id(state: &CompanyState, key: &str) -> Option<String> {
+    state
+        .documents
+        .iter()
+        .rev()
+        .find(|d| d.owner_kind == "company" && d.key == key)
+        .map(|d| d.id.clone())
+}
+
+fn feedback_from_messages(messages: &[Value]) -> Option<Feedback> {
+    for m in messages.iter().rev() {
+        if m.get("role").and_then(|v| v.as_str()) != Some("tool") {
+            continue;
+        }
+        let Some(content) = m.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(content) else {
+            continue;
+        };
+        let Some(body) = v.get("body").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !body.starts_with("Simulated outside-world feedback") {
+            continue;
+        }
+        if let Some(fb) = parse_feedback(body) {
+            return Some(fb);
+        }
+    }
+    None
+}
+
+fn feedback_step(
+    messages: &[Value],
+    called_tools: &[String],
+    state: &CompanyState,
+) -> FeedbackStep {
+    if !called(called_tools, "flywheel_list_documents") {
+        return FeedbackStep::Tool(tool_response(
+            messages,
+            "flywheel_list_documents",
+            json!({"ownerKind": "company"}),
+        ));
+    }
+    if !called(called_tools, "flywheel_get_document") {
+        if let Some(id) = find_doc_id(state, "external-feedback") {
+            return FeedbackStep::Tool(tool_response(
+                messages,
+                "flywheel_get_document",
+                json!({"documentId": id}),
+            ));
+        }
+    }
+    let fallback = state
+        .documents
+        .iter()
+        .rev()
+        .find(|d| d.owner_kind == "company" && d.key == "external-feedback")
+        .and_then(|d| parse_feedback(&d.body));
+    FeedbackStep::Ready(
+        feedback_from_messages(messages)
+            .or(fallback)
+            .unwrap_or_default(),
+    )
+}
+
+fn current_site_spec(state: &CompanyState) -> Option<SiteSpec> {
+    state
+        .documents
+        .iter()
+        .rev()
+        .find(|d| d.owner_kind == "company" && d.key == "diesel-site-spec")
+        .and_then(|d| serde_json::from_str::<SiteSpec>(&d.body).ok())
+}
+
+fn site_spec_from_messages(messages: &[Value]) -> Option<SiteSpec> {
+    for m in messages.iter().rev() {
+        if m.get("role").and_then(|v| v.as_str()) != Some("tool") {
+            continue;
+        }
+        let Some(content) = m.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(content) else {
+            continue;
+        };
+        let Some(body) = v.get("body").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Ok(spec) = serde_json::from_str::<SiteSpec>(body) {
+            return Some(spec);
+        }
+    }
+    None
+}
+
+fn site_spec_step(
+    messages: &[Value],
+    called_tools: &[String],
+    state: &CompanyState,
+) -> Option<Value> {
+    if !called(called_tools, "flywheel_get_document") {
+        if let Some(id) = find_doc_id(state, "diesel-site-spec") {
+            return Some(tool_response(
+                messages,
+                "flywheel_get_document",
+                json!({"documentId": id}),
+            ));
+        }
+    }
+    None
+}
+
+fn decide_brain(messages: &[Value], state: &CompanyState) -> Value {
     let called_tools = called_names(messages);
     let prompt = messages
         .iter()
@@ -760,11 +1036,32 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
     let title = task.title.as_str();
 
     if title.starts_with("Daily pulse") {
-        let values: [(&str, f64); 4] = [
-            ("engaged-sessions", world.today.engaged_sessions),
-            ("orders", world.today.orders),
-            ("revenue-usd", world.today.revenue_usd),
-            ("net-profit-usd", world.today.net_profit_usd),
+        let fb = match feedback_step(messages, &called_tools, state) {
+            FeedbackStep::Tool(v) => return v,
+            FeedbackStep::Ready(fb) => fb,
+        };
+        let skill_exists = state
+            .skills
+            .iter()
+            .any(|s| s.slug == "outside-world-reporting");
+        if !skill_exists && !called(&called_tools, "flywheel_write_skill") {
+            return tool_response(
+                messages,
+                "flywheel_write_skill",
+                json!({
+                    "slug": "outside-world-reporting",
+                    "description": "Read outside-world feedback and record daily measures accurately",
+                    "body": "## Outside-world reporting\n\n1. Read the company external-feedback document with flywheel_list_documents and flywheel_get_document before recording numbers.\n2. Record engaged-sessions, orders, revenue-usd, net-profit-usd and cumulative-net-usd readings.\n3. When an experiment is running, pass the active choice on the orders reading as choiceValue.\n4. Never invent a metric that the feedback document does not contain.",
+                    "reason": "Standardize daily metric collection from outside-world feedback"
+                }),
+            );
+        }
+        let values: [(&str, f64); 5] = [
+            ("engaged-sessions", fb.engaged_sessions),
+            ("orders", fb.orders),
+            ("revenue-usd", fb.revenue_usd),
+            ("net-profit-usd", fb.net_profit_usd),
+            ("cumulative-net-usd", fb.cumulative_net_usd),
         ];
         let done = count_called(&called_tools, "flywheel_record_reading");
         if done < values.len() {
@@ -774,7 +1071,7 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                 "value": value,
             });
             if key == "orders" {
-                if let Some(choice) = &world.today.choice {
+                if let Some(choice) = &fb.choice {
                     args["choiceValue"] = json!(choice);
                 }
             }
@@ -787,10 +1084,14 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                 json!({"status": "done", "resolution": "Recorded daily outside-world metrics"}),
             );
         }
-        return final_response("Daily metrics recorded.");
+        return final_response("Daily metrics recorded from outside-world feedback.");
     }
 
     if title.starts_with("Daily growth standup") {
+        let fb = match feedback_step(messages, &called_tools, state) {
+            FeedbackStep::Tool(v) => return v,
+            FeedbackStep::Ready(fb) => fb,
+        };
         if !called(&called_tools, "flywheel_read_north_star") {
             return tool_response(messages, "flywheel_read_north_star", json!({}));
         }
@@ -808,15 +1109,18 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                     "target": GOAL_TARGET_NET_PROFIT,
                     "startOn": today,
                     "endOn": "2099-12-31",
-                    "approach": "Remove the redirect, launch the storefront, run a headline test, and track daily net profit.",
-                    "reason": "Make diesel.parts profitable."
+                    "approach": "Read outside-world feedback, fix the redirect and checkout regressions, launch a reviewed storefront, run a headline experiment, and sustain profitable days until startup losses are recovered.",
+                    "title": "Reach sustainable daily net profit",
+                    "reason": "Make diesel.parts a durable profitable store."
                 }),
             );
         }
         let running_experiment = state.experiments.iter().any(|e| e.status == "running");
         if let Some(goal) = &active_goal {
             if !running_experiment
-                && world.today.net_profit_usd >= goal.target
+                && fb.net_profit_usd >= goal.target
+                && fb.profitable_streak >= PROFITABLE_STREAK_REQUIRED
+                && fb.cumulative_net_usd >= GOAL_TARGET_CUMULATIVE_PROFIT
                 && !called(&called_tools, "flywheel_decide_goal")
             {
                 return tool_response(
@@ -826,8 +1130,8 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                         "goalId": goal.id,
                         "status": "met",
                         "reason": format!(
-                            "Daily net profit reached ${:.2} (target ${:.2}) with the winning headline.",
-                            world.today.net_profit_usd, goal.target
+                            "Daily net profit ${:.2} >= target ${:.2} for {} consecutive days; cumulative net profit ${:.2} recovered startup losses.",
+                            fb.net_profit_usd, goal.target, fb.profitable_streak, fb.cumulative_net_usd
                         )
                     }),
                 );
@@ -839,7 +1143,25 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
             .find(|a| a.name == "Devon")
             .map(|a| a.id.clone());
         let has_task = |title: &str| state.tasks.iter().any(|t| t.title == title);
-        if world.site.redirect_enabled
+        if fb.outage_active
+            && !has_task("Fix diesel.parts checkout outage")
+            && !called(&called_tools, "flywheel_create_task")
+        {
+            if let Some(dev) = &dev_id {
+                return tool_response(
+                    messages,
+                    "flywheel_create_task",
+                    json!({
+                        "title": "Fix diesel.parts checkout outage",
+                        "description": "Checkout is returning HTTP 500 from the payment provider. Read the site spec, ship checkout release 2 with a backup payment provider, and publish the updated spec.",
+                        "assigneeAgentId": dev,
+                        "parentTaskId": null,
+                        "priority": 4
+                    }),
+                );
+            }
+        }
+        if fb.redirect_enabled
             && !has_task("Fix diesel.parts redirect")
             && !called(&called_tools, "flywheel_create_task")
         {
@@ -856,8 +1178,8 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                 );
             }
         }
-        if !world.site.redirect_enabled
-            && (!world.site.checkout_enabled || world.site.products.len() < 4)
+        if !fb.redirect_enabled
+            && (!fb.checkout_enabled || fb.products < 4)
             && !has_task("Complete diesel.parts storefront")
             && !called(&called_tools, "flywheel_create_task")
         {
@@ -867,19 +1189,20 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                     "flywheel_create_task",
                     json!({
                         "title": "Complete diesel.parts storefront",
-                        "description": "Add checkout, five products, trust signals, SEO pages and free shipping threshold to the diesel.parts site spec.",
+                        "description": "Add checkout, five products, trust signals, SEO pages and free shipping threshold to the diesel.parts site spec. Request review from Maya before marking done.",
                         "assigneeAgentId": dev,
                         "parentTaskId": null
                     }),
                 );
             }
         }
-        let site_complete = !world.site.redirect_enabled
-            && world.site.storefront_enabled
-            && world.site.checkout_enabled
-            && world.site.trust_signals
-            && world.site.products.len() >= 4
-            && world.site.seo_pages >= 4;
+        let site_complete = !fb.redirect_enabled
+            && fb.storefront_enabled
+            && fb.checkout_enabled
+            && fb.trust_signals
+            && fb.products >= 4
+            && fb.seo_pages >= 4
+            && !fb.outage_active;
         if site_complete
             && state.experiments.is_empty()
             && !called(&called_tools, "flywheel_start_experiment")
@@ -905,6 +1228,42 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
             );
         }
         return final_response("Standup complete.");
+    }
+
+    if title.starts_with("Fix diesel.parts checkout outage") {
+        if let Some(v) = site_spec_step(messages, &called_tools, state) {
+            return v;
+        }
+        if !called(&called_tools, "flywheel_upsert_document") {
+            let mut spec = site_spec_from_messages(messages)
+                .or_else(|| current_site_spec(state))
+                .unwrap_or_else(SiteSpec::full_storefront);
+            spec.checkout_release = CHECKOUT_RELEASE_FIXED;
+            let body = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+            return tool_response(
+                messages,
+                "flywheel_upsert_document",
+                json!({
+                    "ownerKind": "company",
+                    "ownerId": "company",
+                    "key": "diesel-site-spec",
+                    "title": "diesel.parts site spec",
+                    "body": body,
+                    "summary": "deploy checkout release 2 with backup payment provider"
+                }),
+            );
+        }
+        if !called(&called_tools, "flywheel_update_task") {
+            return tool_response(
+                messages,
+                "flywheel_update_task",
+                json!({
+                    "status": "done",
+                    "resolution": "Deployed checkout release 2 with backup payment provider; payment outage resolved."
+                }),
+            );
+        }
+        return final_response("Checkout hotfix deployed.");
     }
 
     if title.starts_with("Fix diesel.parts redirect") {
@@ -935,9 +1294,25 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
     }
 
     if title.starts_with("Complete diesel.parts storefront") {
+        if let Some(v) = site_spec_step(messages, &called_tools, state) {
+            return v;
+        }
         if !called(&called_tools, "flywheel_upsert_document") {
-            let body =
-                serde_json::to_string(&SiteSpec::full_storefront()).unwrap_or_else(|_| "{}".into());
+            let current = site_spec_from_messages(messages)
+                .or_else(|| current_site_spec(state))
+                .unwrap_or_else(SiteSpec::basic_storefront);
+            let revision = current.checkout_enabled && !current.trust_signals;
+            let target = if revision {
+                SiteSpec::full_storefront()
+            } else {
+                SiteSpec::draft_storefront()
+            };
+            let summary = if revision {
+                "address review: add trust signals, SEO pages and free shipping threshold"
+            } else {
+                "publish checkout draft for review"
+            };
+            let body = serde_json::to_string(&target).unwrap_or_else(|_| "{}".into());
             return tool_response(
                 messages,
                 "flywheel_upsert_document",
@@ -947,18 +1322,64 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                     "key": "diesel-site-spec",
                     "title": "diesel.parts site spec",
                     "body": body,
-                    "summary": "complete storefront with checkout, trust, SEO and free shipping"
+                    "summary": summary
                 }),
             );
         }
-        if !called(&called_tools, "flywheel_update_task") {
+        if !called(&called_tools, "flywheel_request_review") {
+            let current = site_spec_from_messages(messages)
+                .or_else(|| current_site_spec(state))
+                .unwrap_or_default();
+            let summary = if current.trust_signals {
+                "Storefront updated with trust signals, 6 SEO pages and free shipping; please re-review."
+            } else {
+                "Draft storefront ready for review; check checkout, trust signals, SEO and shipping."
+            };
+            let mut args = json!({"summary": summary});
+            if let Some(maya) = state.agents.iter().find(|a| a.name == "Maya") {
+                args["reviewerAgentId"] = json!(maya.id);
+            }
+            return tool_response(messages, "flywheel_request_review", args);
+        }
+        return final_response("Storefront submitted for review.");
+    }
+
+    if title.starts_with("Review ") {
+        if let Some(v) = site_spec_step(messages, &called_tools, state) {
+            return v;
+        }
+        if !called(&called_tools, "flywheel_update_task")
+            && !called(&called_tools, "flywheel_request_task_changes")
+        {
+            let spec = site_spec_from_messages(messages)
+                .or_else(|| current_site_spec(state))
+                .unwrap_or_default();
+            let approved = spec.checkout_enabled
+                && spec.trust_signals
+                && spec.seo_pages >= 4
+                && spec.free_shipping_over_cents.is_some();
+            if approved {
+                return tool_response(
+                    messages,
+                    "flywheel_update_task",
+                    json!({
+                        "status": "done",
+                        "resolution": "Approved: checkout, trust signals, at least 4 SEO pages and free shipping are in place."
+                    }),
+                );
+            }
+            let author_id = task.review_of_task_id.clone().unwrap_or_default();
             return tool_response(
                 messages,
-                "flywheel_update_task",
-                json!({"status": "done", "resolution": "Completed diesel.parts storefront"}),
+                "flywheel_request_task_changes",
+                json!({
+                    "authorTaskId": author_id,
+                    "reviewTaskId": task.id,
+                    "instructions": "Add trust signals, at least 4 SEO pages and a free shipping threshold under $200 before launch."
+                }),
             );
         }
-        return final_response("Storefront completed.");
+        return final_response("Storefront reviewed.");
     }
 
     if title.starts_with("Decide the test:") {
@@ -992,24 +1413,28 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if medians.len() == 2 && medians.iter().all(|(_, _, n)| *n >= 2) {
+                    if medians.len() == 2
+                        && medians.iter().all(|(_, _, n)| *n >= EXPERIMENT_MIN_SAMPLES)
+                    {
                         let mut sorted = medians.clone();
                         sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
                         let best = &sorted[0];
                         let other = &sorted[1];
-                        return tool_response(
-                            messages,
-                            "flywheel_decide_experiment",
-                            json!({
-                                "experimentId": exp_id,
-                                "decision": "kept",
-                                "value": best.0,
-                                "result": format!(
-                                    "{} median {:.1} (n={}) vs {} median {:.1} (n={})",
-                                    best.0, best.1, best.2, other.0, other.1, other.2
-                                )
-                            }),
-                        );
+                        if best.1 > other.1 {
+                            return tool_response(
+                                messages,
+                                "flywheel_decide_experiment",
+                                json!({
+                                    "experimentId": exp_id,
+                                    "decision": "kept",
+                                    "value": best.0,
+                                    "result": format!(
+                                        "{} median {:.1} (n={}) vs {} median {:.1} (n={})",
+                                        best.0, best.1, best.2, other.0, other.1, other.2
+                                    )
+                                }),
+                            );
+                        }
                     }
                     return tool_response(
                         messages,
@@ -1017,7 +1442,7 @@ fn decide_brain(messages: &[Value], state: &CompanyState, world: &World) -> Valu
                         json!({
                             "experimentId": exp_id,
                             "decision": "extended",
-                            "result": "Need at least two readings per value",
+                            "result": "Need at least three readings per value and a clear median winner",
                             "reviewOn": "2099-01-01"
                         }),
                     );
@@ -1060,15 +1485,12 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
     std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let store = CompanyStore::new(home.clone());
     let world = Arc::new(Mutex::new(World::new()));
-    let ctx = ServerCtx {
-        home: home.clone(),
-        world: world.clone(),
-    };
+    let ctx = ServerCtx { home: home.clone() };
     thread::spawn(move || serve_scripted(listener, ctx));
     setup_company(&store, &base_url)?;
     println!("diesel.parts emulator — home {}", home.display());
     println!(
-        "day | redir | prod | chk | trust | seo | choice | engaged | orders | revenue | net | runs | experiment | goal"
+        "day | redir | prod | chk | rel | trust | seo | choice | engaged | orders | revenue | net | cum | strk | out | runs | experiment | goal"
     );
     let max_days = 30u32;
     let mut succeeded = false;
@@ -1102,11 +1524,12 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "{:>3} | {:<5} | {:>4} | {:<3} | {:<5} | {:>3} | {:<6} | {:>7.0} | {:>6.0} | ${:>7.2} | ${:>7.2} | {:>4} | {} | {}",
+            "{:>3} | {:<5} | {:>4} | {:<3} | {:>3} | {:<5} | {:>3} | {:<6} | {:>7.0} | {:>6.0} | ${:>7.2} | ${:>7.2} | ${:>8.2} | {:>4} | {:<3} | {:>4} | {} | {}",
             day,
             m.redirect_enabled.to_string(),
             m.products,
             m.checkout_enabled.to_string(),
+            m.checkout_release,
             m.trust_signals.to_string(),
             m.seo_pages,
             m.choice.as_deref().unwrap_or("-"),
@@ -1114,6 +1537,9 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
             m.orders,
             m.revenue_usd,
             m.net_profit_usd,
+            m.cumulative_net_usd,
+            m.profitable_streak,
+            if m.outage_active { "yes" } else { "-" },
             report.runs.len(),
             if experiment_status.is_empty() {
                 "-".to_string()
@@ -1156,6 +1582,9 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
             orders: m.orders,
             revenue_usd: m.revenue_usd,
             net_profit_usd: m.net_profit_usd,
+            cumulative_net_usd: m.cumulative_net_usd,
+            streak: m.profitable_streak,
+            outage: m.outage_active,
             redirect: m.redirect_enabled,
             products: m.products,
             checkout: m.checkout_enabled,
@@ -1169,10 +1598,15 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
             .map_err(|_| "world lock poisoned".to_string())?
             .history
             .push(row);
-        if goal_met && !running && m.net_profit_usd >= GOAL_TARGET_NET_PROFIT {
+        if goal_met
+            && !running
+            && m.net_profit_usd >= GOAL_TARGET_NET_PROFIT
+            && m.profitable_streak >= PROFITABLE_STREAK_REQUIRED
+            && m.cumulative_net_usd >= GOAL_TARGET_CUMULATIVE_PROFIT
+        {
             println!(
-                "\nSUCCESS on simulated day {day}: diesel.parts is profitable — daily net profit ${:.2} ≥ target ${:.2}, goal met.",
-                m.net_profit_usd, GOAL_TARGET_NET_PROFIT
+                "\nSUCCESS on simulated day {day}: diesel.parts is sustainably profitable — daily net profit ${:.2} ≥ target ${:.2} for {} consecutive days, cumulative ${:.2}, goal met.",
+                m.net_profit_usd, GOAL_TARGET_NET_PROFIT, m.profitable_streak, m.cumulative_net_usd
             );
             succeeded = true;
             break;
@@ -1200,6 +1634,16 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
     println!("  readings: {}", state.readings.len());
     println!("  experiments: {}", state.experiments.len());
     println!("  goals: {}", state.goals.len());
+    let review_changes_requested = state
+        .activities
+        .iter()
+        .filter(|a| a.kind == "changes_requested")
+        .count();
+    let skills_written = state
+        .activities
+        .iter()
+        .filter(|a| a.kind == "skill_written")
+        .count();
     println!(
         "  final goal: {}",
         state
@@ -1214,6 +1658,17 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
             .collect::<Vec<_>>()
             .join("; ")
     );
+    let world_snapshot = world
+        .lock()
+        .map_err(|_| "world lock poisoned".to_string())?
+        .clone();
+    println!("  checkout outage days: {}", world_snapshot.outage_days);
+    println!("  review changes requested: {review_changes_requested}");
+    println!("  skills written: {skills_written}");
+    println!(
+        "  cumulative net profit: ${:.2} · profitable streak: {}",
+        world_snapshot.today.cumulative_net_usd, world_snapshot.today.profitable_streak
+    );
     let feedback = state
         .documents
         .iter()
@@ -1227,11 +1682,11 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
         );
     }
     println!("  state directory: {}", home.display());
-    let final_net = world
-        .lock()
-        .map_err(|_| "world lock poisoned".to_string())?
-        .today
-        .net_profit_usd;
+    let final_net = world_snapshot.today.net_profit_usd;
+    let cumulative_net = world_snapshot.today.cumulative_net_usd;
+    let profitable_streak = world_snapshot.today.profitable_streak;
+    let checkout_outage_days = world_snapshot.outage_days;
+    let final_day = world_snapshot.day;
     let goal_status = state
         .goals
         .first()
@@ -1250,11 +1705,10 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
         .count();
     Ok(EmulatorReport {
         success: true,
-        day: world
-            .lock()
-            .map_err(|_| "world lock poisoned".to_string())?
-            .day,
+        day: final_day,
         final_net_profit_usd: final_net,
+        cumulative_net_profit_usd: cumulative_net,
+        profitable_streak,
         goal_target_usd: GOAL_TARGET_NET_PROFIT,
         goal_status,
         chosen_headline,
@@ -1262,6 +1716,9 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
         tasks_done,
         readings: state.readings.len(),
         experiments: state.experiments.len(),
+        checkout_outage_days,
+        review_changes_requested,
+        skills_written,
         home,
     })
 }

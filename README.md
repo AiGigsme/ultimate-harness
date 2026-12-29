@@ -1425,7 +1425,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   agent harness, 55 claim-filtered `flywheel_*` tools, work products/documents/inbox/budgets,
   routines, skills, measures/north star, goals, A/B experiments, loop-closing wakes, external
   harness adapters (`claude_local`, `codex_local`, `process`, `http`), stdio MCP, read-only
-  dashboard, and the `diesel_parts_emulator` loop test app; bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
+  dashboard, and the hardened `diesel_parts_emulator` loop test app (review changes, checkout
+  outage, noisy A/B and sustained-profitability goal); bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
   rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,
   `bubblewrap`, Docker); deterministic plays and repair loops; MCP server **and** MCP client;

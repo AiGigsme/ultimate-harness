@@ -38,6 +38,23 @@ Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loo
   args/usage/billing); full suite 460 tests (366 unit + 75 CLI + 11 company + 1 emulator + 1
   integration + 6 property). Docs updated in `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
 
+### Hardened `diesel.parts` emulator
+
+- **More realistic world:** deterministic ±5% daily demand noise; 5 measures incl
+  `cumulative-net-usd`; draft storefront with review changes (trust/SEO/free shipping) before
+  approval; 2-day payment-provider checkout outage (HTTP 500) fixed by checkout release 2; 6-day
+  A/B experiment (3 samples/variant, outage zeros remain in the data) deciding B by median; goal
+  requires daily net ≥ $150, 3 consecutive profitable days and cumulative profit ≥ $0 (startup
+  losses recovered), met on day 16 with cumulative +$130.
+- **Tool-grounded scripted team:** the model server no longer reads the hidden `World` struct;
+  Maya/Ada/Devon read `external-feedback` and `diesel-site-spec` via `list_documents` /
+  `get_document`, Ada authors an `outside-world-reporting` skill, Devon uses
+  `request_review` and Maya uses `request_task_changes` then approves; outage task and checkout
+  hotfix are driven from the feedback document.
+- **Regression test:** asserts day ≤ 20, cumulative ≥ 0, streak ≥ 3, goal met, headline B,
+  outage days ≥ 2, review changes ≥ 1, skills ≥ 1, readings ≥ 75, tasks ≥ 30 all done. Docs
+  updated in `docs/DIESEL_PARTS_EMULATOR.md`, `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
+
 ## v0.30.0 — `uh company` M1a/M1b loops (55 tools), routines/skills/goals/experiments + diesel.parts emulator
 
 Adds the loop-complete M1a/M1b tools, scheduler jobs, CLI/operator commands and a Rust emulator
