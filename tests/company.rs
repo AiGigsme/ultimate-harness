@@ -389,7 +389,7 @@ fn company_init_hire_task_local_run_and_mcp() {
     assert_eq!(msgs.len(), 4, "mcp output: {stdout}");
     assert_eq!(msgs[0]["result"]["serverInfo"]["name"], "uh-company");
     let tools = msgs[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 39);
+    assert_eq!(tools.len(), 55);
     assert!(tools.iter().any(|t| t["name"] == "flywheel_list_tasks"));
     assert_eq!(msgs[2]["result"]["isError"], false);
     // update_task without resolution is refused as tool text, not a protocol error.
@@ -750,5 +750,74 @@ fn company_schedule_wake_waits_for_due_time_e2e() {
             .iter()
             .any(|c| c["body"].as_str().unwrap_or("").contains("Checked back"))
     );
+    let _ = requests;
+}
+
+#[test]
+fn company_routine_create_and_due_fire_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Routine Co", "--key", "RTN", "--json"]);
+    let (base_url, requests) = scripted_server(vec![
+        tool_call(
+            "rt1",
+            "flywheel_add_comment",
+            json!({"body": "routine ran"}),
+        ),
+        final_msg("Routine work finished."),
+    ]);
+    let _ = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Ada",
+        "--provider",
+        "ollama",
+        "--model",
+        "scripted-model",
+        "--base-url",
+        &base_url,
+        "--json",
+    ]);
+    let routine = env.json(&[
+        "routine",
+        "create",
+        "--name",
+        "Hourly check",
+        "--instructions",
+        "Check the queue and report.",
+        "--assign",
+        "Ada",
+        "--interval-seconds",
+        "3600",
+        "--json",
+    ]);
+    let rid = routine["id"].as_str().unwrap().to_string();
+    assert_eq!(routine["trigger_kind"], "interval");
+    assert!(routine["next_run_ms"].as_u64().unwrap() > 0);
+
+    // Make the routine due, then tick: materializes a task and runs Ada.
+    let state_path = env.company_home.join("state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    st["routines"][0]["next_run_ms"] = json!(0);
+    fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    let tick = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    assert_eq!(tick["runs"][0]["status"], "completed");
+    let tasks = env.json(&["task", "list", "--json"]);
+    assert_eq!(tasks["items"].as_array().unwrap().len(), 1);
+    let task = &tasks["items"][0];
+    assert_eq!(task["routine_id"], rid);
+    assert!(task["title"].as_str().unwrap().contains("Hourly check"));
+    let st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(st["routine_runs"][0]["outcome"], "materialised");
+    assert_eq!(st["routine_runs"][0]["task_id"], task["id"]);
+    assert_eq!(st["routines"][0]["last_task_id"], task["id"]);
+    assert!(st["routines"][0]["next_run_ms"].as_u64().unwrap() > 0);
+    // Immediate next tick does not fire again (not due).
+    let tick2 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick2["processed_wakes"], 0, "tick2: {tick2}");
+    let tasks = env.json(&["task", "list", "--json"]);
+    assert_eq!(tasks["items"].as_array().unwrap().len(), 1);
     let _ = requests;
 }

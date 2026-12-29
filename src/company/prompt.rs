@@ -215,6 +215,76 @@ pub fn build_run_prompt(
         out.push(String::new());
     }
 
+    // North star, goals and running experiments.
+    if let Some(ns) = state.active_north_star() {
+        out.push("## North star".to_string());
+        out.push(ns.statement.clone());
+        if !ns.body.trim().is_empty() {
+            out.push(ns.body.clone());
+        }
+        for key in &ns.measure_keys {
+            let latest = state
+                .readings
+                .iter()
+                .filter(|r| r.measure_key == *key)
+                .max_by_key(|r| r.read_at_ms);
+            let label = state
+                .measure(key)
+                .map(|m| format!("{} ({})", m.name, m.unit))
+                .unwrap_or_else(|| key.clone());
+            match latest {
+                Some(r) => out.push(format!(
+                    "- {key} — {label}: current {} (read {})",
+                    r.value, r.read_at
+                )),
+                None => out.push(format!("- {key} — {label}: no readings yet")),
+            }
+        }
+        out.push(String::new());
+    }
+    let active_goals: Vec<&crate::company::model::Goal> = state
+        .goals
+        .iter()
+        .filter(|g| g.status == "active")
+        .collect();
+    if !active_goals.is_empty() {
+        out.push("## Active goals".to_string());
+        for g in active_goals {
+            let latest = state
+                .readings
+                .iter()
+                .filter(|r| r.measure_key == g.measure_key)
+                .max_by_key(|r| r.read_at_ms)
+                .map(|r| format!(", latest reading {}", r.value))
+                .unwrap_or_default();
+            out.push(format!(
+                "- {} ({}) target {} by {} [status {}{}]",
+                g.title, g.measure_key, g.target, g.end_on, g.status, latest
+            ));
+        }
+        out.push(String::new());
+    }
+    let running_exps: Vec<&crate::company::model::Experiment> = state
+        .experiments
+        .iter()
+        .filter(|e| e.status == "running")
+        .collect();
+    if !running_exps.is_empty() {
+        out.push("## Running experiments".to_string());
+        for e in running_exps {
+            out.push(format!(
+                "- {} ({}) measure {} values {} vs {} review on {}",
+                e.question,
+                e.id,
+                e.measure_key,
+                e.values.first().map(String::as_str).unwrap_or(""),
+                e.values.get(1).map(String::as_str).unwrap_or(""),
+                e.review_on
+            ));
+        }
+        out.push(String::new());
+    }
+
     // Skills.
     if !state.skills.is_empty() {
         out.push("## Skills".to_string());

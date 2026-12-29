@@ -245,6 +245,62 @@ fn enqueue_due_timers(state: &mut CompanyState, now_ms: u64) {
     }
 }
 
+fn enqueue_due_experiment_reviews(state: &mut CompanyState, now_ms: u64) -> Result<usize, String> {
+    let today = utc_now_iso();
+    let today = today.get(..10).unwrap_or(&today).to_string();
+    let due: Vec<crate::company::model::Experiment> = state
+        .experiments
+        .iter()
+        .filter(|e| e.status == "running" && e.review_on.as_str() <= today.as_str())
+        .filter(|e| match &e.review_task_id {
+            None => true,
+            Some(tid) => state.task(tid).is_none_or(|t| !t.status.is_open()),
+        })
+        .cloned()
+        .collect();
+    let count = due.len();
+    for exp in due {
+        let owner_exists = state.agent(&exp.owner_agent_id).is_some();
+        let assignee =
+            owner_exists.then(|| crate::company::model::Actor::agent(&exp.owner_agent_id));
+        let actor = if owner_exists {
+            crate::company::model::Actor::agent(&exp.owner_agent_id)
+        } else {
+            crate::company::model::Actor::user("system")
+        };
+        let title = format!("Decide the test: {}", exp.question);
+        let v0 = exp.values.first().map(String::as_str).unwrap_or("");
+        let v1 = exp.values.get(1).map(String::as_str).unwrap_or("");
+        let desc = format!(
+            "Experiment {}\nMeasure: {}\nChoice field: {} — values: {} vs {}\nExpected: {}\nReview day: {}\nCheck the readings with flywheel_list_experiments, then call flywheel_decide_experiment with kept (and the winning value), dropped, or extended (with a new reviewOn).",
+            exp.id, exp.measure_key, exp.choice_field, v0, v1, exp.expected, exp.review_on
+        );
+        let (task, _wake) = crate::company::tools::create_task_as(
+            state,
+            actor,
+            None,
+            &title,
+            &desc,
+            assignee,
+            None,
+            1,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        )?;
+        if let Some(t) = state.task_mut(&task.id) {
+            t.updated_at = utc_now_iso();
+            t.updated_ms = now_ms;
+        }
+        if let Some(e) = state.experiments.iter_mut().find(|e| e.id == exp.id) {
+            e.review_task_id = Some(task.id.clone());
+            e.updated_at = utc_now_iso();
+        }
+    }
+    Ok(count)
+}
+
 /// Run one scheduler tick: promote scheduled work, fire due timers, claim and
 /// run due pending wakes (optionally filtered to one agent/task).
 pub fn tick_once(store: &CompanyStore, filter: Option<TickFilter>) -> Result<TickReport, String> {
@@ -252,6 +308,8 @@ pub fn tick_once(store: &CompanyStore, filter: Option<TickFilter>) -> Result<Tic
     store.with_state(|st| {
         promote_scheduled_tasks(st, now_ms);
         enqueue_due_timers(st, now_ms);
+        crate::company::routine::enqueue_due_routines(st, now_ms)?;
+        enqueue_due_experiment_reviews(st, now_ms)?;
         Ok(())
     })?;
     let state = store.load()?;
@@ -733,6 +791,18 @@ fn finalize_run(
                             | "reply_sent"
                             | "unblocked"
                             | "dependency_cleared"
+                            | "skill_written"
+                            | "skill_edited"
+                            | "routine_created"
+                            | "routine_updated"
+                            | "routine_deleted"
+                            | "measure_declared"
+                            | "reading_recorded"
+                            | "goal_set"
+                            | "goal_changed"
+                            | "goal_decided"
+                            | "experiment_started"
+                            | "experiment_decided"
                     )
             })
             .count();
@@ -871,4 +941,61 @@ pub fn run_events_tail(store: &CompanyStore, run_id: &str, max: usize) -> Vec<Va
         events.drain(0..events.len() - max);
     }
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::company::model::{Agent, Experiment};
+
+    #[test]
+    fn experiment_review_job_creates_one_task_and_respects_open_review() {
+        let mut st = CompanyState::default();
+        st.agents.push(Agent {
+            id: "agt_1".into(),
+            name: "Ada".into(),
+            ..Default::default()
+        });
+        let today = crate::util::today_utc();
+        st.experiments.push(Experiment {
+            id: "exp_1".into(),
+            question: "A or B?".into(),
+            choice_field: "subject".into(),
+            values: vec!["A".into(), "B".into()],
+            measure_key: "conversion".into(),
+            expected: "B".into(),
+            review_on: today.clone(),
+            started_at: utc_now_iso(),
+            started_ms: 1,
+            owner_agent_id: "agt_1".into(),
+            status: "running".into(),
+            ..Default::default()
+        });
+        let now = crate::company::ids::now_ms();
+        let n = enqueue_due_experiment_reviews(&mut st, now).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(st.tasks.len(), 1);
+        let tid = st.experiments[0].review_task_id.clone().unwrap();
+        assert_eq!(
+            st.experiments[0].review_task_id.as_deref(),
+            Some(tid.as_str())
+        );
+        assert!(st.tasks[0].title.starts_with("Decide the test: A or B?"));
+        assert_eq!(st.tasks[0].assignee.as_ref().unwrap().id, "agt_1");
+        assert!(
+            st.wakes
+                .iter()
+                .any(|w| w.reason == "assigned" && w.task_id.as_deref() == Some(tid.as_str()))
+        );
+        // Still open: no duplicate task.
+        let n = enqueue_due_experiment_reviews(&mut st, now).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(st.tasks.len(), 1);
+        // Future review day: no task.
+        st.experiments[0].review_on = "2999-01-01".into();
+        st.tasks[0].status = TaskStatus::Done;
+        let n = enqueue_due_experiment_reviews(&mut st, now).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(st.tasks.len(), 1);
+    }
 }

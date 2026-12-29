@@ -14,6 +14,8 @@ pub mod ids;
 pub mod mcp;
 pub mod model;
 pub mod prompt;
+pub mod routine;
+pub mod schedule;
 pub mod store;
 pub mod tools;
 pub mod wakes;

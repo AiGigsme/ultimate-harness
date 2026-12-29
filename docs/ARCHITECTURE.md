@@ -1585,7 +1585,8 @@ Surfaces and wiring:
   `executor.rs` (scheduler tick + `uh_local` runs through `AgentSession` with
   `company_tools_only=true`), `prompt.rs`, `tools.rs` (31 P0 `flywheel_*` tools, audit on writes),
   `mcp.rs` (stdio MCP with sha256 per-run key validation), `agents.rs`, `cli.rs` (CLI + read-only
-  `serve` dashboard).
+  `serve` dashboard), `schedule.rs` (five-field UTC cron next-time), `routine.rs` (due-routine task
+  materialization, skip overlap, refused paused agents, routine_runs).
 - Integration seam in `src/agent.rs`: `company: Option<AgentBinding>` adds claim-filtered company
   tools; `company_tools_only` removes workspace/shell/MCP tools for company agents.
 - **M1a loop tools (unreleased):** `schedule_wake`, `block_task`, `request_review`,
@@ -1593,11 +1594,17 @@ Surfaces and wiring:
   loop-closing wakes in `finish_closed_task` (dependency cleared, parent `children_completed`,
   review approval/changes, scheduled due wakes). Task gains blocked/review fields; inbox threads
   carry message history; `read_progress` summarizes company state.
-- Validation: 41 company unit tests + `tests/company.rs` (6 e2e tests with scripted local model
-  server, review/changes/approval loop, scheduled-wake timing, MCP stdio); full suite 438 tests
-  (350 unit + 75 CLI + 6 company + 1 integration + 6 property), release eval 29/29 scenarios / 166
-  checks, E2E 6/6 on macOS, and a live standalone Ollama `gpt-oss:20b` run completing a task via
-  `flywheel_add_comment` + `flywheel_update_task`.
+- **M1b (unreleased):** 16 tools for routines (`create_routine`, `list_routines`, `update_routine`,
+  `delete_routine`), skills (`write_skill`, `edit_skill`), measures/north star (`declare_measure`,
+  `record_reading`, `read_north_star`), goals (`set_goal`, `list_goals`, `change_goal`, `decide_goal`)
+  and experiments (`start_experiment`, `list_experiments`, `decide_experiment`). Scheduler tick
+  fires due routines (materialize assigned task + wake; skip overlap; refuse paused agents) and
+  creates `Decide the test: ...` review tasks on experiment review days.
+- Validation: 50 company unit tests + `tests/company.rs` (7 e2e tests with scripted local model
+  server, review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio); full suite
+  448 tests (359 unit + 75 CLI + 7 company + 1 integration + 6 property), release eval 29/29
+  scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone Ollama `gpt-oss:20b` run completing
+  a task via `flywheel_add_comment` + `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,
   E2E 6/6 with `sandbox-exec`, explicit sandbox/env/compaction/timeout/self-improve tests) and
   merged with M0 as merge commit `5d11575`; only `CHANGELOG.md` needed conflict resolution.

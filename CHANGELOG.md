@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — M1a loop-complete tools
+## Unreleased — M1a/M1b loop-complete, routine, skill and feedback tools
 
 Tier-1 loop tools from the Flywheel port plus the wake/transition machinery that lets agents keep
 work moving without a human initiating each run:
@@ -33,6 +33,42 @@ work moving without a human initiating each run:
 - **Tests/docs:** 41 company unit tests + 6 company end-to-end tests (new: review→changes→approval
   multi-run loop and scheduled-wake due test); full suite 438 tests (350 unit + 75 CLI + 6 company +
   1 integration + 6 property); fmt/clippy clean. `docs/COMPANY.md`, README, ARCHITECTURE updated.
+
+
+### M1b — routines, skills, measures/goals/experiments (16 more tools)
+
+- **Routines:** `create_routine` (interval seconds/minutes or five-field UTC cron, assignee, task
+  title template with `{date}`, skills/documents, reason), `list_routines`, `update_routine`,
+  `delete_routine`. Scheduler tick materializes one task per due routine (assigned + wake), records
+  `routine_runs` (`materialised`/`skipped`/`refused`), enforces `skip` overlap policy and advances
+  `next_run_ms`; paused/missing agents refuse without creating a task.
+- **Skills:** `write_skill` (SKILL.md frontmatter parsing or body+description; new skill or new
+  version), `edit_skill` (replace with unique `find` or whole body, append; increments version).
+  Unknown slides/other files refused in M1b; skills appear in prompt/list immediately.
+- **Measures & north star:** `declare_measure` (lowercase hyphen key, name, unit, higher/lower
+  direction, description/source), `record_reading` (measure key, numeric value, ISO readAt,
+  optional task/work product/choice value/sample size; infers choice value from work-product field
+  when an experiment exists), `read_north_star` (active north star, values/trend per measure, all
+  measures). Readings are append-only with sorted timestamps.
+- **Goals:** `set_goal` (measure, target, startOn/endOn validation, start value from reading on/before
+  start day or explicit), `list_goals` (current + latest reading per goal), `change_goal` (target,
+  end day, approach), `decide_goal` (met/missed/dropped with reason).
+- **Experiments:** `start_experiment` (question, choiceField, two values, measureKey, expected,
+  reviewOn), `list_experiments` (median + sample size per value from start time), `decide_experiment`
+  (`kept` with winning value, `dropped`, or `extended` with new review day; closes the review task).
+  Scheduler tick creates a `Decide the test: ...` task assigned to the experiment owner when its
+  review day arrives (once per open review task).
+- **CLI/operator:** `uh company northstar set|show`, `routine create|list|delete`,
+  `measure list|declare`, `goal list`, `experiment list`; prompt includes north star, active goals
+  and running experiments; capabilities reports `m1b`.
+- **Tests:** 50 company unit tests (new: skills versions/edit, measures/readings/north star/goals,
+  experiment medians/decisions, routines CRUD, cron next-time, routine firing/overlap/paused,
+  experiment review job) + 7 company e2e tests (new routine create + due scheduling + agent run);
+  full suite 448 tests (359 unit + 75 CLI + 7 company + 1 integration + 6 property); fmt/clippy
+  clean; release build; eval 29/29 166/166; E2E 6/6.
+- **M1b simplifications:** cron is evaluated in UTC (timezone stored only), skills keep
+  SKILL.md-only bodies, experiments group readings by `choiceValue` (or copied work-product field),
+  routines fire once per scheduler tick, no hypotheses entity yet.
 
 
 ## v0.29.0 — `uh company` add-on (M0) + v0.28.3 safety fixes

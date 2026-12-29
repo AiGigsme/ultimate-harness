@@ -7,9 +7,9 @@
 
 use crate::company::claims::holds_claims;
 use crate::company::model::{
-    Actor, ActorKind, Agent, AgentStatus, CompanyState, DocRevision, Document, InboxInteraction,
-    InboxMessage, InteractionKind, InteractionStatus, StageDef, Task, TaskStatus, WorkProduct,
-    WorkProductType, WpHistoryEvent, WpStatus,
+    Actor, ActorKind, Agent, AgentStatus, CompanyState, DocRevision, Document, Experiment, Goal,
+    InboxInteraction, InboxMessage, InteractionKind, InteractionStatus, Measure, Reading, Routine,
+    StageDef, Task, TaskStatus, WorkProduct, WorkProductType, WpHistoryEvent, WpStatus,
 };
 use crate::company::store::CompanyStore;
 use crate::tools::{ToolDefinition, ToolResult};
@@ -324,6 +324,118 @@ pub fn specs() -> Vec<ToolSpec> {
             side_effect: "read",
             claims: NO_CLAIMS,
         },
+        ToolSpec {
+            name: "create_routine",
+            title: "Create a routine",
+            description: "Create recurring work on an interval or cron schedule for an agent.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "list_routines",
+            title: "List routines",
+            description: "Every routine with its agent, schedule, enabled flag and last/next run.",
+            side_effect: "read",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "update_routine",
+            title: "Change a routine",
+            description: "Change a routine's name, instructions, schedule, assignee, skills, documents or enabled flag.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "delete_routine",
+            title: "Delete a routine",
+            description: "Delete a routine by id.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "write_skill",
+            title: "Write a skill",
+            description: "Write a new skill or a new version of one (files with SKILL.md frontmatter).",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "edit_skill",
+            title: "Change 1 part of a skill",
+            description: "Replace or append one part of a skill as a new version.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "read_north_star",
+            title: "Read the north star",
+            description: "Read the company north star, its measures and current values/trends.",
+            side_effect: "read",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "declare_measure",
+            title: "Declare a number",
+            description: "Declare a measure (key, label, unit, better direction) that readings and goals use.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "record_reading",
+            title: "Record a reading",
+            description: "Record one value of a measure, optionally tied to a task/work product and choice value.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "set_goal",
+            title: "Set a goal",
+            description: "Set a measurable goal for a measure between two days.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "list_goals",
+            title: "List the goals",
+            description: "List goals with their current measure value and latest reading.",
+            side_effect: "read",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "change_goal",
+            title: "Change a goal",
+            description: "Change a goal's target, end day or approach.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "decide_goal",
+            title: "End a goal",
+            description: "End an active goal as met, missed or dropped with a reason.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "start_experiment",
+            title: "Start a test",
+            description: "Start a two-value experiment on a choice field against one measure with a review day.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "list_experiments",
+            title: "List tests",
+            description: "List experiments with median and sample size per value from the start day.",
+            side_effect: "read",
+            claims: NO_CLAIMS,
+        },
+        ToolSpec {
+            name: "decide_experiment",
+            title: "Decide a test",
+            description: "Decide a running experiment: kept (with winning value), dropped or extended to a new review day.",
+            side_effect: "write",
+            claims: NO_CLAIMS,
+        },
     ]
 }
 
@@ -591,6 +703,171 @@ fn schema_for(short_name: &str) -> Value {
                 "campaign": s("Optional campaign"),
             }),
             &[],
+        ),
+        "create_routine" => obj(
+            json!({
+                "name": s("Routine name"),
+                "instructions": s("What one run does"),
+                "schedule": {"type": "object", "description": "{cron, timezone} or {everyMinutes} / {intervalSeconds}"},
+                "assignTo": s("Agent id or name that does the work"),
+                "agentId": s("Alias of assignTo"),
+                "businessFunctionId": s("Optional business function id"),
+                "skills": {"type": "array", "items": {"type": "string"}},
+                "documentIds": {"type": "array", "items": {"type": "string"}},
+                "taskTitle": s("Task title template ({date} substitutes today)"),
+                "reason": s("Why the routine exists"),
+                "intervalSeconds": {"type": "integer", "minimum": 1},
+                "everyMinutes": {"type": "integer", "minimum": 1},
+            }),
+            &["name", "instructions"],
+        ),
+        "list_routines" => obj(json!({}), &[]),
+        "update_routine" => obj(
+            json!({
+                "routineId": s("Routine id"),
+                "name": s("New name"),
+                "instructions": s("New instructions"),
+                "schedule": {"type": "object"},
+                "assignTo": s("New agent id or name"),
+                "agentId": s("Alias of assignTo"),
+                "skills": {"type": "array", "items": {"type": "string"}},
+                "documentIds": {"type": "array", "items": {"type": "string"}},
+                "enabled": b("Enable or disable the routine"),
+                "scheduleEnabled": b("Alias of enabled"),
+                "reason": s("Reason for the change"),
+            }),
+            &["routineId"],
+        ),
+        "delete_routine" => obj(
+            json!({"routineId": s("Routine id"), "reason": s("Optional reason")}),
+            &["routineId"],
+        ),
+        "write_skill" => obj(
+            json!({
+                "slug": s("Skill slug (lowercase words separated by hyphens)"),
+                "files": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "body": {"type": "string"}}}},
+                "body": s("Skill body (SKILL.md) when files is omitted"),
+                "description": s("Skill description when files is omitted"),
+                "reason": s("Why the skill is written"),
+            }),
+            &["slug"],
+        ),
+        "edit_skill" => obj(
+            json!({
+                "slug": s("Skill slug"),
+                "file": s("File path within the skill (default SKILL.md; only SKILL.md in M1b)"),
+                "mode": s("replace or append"),
+                "find": s("Exact text to find once when replacing"),
+                "text": s("Replacement or appended text"),
+                "reason": s("Why the change is made"),
+            }),
+            &["slug", "text"],
+        ),
+        "read_north_star" => obj(
+            json!({"businessFunctionId": s("Optional business function id")}),
+            &[],
+        ),
+        "declare_measure" => obj(
+            json!({
+                "key": s("Measure key (lowercase words separated by hyphens)"),
+                "name": s("Readable label"),
+                "unit": s("Unit, default count"),
+                "better": s("higher or lower (default higher)"),
+                "description": s("What the measure means"),
+                "meaning": {"type": ["string", "object"]},
+                "calculation": {"type": ["string", "object"]},
+                "timezone": s("Optional timezone"),
+                "source": s("agent, browser, connector or count"),
+                "businessFunctionId": s("Optional business function id"),
+                "reason": s("Why the measure is declared"),
+            }),
+            &["key", "name"],
+        ),
+        "record_reading" => obj(
+            json!({
+                "measureKey": s("Measure key"),
+                "value": {"type": "number"},
+                "readAt": s("Observation time ISO datetime (default now)"),
+                "taskId": s("Optional task the reading belongs to"),
+                "workProductId": s("Optional work product the reading is about"),
+                "choiceValue": s("Optional choice value (for experiments; inferred from work product fields when possible)"),
+                "sampleSize": {"type": "integer", "minimum": 0},
+                "note": s("Optional note"),
+            }),
+            &["measureKey", "value"],
+        ),
+        "set_goal" => obj(
+            json!({
+                "businessFunctionId": s("Optional business function id"),
+                "hypothesisId": s("Optional hypothesis id (accepted for compatibility)"),
+                "measureKey": s("Measure key"),
+                "startValue": {"type": "number"},
+                "target": {"type": "number"},
+                "startOn": s("Start day YYYY-MM-DD"),
+                "endOn": s("End day YYYY-MM-DD"),
+                "approach": s("How the team will move the measure"),
+                "reason": s("Why this goal"),
+                "title": s("Optional goal title"),
+            }),
+            &["measureKey", "target", "startOn", "endOn"],
+        ),
+        "list_goals" => obj(
+            json!({
+                "businessFunctionId": s("Optional business function id"),
+                "status": s("Optional status filter: active, met, missed, dropped"),
+            }),
+            &[],
+        ),
+        "change_goal" => obj(
+            json!({
+                "goalId": s("Goal id"),
+                "target": {"type": "number"},
+                "endOn": s("New end day YYYY-MM-DD"),
+                "approach": s("New approach"),
+                "reason": s("Reason for the change"),
+            }),
+            &["goalId"],
+        ),
+        "decide_goal" => obj(
+            json!({
+                "goalId": s("Goal id"),
+                "status": s("met, missed or dropped"),
+                "reason": s("Reason with numbers"),
+            }),
+            &["goalId", "status", "reason"],
+        ),
+        "start_experiment" => obj(
+            json!({
+                "businessFunctionId": s("Optional business function id"),
+                "hypothesisId": s("Optional hypothesis id"),
+                "question": s("What the experiment asks"),
+                "choiceField": s("Choice field name"),
+                "values": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2},
+                "measureKey": s("Measure key that decides"),
+                "expected": s("What is expected"),
+                "reviewOn": s("Review day YYYY-MM-DD"),
+            }),
+            &[
+                "question",
+                "choiceField",
+                "values",
+                "measureKey",
+                "reviewOn",
+            ],
+        ),
+        "list_experiments" => obj(
+            json!({"businessFunctionId": s("Optional business function id")}),
+            &[],
+        ),
+        "decide_experiment" => obj(
+            json!({
+                "experimentId": s("Experiment id"),
+                "decision": s("kept, dropped or extended"),
+                "result": s("What the readings showed"),
+                "value": s("Winning value when kept"),
+                "reviewOn": s("New review day when extended (YYYY-MM-DD)"),
+            }),
+            &["experimentId", "decision", "result"],
         ),
         _ => obj(json!({}), &[]),
     }
@@ -946,6 +1223,7 @@ pub fn create_task_as(
         review_of_task_id: None,
         review_summary: None,
         review_decision: None,
+        routine_id: None,
         resolution: None,
         checkout: None,
         skill: None,
@@ -2427,6 +2705,1152 @@ fn handle_read_progress(state: &CompanyState, args: &Value) -> Result<Value, Str
     }))
 }
 
+fn valid_measure_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !key.starts_with('-')
+        && !key.ends_with('-')
+}
+
+fn valid_day(day: &str) -> bool {
+    if day.len() != 10 {
+        return false;
+    }
+    let b = day.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let y: Result<u32, _> = day[0..4].parse();
+    let m: Result<u32, _> = day[5..7].parse();
+    let d: Result<u32, _> = day[8..10].parse();
+    match (y, m, d) {
+        (Ok(y), Ok(m), Ok(d)) => y >= 1970 && (1..=12).contains(&m) && (1..=31).contains(&d),
+        _ => false,
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m as i64) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + (d as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_iso_ms(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.len() < 10 {
+        return None;
+    }
+    let day = &raw[..10];
+    if !valid_day(day) {
+        return None;
+    }
+    let y: i64 = day[0..4].parse().ok()?;
+    let m: u32 = day[5..7].parse().ok()?;
+    let d: u32 = day[8..10].parse().ok()?;
+    let mut secs = days_from_civil(y, m, d) * 86_400;
+    if raw.len() >= 19 {
+        let h: i64 = raw[11..13].parse().ok()?;
+        let mi: i64 = raw[14..16].parse().ok()?;
+        let s: i64 = raw[17..19].parse().ok()?;
+        if !(0..24).contains(&h) || !(0..60).contains(&mi) || !(0..60).contains(&s) {
+            return None;
+        }
+        secs += h * 3600 + mi * 60 + s;
+    }
+    Some((secs.max(0) as u64) * 1000)
+}
+
+fn round4(x: f64) -> f64 {
+    (x * 10_000.0).round() / 10_000.0
+}
+
+fn median_f64(mut values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = values.len();
+    if n % 2 == 1 {
+        Some(values[n / 2])
+    } else {
+        Some((values[n / 2 - 1] + values[n / 2]) / 2.0)
+    }
+}
+
+fn parse_skill_markdown(raw: &str) -> (String, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(pos) = rest.find("\n---") {
+            let front = &rest[..pos];
+            let after = rest[pos + 4..].trim_start_matches('\n').to_string();
+            let mut description = String::new();
+            let mut name = String::new();
+            for line in front.lines() {
+                if let Some(v) = line.strip_prefix("description:") {
+                    description = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                } else if let Some(v) = line.strip_prefix("name:") {
+                    name = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                }
+            }
+            let desc = if description.is_empty() {
+                name
+            } else {
+                description
+            };
+            return (desc, after);
+        }
+    }
+    (String::new(), normalized)
+}
+
+fn handle_write_skill(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let slug = req_str(args, "slug")?.to_string();
+    if !valid_measure_key(&slug) {
+        return Err("skill slug must be lowercase words separated by hyphens".to_string());
+    }
+    let (mut description, body) = if let Some(files) = args.get("files").and_then(|v| v.as_array())
+    {
+        if files.is_empty() {
+            return Err("files must not be empty".to_string());
+        }
+        let file = files
+            .iter()
+            .find(|f| {
+                f.get("path")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| p.eq_ignore_ascii_case("SKILL.md"))
+            })
+            .or_else(|| files.first())
+            .unwrap();
+        let raw = file
+            .get("body")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "each skill file needs a body string".to_string())?;
+        parse_skill_markdown(raw)
+    } else {
+        let raw = args
+            .get("body")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("text").and_then(|v| v.as_str()))
+            .or_else(|| args.get("content").and_then(|v| v.as_str()))
+            .ok_or_else(|| "files or body is required".to_string())?;
+        let (desc, clean) = parse_skill_markdown(raw);
+        let desc = opt_str(args, "description")
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(desc);
+        (desc, clean)
+    };
+    if description.trim().is_empty() {
+        description = slug.clone();
+    }
+    let reason = opt_str(args, "reason").unwrap_or("");
+    let now = utc_now_iso();
+    let changed;
+    if let Some(skill) = state.skills.iter_mut().find(|s| s.slug == slug) {
+        skill.description = description.clone();
+        skill.body = body.clone();
+        skill.version += 1;
+        skill.updated_at = now.clone();
+        changed = "updated";
+    } else {
+        state.skills.push(crate::company::model::Skill {
+            slug: slug.clone(),
+            description: description.clone(),
+            body: body.clone(),
+            version: 1,
+            updated_at: now.clone(),
+        });
+        changed = "created";
+    }
+    let skill = state
+        .skills
+        .iter()
+        .find(|s| s.slug == slug)
+        .unwrap()
+        .clone();
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "skill_written",
+        json!({"slug": slug, "version": skill.version, "changed": changed, "reason": reason}),
+    );
+    Ok(json!({"skill": skill, "changed": changed}))
+}
+
+fn handle_edit_skill(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let slug = req_str(args, "slug")?.to_string();
+    let file = opt_str(args, "file").unwrap_or("SKILL.md");
+    if !file.eq_ignore_ascii_case("SKILL.md") {
+        return Err("only SKILL.md is editable in M1b".to_string());
+    }
+    let mode = opt_str(args, "mode").unwrap_or("replace");
+    let text = args
+        .get("text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "text is required".to_string())?;
+    let idx = state
+        .skills
+        .iter()
+        .position(|s| s.slug == slug)
+        .ok_or_else(|| format!("skill not found: {slug}"))?;
+    let body = {
+        let skill = &mut state.skills[idx];
+        match mode {
+            "replace" => {
+                if let Some(find) = opt_str(args, "find") {
+                    let count = skill.body.matches(find).count();
+                    if count != 1 {
+                        return Err(format!(
+                            "find must match exactly 1 place in the skill (matched {count})"
+                        ));
+                    }
+                    skill.body = skill.body.replacen(find, text, 1);
+                } else {
+                    skill.body = text.to_string();
+                }
+            }
+            "append" => {
+                if !skill.body.is_empty() {
+                    if !skill.body.ends_with('\n') {
+                        skill.body.push('\n');
+                    }
+                    skill.body.push('\n');
+                }
+                skill.body.push_str(text);
+            }
+            other => return Err(format!("mode must be replace or append (got `{other}`)")),
+        }
+        skill.version += 1;
+        skill.updated_at = utc_now_iso();
+        skill.body.clone()
+    };
+    let skill = state.skills[idx].clone();
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "skill_edited",
+        json!({"slug": slug, "version": skill.version, "mode": mode, "bodyChars": body.chars().count()}),
+    );
+    Ok(json!({"skill": skill, "changed": true}))
+}
+
+fn parse_routine_schedule(
+    args: &Value,
+    now_ms: u64,
+) -> Result<(String, u64, String, String, u64), String> {
+    let sched = args.get("schedule").filter(|v| v.is_object());
+    if let Some(sched) = sched {
+        if let Some(cron) = sched
+            .get("cron")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::company::schedule::validate_cron(cron)?;
+            let tz = sched
+                .get("timezone")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UTC")
+                .to_string();
+            let next = crate::company::schedule::cron_next_after(now_ms, cron)?;
+            return Ok(("cron".to_string(), 0, cron.to_string(), tz, next));
+        }
+        if let Some(mins) = sched.get("everyMinutes").and_then(|v| v.as_u64()) {
+            if mins == 0 {
+                return Err("everyMinutes must be positive".to_string());
+            }
+            let secs = mins.saturating_mul(60);
+            return Ok((
+                "interval".to_string(),
+                secs,
+                String::new(),
+                "UTC".to_string(),
+                now_ms.saturating_add(secs.saturating_mul(1000)),
+            ));
+        }
+        if let Some(secs) = sched.get("intervalSeconds").and_then(|v| v.as_u64()) {
+            if secs == 0 {
+                return Err("intervalSeconds must be positive".to_string());
+            }
+            return Ok((
+                "interval".to_string(),
+                secs,
+                String::new(),
+                "UTC".to_string(),
+                now_ms.saturating_add(secs.saturating_mul(1000)),
+            ));
+        }
+        return Err("schedule needs cron or everyMinutes or intervalSeconds".to_string());
+    }
+    if let Some(mins) = args.get("everyMinutes").and_then(|v| v.as_u64()) {
+        if mins == 0 {
+            return Err("everyMinutes must be positive".to_string());
+        }
+        let secs = mins.saturating_mul(60);
+        return Ok((
+            "interval".to_string(),
+            secs,
+            String::new(),
+            "UTC".to_string(),
+            now_ms.saturating_add(secs.saturating_mul(1000)),
+        ));
+    }
+    if let Some(secs) = args.get("intervalSeconds").and_then(|v| v.as_u64()) {
+        if secs == 0 {
+            return Err("intervalSeconds must be positive".to_string());
+        }
+        return Ok((
+            "interval".to_string(),
+            secs,
+            String::new(),
+            "UTC".to_string(),
+            now_ms.saturating_add(secs.saturating_mul(1000)),
+        ));
+    }
+    Err("schedule is required (cron or everyMinutes/intervalSeconds)".to_string())
+}
+
+fn string_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn handle_create_routine(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let name = req_str(args, "name")?.to_string();
+    let instructions = req_str(args, "instructions")?.to_string();
+    let assign_raw = opt_str(args, "assignTo")
+        .or_else(|| opt_str(args, "agentId"))
+        .ok_or_else(|| "assignTo (agent id or name) is required".to_string())?;
+    let agent = state
+        .agent(assign_raw)
+        .ok_or_else(|| format!("agent not found: {assign_raw}"))?
+        .clone();
+    let now_ms = crate::company::ids::now_ms();
+    let (trigger_kind, interval_seconds, cron, timezone, next_run_ms) =
+        parse_routine_schedule(args, now_ms)?;
+    let skills = string_array(args, "skills");
+    for slug in &skills {
+        if !state.skills.iter().any(|s| s.slug == *slug) {
+            return Err(format!("skill not found: {slug}"));
+        }
+    }
+    let document_ids = string_array(args, "documentIds");
+    for did in &document_ids {
+        if state.document(did).is_none() {
+            return Err(format!("document not found: {did}"));
+        }
+    }
+    let task_title = opt_str(args, "taskTitle")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{name}: {{date}}"));
+    let now = utc_now_iso();
+    let routine = Routine {
+        id: crate::company::ids::new_id("rtn"),
+        name,
+        instructions,
+        agent_id: agent.id,
+        task_title: Some(task_title),
+        enabled: true,
+        trigger_kind,
+        interval_seconds,
+        cron,
+        timezone,
+        skills,
+        document_ids,
+        next_run_ms,
+        last_run_ms: None,
+        last_task_id: None,
+        reason: opt_str(args, "reason").unwrap_or("").to_string(),
+        created_by: Some(binding.agent_id.clone()),
+        created_at: now.clone(),
+        updated_at: now,
+        created_ms: now_ms,
+    };
+    let out = routine.clone();
+    state.routines.push(routine);
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "routine_created",
+        json!({"routineId": out.id, "name": out.name, "trigger": out.trigger_kind, "nextRunMs": out.next_run_ms}),
+    );
+    serde_json::to_value(&out).map_err(|e| e.to_string())
+}
+
+fn handle_list_routines(state: &CompanyState) -> Result<Value, String> {
+    Ok(json!({"items": state.routines}))
+}
+
+fn handle_update_routine(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let rid = req_str(args, "routineId")?;
+    let idx = state
+        .routines
+        .iter()
+        .position(|r| r.id == rid)
+        .ok_or_else(|| format!("routine not found: {rid}"))?;
+    let now_ms = crate::company::ids::now_ms();
+    let schedule_changed = args.get("schedule").is_some()
+        || args.get("intervalSeconds").is_some()
+        || args.get("everyMinutes").is_some();
+    if let Some(raw) = opt_str(args, "assignTo").or_else(|| opt_str(args, "agentId")) {
+        let agent = state
+            .agent(raw)
+            .ok_or_else(|| format!("agent not found: {raw}"))?
+            .clone();
+        state.routines[idx].agent_id = agent.id;
+    }
+    if let Some(v) = opt_str(args, "name") {
+        state.routines[idx].name = v.to_string();
+    }
+    if let Some(v) = opt_str(args, "instructions") {
+        state.routines[idx].instructions = v.to_string();
+    }
+    if let Some(v) = opt_str(args, "taskTitle") {
+        state.routines[idx].task_title = Some(v.to_string());
+    }
+    if let Some(v) = opt_str(args, "reason") {
+        state.routines[idx].reason = v.to_string();
+    }
+    if args.get("skills").is_some() {
+        let skills = string_array(args, "skills");
+        for slug in &skills {
+            if !state.skills.iter().any(|s| s.slug == *slug) {
+                return Err(format!("skill not found: {slug}"));
+            }
+        }
+        state.routines[idx].skills = skills;
+    }
+    if args.get("documentIds").is_some() {
+        let docs = string_array(args, "documentIds");
+        for did in &docs {
+            if state.document(did).is_none() {
+                return Err(format!("document not found: {did}"));
+            }
+        }
+        state.routines[idx].document_ids = docs;
+    }
+    let old_enabled = state.routines[idx].enabled;
+    if let Some(enabled) = args
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .or_else(|| args.get("scheduleEnabled").and_then(|v| v.as_bool()))
+    {
+        state.routines[idx].enabled = enabled;
+    }
+    if schedule_changed {
+        let (kind, interval, cron, tz, next) = parse_routine_schedule(args, now_ms)?;
+        let r = &mut state.routines[idx];
+        r.trigger_kind = kind;
+        r.interval_seconds = interval;
+        r.cron = cron;
+        r.timezone = tz;
+        r.next_run_ms = next;
+    } else if !old_enabled
+        && state.routines[idx].enabled
+        && state.routines[idx].next_run_ms <= now_ms
+    {
+        let r = &mut state.routines[idx];
+        r.next_run_ms = match r.trigger_kind.as_str() {
+            "interval" => now_ms.saturating_add(r.interval_seconds.max(1).saturating_mul(1000)),
+            "cron" => crate::company::schedule::cron_next_after(now_ms, &r.cron)
+                .unwrap_or_else(|_| now_ms + 60_000),
+            _ => now_ms + 60_000,
+        };
+    }
+    state.routines[idx].updated_at = utc_now_iso();
+    let out = state.routines[idx].clone();
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "routine_updated",
+        json!({"routineId": out.id, "enabled": out.enabled}),
+    );
+    serde_json::to_value(&out).map_err(|e| e.to_string())
+}
+
+fn handle_delete_routine(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let rid = req_str(args, "routineId")?;
+    let idx = state
+        .routines
+        .iter()
+        .position(|r| r.id == rid)
+        .ok_or_else(|| format!("routine not found: {rid}"))?;
+    let removed = state.routines.remove(idx);
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "routine_deleted",
+        json!({"routineId": removed.id, "name": removed.name, "reason": opt_str(args, "reason")}),
+    );
+    Ok(json!({"deleted": removed.id}))
+}
+
+fn measure_values<'a>(state: &'a CompanyState, key: &str) -> Vec<&'a Reading> {
+    let mut readings: Vec<&Reading> = state
+        .readings
+        .iter()
+        .filter(|r| r.measure_key == key)
+        .collect();
+    readings.sort_by_key(|r| r.read_at_ms);
+    readings
+}
+
+fn measure_current(state: &CompanyState, key: &str) -> (Option<f64>, f64, Option<Reading>) {
+    let readings = measure_values(state, key);
+    let Some(last) = readings.last() else {
+        return (None, 0.0, None);
+    };
+    let trend = if readings.len() >= 2 {
+        let first = readings.first().unwrap();
+        let span = last.read_at_ms.saturating_sub(first.read_at_ms) as f64;
+        if span > 0.0 {
+            round4((last.value - first.value) / (span / 86_400_000.0))
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    (Some(last.value), trend, Some((*last).clone()))
+}
+
+fn handle_declare_measure(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let key = req_str(args, "key")?.to_string();
+    if !valid_measure_key(&key) {
+        return Err("measure key must be lowercase words separated by hyphens".to_string());
+    }
+    if state.measure(&key).is_some() {
+        return Err(format!("measure key already exists: {key}"));
+    }
+    let name = req_str(args, "name")?.to_string();
+    let unit = opt_str(args, "unit").unwrap_or("count").to_string();
+    let better_raw = opt_str(args, "better").unwrap_or("higher");
+    let better = match better_raw {
+        "higher" | "up" | "increase" => "higher",
+        "lower" | "down" | "decrease" => "lower",
+        other => return Err(format!("better must be higher or lower (got `{other}`)")),
+    }
+    .to_string();
+    let description = opt_str(args, "description")
+        .map(str::to_string)
+        .or_else(|| {
+            args.get("meaning").map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+        })
+        .unwrap_or_default();
+    let source = opt_str(args, "source").unwrap_or("agent").to_string();
+    let now = utc_now_iso();
+    let measure = Measure {
+        id: crate::company::ids::new_id("msr"),
+        key: key.clone(),
+        name,
+        unit,
+        better,
+        description,
+        source,
+        created_at: now.clone(),
+        created_ms: crate::company::ids::now_ms(),
+    };
+    state.measures.push(measure.clone());
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "measure_declared",
+        json!({"key": key, "name": measure.name}),
+    );
+    serde_json::to_value(&measure).map_err(|e| e.to_string())
+}
+
+fn handle_record_reading(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let measure_key = opt_str(args, "measureKey")
+        .or_else(|| opt_str(args, "metricKey"))
+        .ok_or_else(|| "measureKey is required".to_string())?
+        .to_string();
+    if state.measure(&measure_key).is_none() {
+        return Err(format!("measure not declared: {measure_key}"));
+    }
+    let value = args
+        .get("value")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "numeric value is required".to_string())?;
+    if !value.is_finite() {
+        return Err("value must be a finite number".to_string());
+    }
+    let now = utc_now_iso();
+    let now_ms = crate::company::ids::now_ms();
+    let (read_at, read_at_ms) = if let Some(raw) = opt_str(args, "readAt") {
+        let ms = parse_iso_ms(raw).ok_or_else(|| {
+            format!("invalid readAt datetime `{raw}` (use ISO YYYY-MM-DDTHH:MM:SSZ)")
+        })?;
+        (raw.to_string(), ms)
+    } else {
+        (now.clone(), now_ms)
+    };
+    let task_id = match opt_str(args, "taskId") {
+        Some(raw) => Some(
+            state
+                .task(raw)
+                .ok_or_else(|| format!("task not found: {raw}"))?
+                .id
+                .clone(),
+        ),
+        None => binding
+            .task_id
+            .clone()
+            .filter(|id| state.task(id).is_some()),
+    };
+    let work_product_id = match opt_str(args, "workProductId") {
+        Some(raw) => Some(
+            state
+                .work_product(raw)
+                .ok_or_else(|| format!("work product not found: {raw}"))?
+                .id
+                .clone(),
+        ),
+        None => task_id
+            .as_deref()
+            .and_then(|tid| state.task(tid))
+            .and_then(|t| t.work_product_id.clone()),
+    };
+    let mut choice_value = opt_str(args, "choiceValue")
+        .or_else(|| opt_str(args, "choice_value"))
+        .map(str::to_string);
+    if choice_value.is_none() {
+        if let Some(wp_id) = &work_product_id {
+            if let Some(wp) = state.work_product(wp_id) {
+                if let Some(exp) = state
+                    .experiments
+                    .iter()
+                    .find(|e| e.measure_key == measure_key)
+                {
+                    choice_value = wp
+                        .fields
+                        .get(&exp.choice_field)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+    let sample_size = args.get("sampleSize").and_then(|v| v.as_u64());
+    let reading = Reading {
+        id: crate::company::ids::new_id("rdg"),
+        measure_key: measure_key.clone(),
+        value,
+        read_at,
+        read_at_ms,
+        task_id: task_id.clone(),
+        work_product_id,
+        choice_value,
+        sample_size,
+        run_id: Some(binding.run_id.clone()),
+        agent_id: Some(binding.agent_id.clone()),
+        created_at: now.clone(),
+        created_ms: now_ms,
+    };
+    state.readings.push(reading.clone());
+    add_activity(
+        state,
+        task_id.as_deref().or(binding.task_id.as_deref()),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "reading_recorded",
+        json!({"measureKey": measure_key, "value": value, "readingId": reading.id}),
+    );
+    serde_json::to_value(&reading).map_err(|e| e.to_string())
+}
+
+fn handle_read_north_star(state: &CompanyState, args: &Value) -> Result<Value, String> {
+    let ns = state.active_north_star().cloned();
+    let mut values = Vec::new();
+    if let Some(ns) = &ns {
+        for key in &ns.measure_keys {
+            let Some(m) = state.measure(key) else {
+                continue;
+            };
+            let (current, trend, latest) = measure_current(state, key);
+            values.push(json!({
+                "key": m.key,
+                "name": m.name,
+                "unit": m.unit,
+                "better": m.better,
+                "current": current,
+                "trend": trend,
+                "latestReading": latest.map(|r| json!({"value": r.value, "readAt": r.read_at, "day": r.read_at.get(..10).unwrap_or(&r.read_at), "readingId": r.id})),
+            }));
+        }
+    }
+    Ok(json!({
+        "businessFunctionId": opt_str(args, "businessFunctionId"),
+        "northStar": ns,
+        "values": {"measures": values},
+        "measures": state.measures,
+    }))
+}
+
+fn goal_with_reading(state: &CompanyState, g: &Goal) -> Value {
+    let (current, _trend, latest) = measure_current(state, &g.measure_key);
+    let mut v = serde_json::to_value(g).unwrap_or(Value::Null);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("current".into(), json!(current));
+        obj.insert(
+            "latestReading".into(),
+            latest
+                .map(|r| {
+                    json!({
+                        "value": r.value,
+                        "readAt": r.read_at,
+                        "day": r.read_at.get(..10).unwrap_or(&r.read_at),
+                        "readingId": r.id,
+                    })
+                })
+                .unwrap_or(Value::Null),
+        );
+    }
+    v
+}
+
+fn handle_set_goal(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let measure_key = req_str(args, "measureKey")?.to_string();
+    let measure = state
+        .measure(&measure_key)
+        .ok_or_else(|| format!("measure not declared: {measure_key}"))?
+        .clone();
+    let target = args
+        .get("target")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "numeric target is required".to_string())?;
+    if !target.is_finite() {
+        return Err("target must be finite".to_string());
+    }
+    let start_on = req_str(args, "startOn")?.to_string();
+    let end_on = req_str(args, "endOn")?.to_string();
+    if !valid_day(&start_on) || !valid_day(&end_on) {
+        return Err("startOn and endOn must be YYYY-MM-DD days".to_string());
+    }
+    if end_on <= start_on {
+        return Err("endOn must come after startOn".to_string());
+    }
+    let start_value = if let Some(v) = args.get("startValue").and_then(|v| v.as_f64()) {
+        Some(v)
+    } else {
+        state
+            .readings
+            .iter()
+            .filter(|r| {
+                r.measure_key == measure_key
+                    && r.read_at.get(..10).unwrap_or("") <= start_on.as_str()
+            })
+            .max_by_key(|r| r.read_at_ms)
+            .map(|r| r.value)
+    };
+    let approach = opt_str(args, "approach").unwrap_or("").to_string();
+    let reason = opt_str(args, "reason").unwrap_or("").to_string();
+    let title = opt_str(args, "title")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}: reach {} by {}", measure.name, target, end_on));
+    let now = utc_now_iso();
+    let goal = Goal {
+        id: crate::company::ids::new_id("goal"),
+        measure_key,
+        title,
+        start_value,
+        target,
+        start_on,
+        end_on,
+        approach,
+        reason,
+        status: "active".to_string(),
+        created_by_agent_id: Some(binding.agent_id.clone()),
+        decision_reason: None,
+        created_at: now.clone(),
+        updated_at: now,
+        decided_at: None,
+        created_ms: crate::company::ids::now_ms(),
+    };
+    state.goals.push(goal.clone());
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "goal_set",
+        json!({"goalId": goal.id, "measureKey": goal.measure_key, "target": goal.target}),
+    );
+    Ok(goal_with_reading(state, &goal))
+}
+
+fn handle_list_goals(state: &CompanyState, args: &Value) -> Result<Value, String> {
+    let status = opt_str(args, "status");
+    let items: Vec<Value> = state
+        .goals
+        .iter()
+        .filter(|g| status.is_none_or(|s| g.status == s))
+        .map(|g| goal_with_reading(state, g))
+        .collect();
+    Ok(json!({"businessFunctionId": opt_str(args, "businessFunctionId"), "items": items}))
+}
+
+fn handle_change_goal(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let gid = req_str(args, "goalId")?;
+    let idx = state
+        .goals
+        .iter()
+        .position(|g| g.id == gid)
+        .ok_or_else(|| format!("goal not found: {gid}"))?;
+    if state.goals[idx].status != "active" {
+        return Err("only active goals can be changed".to_string());
+    }
+    if let Some(target) = args.get("target").and_then(|v| v.as_f64()) {
+        if !target.is_finite() {
+            return Err("target must be finite".to_string());
+        }
+        state.goals[idx].target = target;
+    }
+    if let Some(end_on) = opt_str(args, "endOn") {
+        if !valid_day(end_on) {
+            return Err("endOn must be YYYY-MM-DD".to_string());
+        }
+        if end_on <= state.goals[idx].start_on.as_str() {
+            return Err("endOn must come after startOn".to_string());
+        }
+        state.goals[idx].end_on = end_on.to_string();
+    }
+    if let Some(approach) = opt_str(args, "approach") {
+        state.goals[idx].approach = approach.to_string();
+    }
+    state.goals[idx].updated_at = utc_now_iso();
+    let goal = state.goals[idx].clone();
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "goal_changed",
+        json!({"goalId": goal.id, "reason": opt_str(args, "reason")}),
+    );
+    Ok(goal_with_reading(state, &goal))
+}
+
+fn handle_decide_goal(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let gid = req_str(args, "goalId")?;
+    let status = req_str(args, "status")?;
+    if !matches!(status, "met" | "missed" | "dropped") {
+        return Err("status must be met, missed or dropped".to_string());
+    }
+    let reason = req_str(args, "reason")?.to_string();
+    let idx = state
+        .goals
+        .iter()
+        .position(|g| g.id == gid)
+        .ok_or_else(|| format!("goal not found: {gid}"))?;
+    if state.goals[idx].status != "active" {
+        return Err("goal is already ended".to_string());
+    }
+    let now = utc_now_iso();
+    {
+        let g = &mut state.goals[idx];
+        g.status = status.to_string();
+        g.decision_reason = Some(reason.clone());
+        g.decided_at = Some(now.clone());
+        g.updated_at = now;
+    }
+    let goal = state.goals[idx].clone();
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "goal_decided",
+        json!({"goalId": goal.id, "status": status, "reason": reason}),
+    );
+    Ok(goal_with_reading(state, &goal))
+}
+
+fn experiment_with_medians(state: &CompanyState, exp: &Experiment) -> Value {
+    let readings: Vec<&Reading> = state
+        .readings
+        .iter()
+        .filter(|r| r.measure_key == exp.measure_key && r.read_at_ms >= exp.started_ms)
+        .collect();
+    let medians: Vec<Value> = exp
+        .values
+        .iter()
+        .map(|v| {
+            let vals: Vec<f64> = readings
+                .iter()
+                .filter(|r| r.choice_value.as_deref() == Some(v.as_str()))
+                .map(|r| r.value)
+                .collect();
+            let sample = vals.len();
+            json!({
+                "value": v,
+                "median": median_f64(vals),
+                "sampleSize": sample,
+            })
+        })
+        .collect();
+    let mut out = serde_json::to_value(exp).unwrap_or(Value::Null);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("medians".into(), json!(medians));
+    }
+    out
+}
+
+fn handle_start_experiment(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let question = req_str(args, "question")?.to_string();
+    let choice_field = req_str(args, "choiceField")?.to_string();
+    let values: Vec<String> = args
+        .get("values")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if values.len() != 2 || values.iter().any(|v| v.trim().is_empty()) || values[0] == values[1] {
+        return Err("values must be two different non-empty strings".to_string());
+    }
+    let measure_key = req_str(args, "measureKey")?.to_string();
+    if state.measure(&measure_key).is_none() {
+        return Err(format!("measure not declared: {measure_key}"));
+    }
+    let review_on = req_str(args, "reviewOn")?.to_string();
+    if !valid_day(&review_on) {
+        return Err("reviewOn must be YYYY-MM-DD".to_string());
+    }
+    let expected = opt_str(args, "expected").unwrap_or("").to_string();
+    let now = utc_now_iso();
+    let now_ms = crate::company::ids::now_ms();
+    let exp = Experiment {
+        id: crate::company::ids::new_id("exp"),
+        question,
+        choice_field,
+        values,
+        measure_key,
+        expected,
+        review_on,
+        started_at: now.clone(),
+        started_ms: now_ms,
+        owner_agent_id: binding.agent_id.clone(),
+        status: "running".to_string(),
+        decision_result: None,
+        chosen_value: None,
+        decided_at: None,
+        review_task_id: None,
+        created_at: now.clone(),
+        updated_at: now,
+        created_ms: now_ms,
+    };
+    state.experiments.push(exp.clone());
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "experiment_started",
+        json!({"experimentId": exp.id, "question": exp.question, "measureKey": exp.measure_key, "reviewOn": exp.review_on}),
+    );
+    Ok(experiment_with_medians(state, &exp))
+}
+
+fn handle_list_experiments(state: &CompanyState, args: &Value) -> Result<Value, String> {
+    let items: Vec<Value> = state
+        .experiments
+        .iter()
+        .map(|e| experiment_with_medians(state, e))
+        .collect();
+    Ok(json!({"businessFunctionId": opt_str(args, "businessFunctionId"), "items": items}))
+}
+
+fn close_experiment_review_task(
+    state: &mut CompanyState,
+    review_task_id: Option<&str>,
+    resolution: &str,
+    actor: &Actor,
+    run_id: Option<&str>,
+) {
+    let Some(tid) = review_task_id else { return };
+    let before = match state.task(tid) {
+        Some(t) if t.status.is_open() => t.status,
+        _ => return,
+    };
+    if let Some(t) = state.task_mut(tid) {
+        t.status = TaskStatus::Done;
+        t.resolution = Some(resolution.to_string());
+        t.updated_at = utc_now_iso();
+        t.updated_ms = crate::company::ids::now_ms();
+    }
+    add_activity(
+        state,
+        Some(tid),
+        run_id,
+        actor.clone(),
+        "status_changed",
+        json!({"before": before.as_str(), "after": "done", "resolution": resolution}),
+    );
+}
+
+fn handle_decide_experiment(
+    state: &mut CompanyState,
+    binding: &AgentBinding,
+    args: &Value,
+) -> Result<Value, String> {
+    let eid = req_str(args, "experimentId")?;
+    let decision = req_str(args, "decision")?;
+    let result = req_str(args, "result")?.to_string();
+    let idx = state
+        .experiments
+        .iter()
+        .position(|e| e.id == eid)
+        .ok_or_else(|| format!("experiment not found: {eid}"))?;
+    if state.experiments[idx].status != "running" {
+        return Err("experiment has already been decided".to_string());
+    }
+    let exp_before = state.experiments[idx].clone();
+    let now = utc_now_iso();
+    match decision {
+        "kept" | "dropped" => {
+            let chosen = if decision == "kept" {
+                let value = req_str(args, "value")?.to_string();
+                if !exp_before.values.contains(&value) {
+                    return Err(format!(
+                        "value must be one of the experiment values: {}",
+                        exp_before.values.join(", ")
+                    ));
+                }
+                Some(value)
+            } else {
+                None
+            };
+            {
+                let e = &mut state.experiments[idx];
+                e.status = decision.to_string();
+                e.chosen_value = chosen;
+                e.decision_result = Some(result.clone());
+                e.decided_at = Some(now.clone());
+                e.updated_at = now.clone();
+                e.review_task_id = None;
+            }
+            close_experiment_review_task(
+                state,
+                exp_before.review_task_id.as_deref(),
+                &format!("decision: {decision} ({result})"),
+                &actor_of(binding),
+                Some(&binding.run_id),
+            );
+        }
+        "extended" => {
+            let review_on = req_str(args, "reviewOn")?.to_string();
+            if !valid_day(&review_on) {
+                return Err("reviewOn must be YYYY-MM-DD when extending".to_string());
+            }
+            {
+                let e = &mut state.experiments[idx];
+                e.review_on = review_on.clone();
+                e.decision_result = Some(format!("extended: {result}"));
+                e.updated_at = now.clone();
+                e.review_task_id = None;
+            }
+            close_experiment_review_task(
+                state,
+                exp_before.review_task_id.as_deref(),
+                &format!("extended to {review_on}"),
+                &actor_of(binding),
+                Some(&binding.run_id),
+            );
+        }
+        other => {
+            return Err(format!(
+                "decision must be kept, dropped or extended (got `{other}`)"
+            ));
+        }
+    }
+    let exp = state.experiments[idx].clone();
+    add_activity(
+        state,
+        binding.task_id.as_deref(),
+        Some(&binding.run_id),
+        actor_of(binding),
+        "experiment_decided",
+        json!({"experimentId": exp.id, "decision": decision, "reviewOn": exp.review_on, "chosenValue": exp.chosen_value}),
+    );
+    Ok(experiment_with_medians(state, &exp))
+}
+
 pub fn dispatch(
     state: &mut CompanyState,
     binding: &AgentBinding,
@@ -3449,7 +4873,23 @@ pub fn dispatch(
         "reassign_task" => handle_reassign_task(state, binding, args),
         "reply_to_request" => handle_reply_to_request(state, binding, args),
         "read_progress" => handle_read_progress(state, args),
-        other => Err(format!("tool `{other}` is not implemented in M0")),
+        "create_routine" => handle_create_routine(state, binding, args),
+        "list_routines" => handle_list_routines(state),
+        "update_routine" => handle_update_routine(state, binding, args),
+        "delete_routine" => handle_delete_routine(state, binding, args),
+        "write_skill" => handle_write_skill(state, binding, args),
+        "edit_skill" => handle_edit_skill(state, binding, args),
+        "read_north_star" => handle_read_north_star(state, args),
+        "declare_measure" => handle_declare_measure(state, binding, args),
+        "record_reading" => handle_record_reading(state, binding, args),
+        "set_goal" => handle_set_goal(state, binding, args),
+        "list_goals" => handle_list_goals(state, args),
+        "change_goal" => handle_change_goal(state, binding, args),
+        "decide_goal" => handle_decide_goal(state, binding, args),
+        "start_experiment" => handle_start_experiment(state, binding, args),
+        "list_experiments" => handle_list_experiments(state, args),
+        "decide_experiment" => handle_decide_experiment(state, binding, args),
+        other => Err(format!("tool `{other}` is not implemented yet")),
     }
 }
 
@@ -3602,7 +5042,7 @@ mod tests {
     fn p0_tool_list_is_claim_filtered() {
         let (_dir, _store, mut binding) = setup();
         let all = tool_definitions(&binding);
-        assert_eq!(all.len(), 39);
+        assert_eq!(all.len(), 55);
         binding.claims = crate::company::claims::preset_claims(
             crate::company::model::TrustPreset::LowTrustReview,
         );
@@ -4198,5 +5638,287 @@ mod tests {
             "wakes: {:?}",
             st.wakes
         );
+    }
+
+    #[test]
+    fn skills_write_and_edit_versions() {
+        let (_dir, _store, binding) = setup();
+        let w = call(
+            &binding,
+            "write_skill",
+            json!({
+                "slug": "weekly-report",
+                "files": [{
+                    "path": "SKILL.md",
+                    "body": "---\nname: weekly-report\ndescription: Make a weekly report\n---\n# Report\nSteps"
+                }],
+                "reason": "learned from runs"
+            }),
+        );
+        assert_eq!(w["skill"]["version"], 1);
+        assert_eq!(w["skill"]["description"], "Make a weekly report");
+        assert!(w["skill"]["body"].as_str().unwrap().contains("# Report"));
+        let e = call(
+            &binding,
+            "edit_skill",
+            json!({"slug": "weekly-report", "mode": "append", "text": "More steps"}),
+        );
+        assert_eq!(e["skill"]["version"], 2);
+        assert!(e["skill"]["body"].as_str().unwrap().contains("More steps"));
+        let e2 = call(
+            &binding,
+            "edit_skill",
+            json!({
+                "slug": "weekly-report",
+                "mode": "replace",
+                "find": "More steps",
+                "text": "Better steps"
+            }),
+        );
+        assert_eq!(e2["skill"]["version"], 3);
+        assert!(
+            e2["skill"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Better steps")
+        );
+        let bad = execute_tool_for_binding(
+            &binding,
+            "flywheel_edit_skill",
+            &json!({"slug": "weekly-report", "mode": "replace", "find": "missing", "text": "x"}),
+        );
+        assert!(bad.is_error);
+        let bad_file = execute_tool_for_binding(
+            &binding,
+            "flywheel_edit_skill",
+            &json!({"slug": "weekly-report", "file": "other.md", "text": "x"}),
+        );
+        assert!(bad_file.is_error);
+        let w2 = call(
+            &binding,
+            "write_skill",
+            json!({"slug": "weekly-report", "body": "New body", "description": "Updated"}),
+        );
+        assert_eq!(w2["skill"]["version"], 4);
+        let got = call(&binding, "get_skill", json!({"slug": "weekly-report"}));
+        assert_eq!(got["description"], "Updated");
+        assert_eq!(got["body"], "New body");
+    }
+
+    #[test]
+    fn measures_readings_north_star_and_goals() {
+        let (_dir, store, binding) = setup();
+        let m = call(
+            &binding,
+            "declare_measure",
+            json!({"key": "signups", "name": "Signups", "unit": "count", "better": "higher"}),
+        );
+        assert_eq!(m["key"], "signups");
+        let dup = execute_tool_for_binding(
+            &binding,
+            "flywheel_declare_measure",
+            &json!({"key": "signups", "name": "Dup"}),
+        );
+        assert!(dup.is_error);
+        call(
+            &binding,
+            "record_reading",
+            json!({"measureKey": "signups", "value": 10, "readAt": "2026-12-01T00:00:00Z"}),
+        );
+        call(
+            &binding,
+            "record_reading",
+            json!({"measureKey": "signups", "value": 20, "readAt": "2026-12-11T00:00:00Z"}),
+        );
+        store
+            .with_state(|st| {
+                st.north_stars.push(crate::company::model::NorthStar {
+                    id: "ns_1".into(),
+                    statement: "Grow signups".into(),
+                    body: "Weekly".into(),
+                    measure_keys: vec!["signups".into()],
+                    active: true,
+                    created_at: utc_now_iso(),
+                    updated_at: utc_now_iso(),
+                    created_ms: now_ms(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let ns = call(&binding, "read_north_star", json!({}));
+        assert_eq!(ns["northStar"]["statement"], "Grow signups");
+        assert_eq!(ns["values"]["measures"][0]["current"], 20.0);
+        assert_eq!(ns["values"]["measures"][0]["trend"], 1.0);
+        let goal = call(
+            &binding,
+            "set_goal",
+            json!({
+                "measureKey": "signups",
+                "target": 50,
+                "startOn": "2026-12-01",
+                "endOn": "2026-12-31",
+                "approach": "ads",
+                "reason": "growth"
+            }),
+        );
+        assert_eq!(goal["status"], "active");
+        assert_eq!(goal["start_value"], 10.0);
+        let gid = goal["id"].as_str().unwrap().to_string();
+        let listed = call(&binding, "list_goals", json!({}));
+        assert_eq!(listed["items"][0]["current"], 20.0);
+        let changed = call(
+            &binding,
+            "change_goal",
+            json!({"goalId": gid, "target": 60, "reason": "stretch"}),
+        );
+        assert_eq!(changed["target"], 60.0);
+        let decided = call(
+            &binding,
+            "decide_goal",
+            json!({"goalId": gid, "status": "met", "reason": "hit 60"}),
+        );
+        assert_eq!(decided["status"], "met");
+        let again = execute_tool_for_binding(
+            &binding,
+            "flywheel_decide_goal",
+            &json!({"goalId": gid, "status": "missed", "reason": "x"}),
+        );
+        assert!(again.is_error);
+        let bad_goal = execute_tool_for_binding(
+            &binding,
+            "flywheel_set_goal",
+            &json!({"measureKey": "signups", "target": 5, "startOn": "2026-12-31", "endOn": "2026-12-01"}),
+        );
+        assert!(bad_goal.is_error);
+    }
+
+    #[test]
+    fn experiments_median_and_decisions() {
+        let (_dir, _store, binding) = setup();
+        call(
+            &binding,
+            "declare_measure",
+            json!({"key": "conversion", "name": "Conversion", "unit": "percent", "better": "higher"}),
+        );
+        let exp = call(
+            &binding,
+            "start_experiment",
+            json!({
+                "question": "Which subject wins?",
+                "choiceField": "subject",
+                "values": ["A", "B"],
+                "measureKey": "conversion",
+                "expected": "B wins",
+                "reviewOn": "2026-12-31"
+            }),
+        );
+        let eid = exp["id"].as_str().unwrap().to_string();
+        for (choice, value) in [("A", 5.0), ("A", 7.0), ("B", 9.0), ("B", 11.0), ("B", 15.0)] {
+            call(
+                &binding,
+                "record_reading",
+                json!({
+                    "measureKey": "conversion",
+                    "value": value,
+                    "choiceValue": choice,
+                    "readAt": "2099-01-01T00:00:00Z"
+                }),
+            );
+        }
+        let listed = call(&binding, "list_experiments", json!({}));
+        let medians = listed["items"][0]["medians"].as_array().unwrap();
+        assert_eq!(medians[0]["value"], "A");
+        assert_eq!(medians[0]["median"], 6.0);
+        assert_eq!(medians[0]["sampleSize"], 2);
+        assert_eq!(medians[1]["median"], 11.0);
+        assert_eq!(medians[1]["sampleSize"], 3);
+        let bad = execute_tool_for_binding(
+            &binding,
+            "flywheel_decide_experiment",
+            &json!({"experimentId": eid, "decision": "kept", "result": "x", "value": "C"}),
+        );
+        assert!(bad.is_error);
+        let decided = call(
+            &binding,
+            "decide_experiment",
+            json!({"experimentId": eid, "decision": "kept", "result": "B higher", "value": "B"}),
+        );
+        assert_eq!(decided["status"], "kept");
+        assert_eq!(decided["chosen_value"], "B");
+        let again = execute_tool_for_binding(
+            &binding,
+            "flywheel_decide_experiment",
+            &json!({"experimentId": eid, "decision": "dropped", "result": "x"}),
+        );
+        assert!(again.is_error);
+        // Extended keeps running with a new review day.
+        let exp2 = call(
+            &binding,
+            "start_experiment",
+            json!({
+                "question": "Second?",
+                "choiceField": "subject",
+                "values": ["A", "B"],
+                "measureKey": "conversion",
+                "reviewOn": "2026-12-31"
+            }),
+        );
+        let eid2 = exp2["id"].as_str().unwrap().to_string();
+        let extended = call(
+            &binding,
+            "decide_experiment",
+            json!({"experimentId": eid2, "decision": "extended", "result": "too few", "reviewOn": "2027-01-15"}),
+        );
+        assert_eq!(extended["status"], "running");
+        assert_eq!(extended["review_on"], "2027-01-15");
+    }
+
+    #[test]
+    fn routines_create_list_update_delete() {
+        let (_dir, _store, binding) = setup();
+        let r = call(
+            &binding,
+            "create_routine",
+            json!({
+                "name": "Daily check",
+                "instructions": "Review the queue",
+                "assignTo": "agt_1",
+                "intervalSeconds": 60
+            }),
+        );
+        let rid = r["id"].as_str().unwrap().to_string();
+        assert_eq!(r["trigger_kind"], "interval");
+        assert_eq!(r["enabled"], true);
+        let list = call(&binding, "list_routines", json!({}));
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        let upd = call(
+            &binding,
+            "update_routine",
+            json!({"routineId": rid, "enabled": false, "name": "Hourly check"}),
+        );
+        assert_eq!(upd["enabled"], false);
+        assert_eq!(upd["name"], "Hourly check");
+        let cron = call(
+            &binding,
+            "create_routine",
+            json!({
+                "name": "Morning",
+                "instructions": "Plan the day",
+                "assignTo": "agt_1",
+                "schedule": {"cron": "0 9 * * *", "timezone": "UTC"}
+            }),
+        );
+        assert_eq!(cron["trigger_kind"], "cron");
+        assert!(cron["next_run_ms"].as_u64().unwrap() > 0);
+        let bad = execute_tool_for_binding(
+            &binding,
+            "flywheel_create_routine",
+            &json!({"name": "Bad", "instructions": "x", "assignTo": "agt_1", "schedule": {"cron": "nope"}}),
+        );
+        assert!(bad.is_error);
+        let del = call(&binding, "delete_routine", json!({"routineId": rid}));
+        assert_eq!(del["deleted"], rid);
+        let list = call(&binding, "list_routines", json!({}));
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
     }
 }

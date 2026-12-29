@@ -258,6 +258,7 @@ pub struct Task {
     pub review_of_task_id: Option<String>,
     pub review_summary: Option<String>,
     pub review_decision: Option<String>,
+    pub routine_id: Option<String>,
     pub resolution: Option<String>,
     pub checkout: Option<Checkout>,
     pub skill: Option<String>,
@@ -289,6 +290,7 @@ impl Default for Task {
             review_of_task_id: None,
             review_summary: None,
             review_decision: None,
+            routine_id: None,
             resolution: None,
             checkout: None,
             skill: None,
@@ -807,6 +809,132 @@ impl Default for Company {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Measure {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub unit: String,
+    pub better: String,
+    pub description: String,
+    pub source: String,
+    pub created_at: String,
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NorthStar {
+    pub id: String,
+    pub statement: String,
+    pub body: String,
+    pub measure_keys: Vec<String>,
+    pub active: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Reading {
+    pub id: String,
+    pub measure_key: String,
+    pub value: f64,
+    pub read_at: String,
+    pub read_at_ms: u64,
+    pub task_id: Option<String>,
+    pub work_product_id: Option<String>,
+    pub choice_value: Option<String>,
+    pub sample_size: Option<u64>,
+    pub run_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub created_at: String,
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Goal {
+    pub id: String,
+    pub measure_key: String,
+    pub title: String,
+    pub start_value: Option<f64>,
+    pub target: f64,
+    pub start_on: String,
+    pub end_on: String,
+    pub approach: String,
+    pub reason: String,
+    pub status: String,
+    pub created_by_agent_id: Option<String>,
+    pub decision_reason: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub decided_at: Option<String>,
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Experiment {
+    pub id: String,
+    pub question: String,
+    pub choice_field: String,
+    pub values: Vec<String>,
+    pub measure_key: String,
+    pub expected: String,
+    pub review_on: String,
+    pub started_at: String,
+    pub started_ms: u64,
+    pub owner_agent_id: String,
+    pub status: String,
+    pub decision_result: Option<String>,
+    pub chosen_value: Option<String>,
+    pub decided_at: Option<String>,
+    pub review_task_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Routine {
+    pub id: String,
+    pub name: String,
+    pub instructions: String,
+    pub agent_id: String,
+    pub task_title: Option<String>,
+    pub enabled: bool,
+    pub trigger_kind: String,
+    pub interval_seconds: u64,
+    pub cron: String,
+    pub timezone: String,
+    pub skills: Vec<String>,
+    pub document_ids: Vec<String>,
+    pub next_run_ms: u64,
+    pub last_run_ms: Option<u64>,
+    pub last_task_id: Option<String>,
+    pub reason: String,
+    pub created_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RoutineRun {
+    pub id: String,
+    pub routine_id: String,
+    pub task_id: Option<String>,
+    pub outcome: String,
+    pub reason: String,
+    pub created_at: String,
+    pub created_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompanyState {
@@ -827,6 +955,13 @@ pub struct CompanyState {
     pub budgets: Vec<BudgetPolicy>,
     pub skills: Vec<Skill>,
     pub rules: Vec<Rule>,
+    pub measures: Vec<Measure>,
+    pub readings: Vec<Reading>,
+    pub north_stars: Vec<NorthStar>,
+    pub goals: Vec<Goal>,
+    pub experiments: Vec<Experiment>,
+    pub routines: Vec<Routine>,
+    pub routine_runs: Vec<RoutineRun>,
 }
 
 impl Default for CompanyState {
@@ -848,6 +983,13 @@ impl Default for CompanyState {
             budgets: Vec::new(),
             skills: Vec::new(),
             rules: Vec::new(),
+            measures: Vec::new(),
+            readings: Vec::new(),
+            north_stars: Vec::new(),
+            goals: Vec::new(),
+            experiments: Vec::new(),
+            routines: Vec::new(),
+            routine_runs: Vec::new(),
         }
     }
 }
@@ -889,6 +1031,14 @@ impl CompanyState {
     }
     pub fn document_mut(&mut self, id: &str) -> Option<&mut Document> {
         self.documents.iter_mut().find(|d| d.id == id)
+    }
+    pub fn measure(&self, key_or_id: &str) -> Option<&Measure> {
+        self.measures
+            .iter()
+            .find(|m| m.key == key_or_id || m.id == key_or_id)
+    }
+    pub fn active_north_star(&self) -> Option<&NorthStar> {
+        self.north_stars.iter().rev().find(|n| n.active)
     }
 }
 

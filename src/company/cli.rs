@@ -7,8 +7,8 @@ use crate::company::ids::{new_id, now_ms};
 use crate::company::mcp::run_mcp_stdio;
 use crate::company::model::{
     Actor, ActorKind, AgentStatus, BudgetPolicy, Comment, Heartbeat, InboxInteraction,
-    InboxMessage, InteractionKind, InteractionStatus, Task, TaskStatus, TrustPreset, WorkProduct,
-    WpHistoryEvent, WpStatus,
+    InboxMessage, InteractionKind, InteractionStatus, NorthStar, Task, TaskStatus, TrustPreset,
+    WorkProduct, WpHistoryEvent, WpStatus,
 };
 use crate::company::store::CompanyStore;
 use crate::company::tools::{create_task_as, update_task_as};
@@ -134,7 +134,7 @@ fn help() -> i32 {
     println!(
         "USAGE: uh company [--home PATH | --company SLUG] <command> [options]\n\
 \n\
-Standalone Flywheel-style team orchestration for Ultimate Harness (M0 + M1a loop tools). Company data lives in\n\
+Standalone Flywheel-style team orchestration for Ultimate Harness (M0 + M1a/M1b loop tools). Company data lives in\n\
 ~/.ultimate-harness/companies/<slug>/ (or --home). Global: --home PATH, --company SLUG, --json.\n\
 \n\
 Commands:\n\
@@ -166,6 +166,11 @@ Commands:\n\
   run list [--json] | run show <runId> [--json]\n\
   budget show [--json]\n\
   budget set --limit-cents N [--window month|day] [--soft] [--json]\n\
+  northstar set --statement TEXT --measures k1,k2 [--body TEXT] | northstar show [--json]\n\
+  routine create --name N --instructions I --assign AGENT --every-minutes M|--cron C\n\
+  routine list [--json] | routine delete <id> [--json]\n\
+  measure list [--json] | measure declare --key K --name N [--unit U] [--better higher|lower]\n\
+  goal list [--json] | experiment list [--json]\n\
   mcp --run <runId> [--key KEY]             Stdio MCP server for a run (uses sha256-validated key)\n\
   serve [--port 7790] [--token TOKEN]       Read-only loopback dashboard + /api/company JSON\n\
   help\n\
@@ -199,6 +204,11 @@ pub fn run_cli(args: &[String]) -> i32 {
         "skill" => cmd_skill(&store, sub_args),
         "run" => cmd_run(&store, sub_args),
         "budget" => cmd_budget(&store, sub_args),
+        "northstar" | "north-star" => cmd_northstar(&store, sub_args),
+        "routine" => cmd_routine(&store, sub_args),
+        "measure" => cmd_measure(&store, sub_args),
+        "goal" => cmd_goal(&store, sub_args),
+        "experiment" => cmd_experiment(&store, sub_args),
         "mcp" => cmd_mcp(&store, sub_args),
         "serve" => cmd_serve(&store, sub_args),
         other => fail(format!(
@@ -1614,6 +1624,418 @@ fn cmd_budget(store: &CompanyStore, args: &[String]) -> i32 {
             }
         }
         other => fail(format!("unknown budget subcommand `{other}`")),
+    }
+}
+
+fn cli_binding(agent_id: &str, home: &std::path::Path) -> crate::company::tools::AgentBinding {
+    crate::company::tools::AgentBinding {
+        home: home.to_path_buf(),
+        run_id: "cli".to_string(),
+        agent_id: agent_id.to_string(),
+        task_id: None,
+        claims: crate::company::claims::standard_claims(),
+    }
+}
+
+fn cmd_northstar(store: &CompanyStore, args: &[String]) -> i32 {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        return help();
+    }
+    let sub = args[0].as_str();
+    let p = match parse(
+        &args[1..],
+        &["--json", "--help"],
+        &["--statement", "--body", "--measures"],
+    ) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match sub {
+        "set" => {
+            let Some(statement) = p.val("--statement") else {
+                return fail("--statement is required");
+            };
+            let measure_keys: Vec<String> = p
+                .val("--measures")
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if measure_keys.is_empty() {
+                return fail("--measures k1,k2 is required");
+            }
+            let body = p.val("--body").unwrap_or("").to_string();
+            let res = store.with_state(|st| {
+                for key in &measure_keys {
+                    if st.measure(key).is_none() {
+                        return Err(format!("measure not declared: {key}"));
+                    }
+                }
+                for ns in &mut st.north_stars {
+                    ns.active = false;
+                }
+                let now = utc_now_iso();
+                let ns = NorthStar {
+                    id: new_id("ns"),
+                    statement: statement.to_string(),
+                    body,
+                    measure_keys: measure_keys.clone(),
+                    active: true,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    created_ms: now_ms(),
+                };
+                st.north_stars.push(ns.clone());
+                Ok(ns)
+            });
+            match res {
+                Ok(ns) => {
+                    if p.flag("--json") {
+                        print_json(&json!(ns))
+                    } else {
+                        ui::ok(&format!("North star set: {}", ns.statement));
+                        0
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "show" => match store.load() {
+            Ok(st) => {
+                if let Some(ns) = st.active_north_star() {
+                    if p.flag("--json") {
+                        print_json(&json!({"northStar": ns, "measures": st.measures}))
+                    } else {
+                        println!(
+                            "{}\n{}\nmeasures: {}",
+                            ns.statement,
+                            ns.body,
+                            ns.measure_keys.join(", ")
+                        );
+                        0
+                    }
+                } else if p.flag("--json") {
+                    print_json(&json!({"northStar": null, "measures": st.measures}))
+                } else {
+                    println!(
+                        "No north star set. Declare measures, then `uh company northstar set ...`."
+                    );
+                    0
+                }
+            }
+            Err(e) => fail(e),
+        },
+        other => fail(format!("unknown northstar subcommand `{other}`")),
+    }
+}
+
+fn cmd_routine(store: &CompanyStore, args: &[String]) -> i32 {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        return help();
+    }
+    let sub = args[0].as_str();
+    let p = match parse(
+        &args[1..],
+        &["--json", "--help"],
+        &[
+            "--name",
+            "--instructions",
+            "--assign",
+            "--every-minutes",
+            "--interval-seconds",
+            "--cron",
+            "--timezone",
+            "--task-title",
+            "--reason",
+        ],
+    ) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match sub {
+        "list" => match store.load() {
+            Ok(st) => {
+                if p.flag("--json") {
+                    print_json(&json!({"items": st.routines, "runs": st.routine_runs}))
+                } else {
+                    if st.routines.is_empty() {
+                        println!("No routines.");
+                    }
+                    for r in &st.routines {
+                        let trigger = if r.trigger_kind == "cron" {
+                            format!("cron {} ({})", r.cron, r.timezone)
+                        } else {
+                            format!("every {}s", r.interval_seconds)
+                        };
+                        println!(
+                            "- {} [{}] {} · agent {} · {} · enabled={} · nextRunMs={}",
+                            r.id,
+                            r.name,
+                            r.instructions.lines().next().unwrap_or(""),
+                            r.agent_id,
+                            trigger,
+                            r.enabled,
+                            r.next_run_ms
+                        );
+                    }
+                    0
+                }
+            }
+            Err(e) => fail(e),
+        },
+        "create" => {
+            let Some(name) = p.val("--name") else {
+                return fail("--name is required");
+            };
+            let instructions = p
+                .val("--instructions")
+                .map(str::to_string)
+                .or_else(|| (!p.pos.is_empty()).then(|| p.pos.join(" ")))
+                .unwrap_or_default();
+            if instructions.trim().is_empty() {
+                return fail("--instructions is required");
+            }
+            let Some(assign) = p.val("--assign") else {
+                return fail("--assign AGENT is required");
+            };
+            let mut args_val = serde_json::Map::new();
+            args_val.insert("name".into(), json!(name));
+            args_val.insert("instructions".into(), json!(instructions));
+            args_val.insert("assignTo".into(), json!(assign));
+            if let Some(v) = p.val("--reason") {
+                args_val.insert("reason".into(), json!(v));
+            }
+            if let Some(v) = p.val("--task-title") {
+                args_val.insert("taskTitle".into(), json!(v));
+            }
+            if let Some(cron) = p.val("--cron") {
+                args_val.insert(
+                    "schedule".into(),
+                    json!({"cron": cron, "timezone": p.val("--timezone").unwrap_or("UTC")}),
+                );
+            } else if let Some(mins) = p.val("--every-minutes") {
+                args_val.insert(
+                    "everyMinutes".into(),
+                    json!(mins.parse::<u64>().unwrap_or(0)),
+                );
+            } else if let Some(secs) = p.val("--interval-seconds") {
+                args_val.insert(
+                    "intervalSeconds".into(),
+                    json!(secs.parse::<u64>().unwrap_or(0)),
+                );
+            } else {
+                return fail("give --every-minutes N, --interval-seconds N or --cron \"...\"");
+            }
+            let res = store.with_state(|st| {
+                let binding = cli_binding("cli", &store.home);
+                crate::company::tools::dispatch(
+                    st,
+                    &binding,
+                    "create_routine",
+                    &Value::Object(args_val),
+                )
+            });
+            match res {
+                Ok(v) => {
+                    if p.flag("--json") {
+                        print_json(&v)
+                    } else {
+                        ui::ok(&format!(
+                            "Created routine {} ({})",
+                            v["id"].as_str().unwrap_or(""),
+                            v["name"].as_str().unwrap_or("")
+                        ));
+                        0
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "delete" => {
+            let Some(rid) = p.pos.first() else {
+                return fail("usage: uh company routine delete <routineId>");
+            };
+            let args_val = json!({"routineId": rid});
+            let res = store.with_state(|st| {
+                let binding = cli_binding("cli", &store.home);
+                crate::company::tools::dispatch(st, &binding, "delete_routine", &args_val)
+            });
+            match res {
+                Ok(v) => {
+                    if p.flag("--json") {
+                        print_json(&v)
+                    } else {
+                        ui::ok(&format!("Deleted routine {rid}"));
+                        0
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+        other => fail(format!("unknown routine subcommand `{other}`")),
+    }
+}
+
+fn cmd_measure(store: &CompanyStore, args: &[String]) -> i32 {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        return help();
+    }
+    let sub = args[0].as_str();
+    let p = match parse(
+        &args[1..],
+        &["--json", "--help"],
+        &["--key", "--name", "--unit", "--better", "--description"],
+    ) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match sub {
+        "list" => match store.load() {
+            Ok(st) => {
+                if p.flag("--json") {
+                    print_json(&json!({"items": st.measures, "readings": st.readings}))
+                } else {
+                    if st.measures.is_empty() {
+                        println!("No measures declared.");
+                    }
+                    for m in &st.measures {
+                        println!(
+                            "- {} ({}) · {} · better {} · {} reading(s)",
+                            m.key,
+                            m.name,
+                            m.unit,
+                            m.better,
+                            st.readings
+                                .iter()
+                                .filter(|r| r.measure_key == m.key)
+                                .count()
+                        );
+                    }
+                    0
+                }
+            }
+            Err(e) => fail(e),
+        },
+        "declare" => {
+            let Some(key) = p.val("--key") else {
+                return fail("--key is required");
+            };
+            let Some(name) = p.val("--name") else {
+                return fail("--name is required");
+            };
+            let mut args_val = serde_json::Map::new();
+            args_val.insert("key".into(), json!(key));
+            args_val.insert("name".into(), json!(name));
+            if let Some(v) = p.val("--unit") {
+                args_val.insert("unit".into(), json!(v));
+            }
+            if let Some(v) = p.val("--better") {
+                args_val.insert("better".into(), json!(v));
+            }
+            if let Some(v) = p.val("--description") {
+                args_val.insert("description".into(), json!(v));
+            }
+            let res = store.with_state(|st| {
+                let binding = cli_binding("cli", &store.home);
+                crate::company::tools::dispatch(
+                    st,
+                    &binding,
+                    "declare_measure",
+                    &Value::Object(args_val),
+                )
+            });
+            match res {
+                Ok(v) => {
+                    if p.flag("--json") {
+                        print_json(&v)
+                    } else {
+                        ui::ok(&format!(
+                            "Declared measure {} ({})",
+                            v["key"].as_str().unwrap_or(""),
+                            v["name"].as_str().unwrap_or("")
+                        ));
+                        0
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+        other => fail(format!("unknown measure subcommand `{other}`")),
+    }
+}
+
+fn cmd_goal(store: &CompanyStore, args: &[String]) -> i32 {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        return help();
+    }
+    let sub = args[0].as_str();
+    let p = match parse(&args[1..], &["--json", "--help"], &["--status"]) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match sub {
+        "list" => match store.load() {
+            Ok(st) => {
+                if p.flag("--json") {
+                    print_json(&json!({"items": st.goals}))
+                } else {
+                    if st.goals.is_empty() {
+                        println!("No goals.");
+                    }
+                    for g in &st.goals {
+                        println!(
+                            "- {} [{}] {} → {} by {} · status {}",
+                            g.id,
+                            g.measure_key,
+                            g.start_value
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "?".into()),
+                            g.target,
+                            g.end_on,
+                            g.status
+                        );
+                    }
+                    0
+                }
+            }
+            Err(e) => fail(e),
+        },
+        other => fail(format!("unknown goal subcommand `{other}`")),
+    }
+}
+
+fn cmd_experiment(store: &CompanyStore, args: &[String]) -> i32 {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        return help();
+    }
+    let sub = args[0].as_str();
+    let p = match parse(&args[1..], &["--json", "--help"], &[]) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match sub {
+        "list" => match store.load() {
+            Ok(st) => {
+                if p.flag("--json") {
+                    print_json(&json!({"items": st.experiments}))
+                } else {
+                    if st.experiments.is_empty() {
+                        println!("No experiments.");
+                    }
+                    for e in &st.experiments {
+                        println!(
+                            "- {} [{}] {} · measure {} · values {:?} · reviewOn {}",
+                            e.id, e.status, e.question, e.measure_key, e.values, e.review_on
+                        );
+                    }
+                    0
+                }
+            }
+            Err(e) => fail(e),
+        },
+        other => fail(format!("unknown experiment subcommand `{other}`")),
     }
 }
 
