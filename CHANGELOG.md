@@ -35,7 +35,7 @@ Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loo
 - **Tests/docs:** 7 harness unit tests (config validation, CLI args, stream parsers, env identity,
   availability) and 4 company end-to-end tests (process env/stdin/args + key hash; no-harness gate,
   process failure and HTTP webhook; fake Claude CLI updating a task through MCP; fake Codex CLI
-  args/usage/billing); full suite 460 tests (366 unit + 75 CLI + 11 company + 1 emulator + 1
+  args/usage/billing); full suite 461 tests (366 unit + 75 CLI + 11 company + 2 emulator + 1
   integration + 6 property). Docs updated in `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
 
 ### Hardened `diesel.parts` emulator
@@ -62,12 +62,21 @@ Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loo
   ($276.14/day, 6-day streak, cumulative $219.88); final totals 48/48 tasks, 95 readings, 3
   documents, $119 refunds, 7 support tickets, $440 ad spend, 1 stockout day/6 lost orders, 1
   restock order.
-- **Regression test:** asserts day ≤ 20, net ≥ target, cumulative ≥ 0, streak ≥ 3, goal met,
-  headline B, outage days ≥ 2, review changes ≥ 1, skills ≥ 1, stockout days ≥ 1, lost orders ≥ 1,
-  restock orders ≥ 1, refunds > 0, support tickets ≥ 1, ad spend > 0, final ad budget ≤ $100,
-  supplier `northstar-parts`, repriced, final inventory > 0, readings ≥ 90, tasks ≥ 45 all done.
-  Docs updated in `docs/DIESEL_PARTS_EMULATOR.md`, `docs/COMPANY.md`, `docs/ARCHITECTURE.md`,
-  README.
+- **Optional APIs:** `DIESEL_EMULATOR_DIRECTOR_URL` (+ `DIESEL_EMULATOR_DIRECTOR_API_KEY`) POSTs a
+  per-day world/company snapshot and accepts JSON shock events (`demand_shock`, `cost_shock`,
+  `ad_efficiency`, `refund_wave`, `support_wave`, `inventory_loss`, `checkout_outage`) applied to
+  that day and surfaced in `external-feedback`; `DIESEL_EMULATOR_LLM_BASE_URL` /
+  `DIESEL_EMULATOR_LLM_MODEL` / `DIESEL_EMULATOR_LLM_PROVIDER` points `uh_local` agents at a real
+  Ollama/OpenAI-compatible API instead of the scripted model server; `DIESEL_EMULATOR_MAX_DAYS`
+  bounds runs. `EmulatorOptions`/`run_diesel_parts_emulator_with_options` expose the same hooks
+  programmatically.
+- **Regression tests:** deterministic run asserts day ≤ 20, net ≥ target, cumulative ≥ 0, streak
+  ≥ 3, goal met, headline B, outage days ≥ 2, review changes ≥ 1, skills ≥ 1, stockout days ≥ 1,
+  lost orders ≥ 1, restock orders ≥ 1, refunds > 0, support tickets ≥ 1, ad spend > 0, final ad
+  budget ≤ $100, supplier `northstar-parts`, repriced, final inventory > 0, readings ≥ 90, tasks
+  ≥ 45 all done; a second test injects a day-10 demand shock through a local director API and
+  asserts success by day 25 with `director_events == 1`. Docs updated in
+  `docs/DIESEL_PARTS_EMULATOR.md`, `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
 
 ## v0.30.0 — `uh company` M1a/M1b loops (55 tools), routines/skills/goals/experiments + diesel.parts emulator
 

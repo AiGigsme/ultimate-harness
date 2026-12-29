@@ -11,7 +11,7 @@ fn main() {
     match emulator::run_diesel_parts_emulator() {
         Ok(report) => {
             println!(
-                "\nEmulator report: success={} day={} net=${:.2} cumulative=${:.2} streak={} target=${:.2} goal={} headline={} tasks={}/{} readings={} experiments={} outage_days={} review_changes={} skills_written={} stockout_days={} stockout_lost={:.0} restock_orders={} refunds=${:.2} support_tickets={} ad_spend=${:.2} ad_budget=${:.0} supplier={} repriced={} inventory={} home={}",
+                "\nEmulator report: success={} day={} net=${:.2} cumulative=${:.2} streak={} target=${:.2} goal={} headline={} tasks={}/{} readings={} experiments={} outage_days={} review_changes={} skills_written={} stockout_days={} stockout_lost={:.0} restock_orders={} refunds=${:.2} support_tickets={} ad_spend=${:.2} ad_budget=${:.0} supplier={} repriced={} inventory={} director_events={} home={}",
                 report.success,
                 report.day,
                 report.final_net_profit_usd,
@@ -37,6 +37,7 @@ fn main() {
                 report.final_supplier,
                 report.repriced,
                 report.final_inventory_units,
+                report.director_events,
                 report.home.display()
             );
         }

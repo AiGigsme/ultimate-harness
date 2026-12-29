@@ -241,18 +241,21 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
   paid ads with diminishing returns ($160/day ROAS 3.27 cut to $60/day ROAS 6.55). Goal met on day
   19 (`$276.14/day`, 6-day streak, cumulative `$219.88`); final totals 48/48 tasks, 95 readings,
   3 documents, $119 refunds, 7 support tickets, $440 ad spend. The scripted model only consumes
-  company state/documents via tools, never hidden world struct. `tests/diesel_parts_emulator.rs`
-  runs the same simulation under `cargo test` and asserts all of these outcomes.
+  company state/documents via tools, never hidden world struct. Optional external APIs:
+  `DIESEL_EMULATOR_DIRECTOR_URL` receives a per-day world/company snapshot and returns shock events
+  (demand/cost/ads/refunds/support/inventory/outage); `DIESEL_EMULATOR_LLM_BASE_URL` points the
+  agents at a real model API instead of the scripted server. `tests/diesel_parts_emulator.rs` has 2
+  tests covering the deterministic run and a local challenge-director shock.
 
 ## Verification (v0.30.0 + external harness adapters on main)
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --locked` — 460 tests on main after external harness adapters: 366 unit (57
-  company), 75 CLI, 11 company end-to-end (scripted local model HTTP server, MCP stdio, multi-run
-  review→changes→approval loop, scheduled-wake due timing, routine create+fire, process harness
-  env/stdin/args + key hash, no-harness gate + process failure + HTTP webhook, fake Claude CLI
-  updating a task through MCP, fake Codex CLI args/usage/billing), 1 diesel.parts emulator, 1
+- `cargo test --locked` — 461 tests on main after external harness adapters and emulator API hooks:
+  366 unit (57 company), 75 CLI, 11 company end-to-end (scripted local model HTTP server, MCP stdio,
+  multi-run review→changes→approval loop, scheduled-wake due timing, routine create+fire, process
+  harness env/stdin/args + key hash, no-harness gate + process failure + HTTP webhook, fake Claude
+  CLI updating a task through MCP, fake Codex CLI args/usage/billing), 2 diesel.parts emulator, 1
   integration, 6 property. Company unit coverage includes cron next-time, routine overlap/paused
   refusal, experiment review-job creation, skills versions/edit, measures/readings/north star/goals,
   experiment medians/decisions, harness validation/args/stream parsers/env identity/availability.

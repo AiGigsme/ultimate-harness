@@ -1416,8 +1416,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 366 unit + 75 end-to-end CLI + 11 company end-to-end + 1 emulator + 1 integration + 6 property tests
-  (**460 total** on main after external harness adapters; v0.30.0 shipped 449); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
+- **Tests:** 366 unit + 75 end-to-end CLI + 11 company end-to-end + 2 emulator + 1 integration + 6 property tests
+  (**461 total** on main after external harness adapters and emulator API hooks; v0.30.0 shipped 449); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
   (`sandbox-exec`) and Linux; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
@@ -1427,7 +1427,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   harness adapters (`claude_local`, `codex_local`, `process`, `http`), stdio MCP, read-only
   dashboard, and the hardened `diesel_parts_emulator` loop test app (review changes, checkout
   outage, noisy A/B, inventory stockouts/restock, diminishing-returns ads, refunds/support tickets,
-  supplier price shock + reprice, sustained-profitability goal); bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
+  supplier price shock + reprice, sustained-profitability goal, optional challenge-director API and
+  external model API); bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
   rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,
   `bubblewrap`, Docker); deterministic plays and repair loops; MCP server **and** MCP client;

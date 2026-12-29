@@ -1620,15 +1620,18 @@ Surfaces and wiring:
   ads with diminishing returns, $160/day ROAS 3.27 cut to $60/day ROAS 6.55 → winning B headline →
   6-day profitable streak + cumulative loss recovery → goal met day 19 at $276.14/day) through the
   real scheduler/routines/tools/readings/experiments/reviews with a scripted local model server
-  that only sees company state/tool results, never hidden world state; documented in
+  that only sees company state/tool results, never hidden world state; optional external APIs:
+  `DIESEL_EMULATOR_DIRECTOR_URL` pulls per-day challenge shock events (demand/cost/ad/refund/
+  support/inventory/outage) from a webhook snapshot, and `DIESEL_EMULATOR_LLM_BASE_URL` swaps the
+  scripted model server for a real `uh_local` model endpoint. Documented in
   `docs/DIESEL_PARTS_EMULATOR.md`.
 - Validation: 57 company unit tests (including harness validation/args/stream parsers/env
   identity/availability) + `tests/company.rs` (11 e2e tests with scripted local model server,
   review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio, process harness
   env/stdin/key, no-harness gate, process failure, HTTP webhook, fake Claude CLI updating a task
-  through MCP, fake Codex CLI args/usage/billing) and `tests/diesel_parts_emulator.rs` (the
-  diesel.parts loop emulator); full suite 460 tests (366 unit + 75 CLI + 11 company + 1 emulator +
-  1 integration + 6 property), release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a
+  through MCP, fake Codex CLI args/usage/billing) and `tests/diesel_parts_emulator.rs` (2 tests:
+  deterministic loop + external director shock); full suite 461 tests (366 unit + 75 CLI + 11
+  company + 2 emulator + 1 integration + 6 property), release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a
   live standalone Ollama `gpt-oss:20b` run completing a task via `flywheel_add_comment` +
   `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,

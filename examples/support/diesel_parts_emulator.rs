@@ -265,6 +265,7 @@ struct DailyMetrics {
     supplier: String,
     returns_policy_enabled: bool,
     support_center_enabled: bool,
+    shock_note: Option<String>,
     choice: Option<String>,
     winning_headline: Option<String>,
 }
@@ -294,6 +295,147 @@ struct HistoryRow {
     goal: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EmulatorOptions {
+    pub home: Option<PathBuf>,
+    pub max_days: Option<u32>,
+    pub director_url: Option<String>,
+    pub director_api_key: Option<String>,
+    pub llm_base_url: Option<String>,
+    pub llm_model: Option<String>,
+    pub llm_provider: Option<String>,
+}
+
+impl EmulatorOptions {
+    pub fn from_env() -> Self {
+        let env = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            home: env("DIESEL_EMULATOR_HOME").map(PathBuf::from),
+            max_days: env("DIESEL_EMULATOR_MAX_DAYS").and_then(|v| v.parse().ok()),
+            director_url: env("DIESEL_EMULATOR_DIRECTOR_URL"),
+            director_api_key: env("DIESEL_EMULATOR_DIRECTOR_API_KEY"),
+            llm_base_url: env("DIESEL_EMULATOR_LLM_BASE_URL"),
+            llm_model: env("DIESEL_EMULATOR_LLM_MODEL"),
+            llm_provider: env("DIESEL_EMULATOR_LLM_PROVIDER"),
+        }
+    }
+}
+
+fn default_days() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ChallengeEvent {
+    DemandShock {
+        pct: f64,
+        #[serde(default = "default_days")]
+        days: u32,
+        #[serde(default)]
+        note: String,
+    },
+    CostShock {
+        multiplier: f64,
+        #[serde(default = "default_days")]
+        days: u32,
+        #[serde(default)]
+        note: String,
+    },
+    AdEfficiency {
+        multiplier: f64,
+        #[serde(default = "default_days")]
+        days: u32,
+        #[serde(default)]
+        note: String,
+    },
+    RefundWave {
+        delta: f64,
+        #[serde(default = "default_days")]
+        days: u32,
+        #[serde(default)]
+        note: String,
+    },
+    SupportWave {
+        tickets: u32,
+        #[serde(default = "default_days")]
+        days: u32,
+        #[serde(default)]
+        note: String,
+    },
+    InventoryLoss {
+        units: u32,
+        #[serde(default)]
+        note: String,
+    },
+    CheckoutOutage {
+        days: u32,
+        #[serde(default)]
+        note: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ActiveShock {
+    kind: String,
+    amount: f64,
+    tickets: u32,
+    from_day: u32,
+    until_day: u32,
+    note: String,
+}
+
+#[derive(Clone, Debug)]
+struct DirectorClient {
+    url: String,
+    api_key: Option<String>,
+}
+
+impl DirectorClient {
+    fn from_options(opts: &EmulatorOptions) -> Option<Self> {
+        opts.director_url.as_ref().map(|url| Self {
+            url: url.clone(),
+            api_key: opts.director_api_key.clone(),
+        })
+    }
+
+    fn fetch(&self, payload: &Value) -> Result<Vec<ChallengeEvent>, String> {
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if let Some(key) = &self.api_key {
+            headers.push(("Authorization".to_string(), format!("Bearer {key}")));
+        }
+        let response = harness::http::post_json(
+            &self.url,
+            &headers,
+            &payload.to_string(),
+            Duration::from_secs(15),
+        )?;
+        if !(200..300).contains(&response.status) {
+            return Err(format!("director API answered HTTP {}", response.status));
+        }
+        let value: Value = serde_json::from_str(&response.body)
+            .map_err(|e| format!("director API returned invalid JSON: {e}"))?;
+        let events = if value.is_array() {
+            value
+        } else {
+            value.get("events").cloned().ok_or_else(|| {
+                "director API response must be an array or {\"events\": [...]}".to_string()
+            })?
+        };
+        let array = events
+            .as_array()
+            .ok_or_else(|| "director API events must be an array".to_string())?
+            .clone();
+        serde_json::from_value::<Vec<ChallengeEvent>>(Value::Array(array))
+            .map_err(|e| format!("director API returned an invalid event: {e}"))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EmulatorReport {
     pub success: bool,
@@ -321,6 +463,7 @@ pub struct EmulatorReport {
     pub final_supplier: String,
     pub repriced: bool,
     pub final_inventory_units: u32,
+    pub director_events: usize,
     pub home: PathBuf,
 }
 
@@ -360,6 +503,7 @@ struct World {
     total_refunds_usd: f64,
     total_support_tickets: u32,
     total_ad_spend_usd: f64,
+    shocks: Vec<ActiveShock>,
 }
 
 impl World {
@@ -392,20 +536,75 @@ fn day_noise(day: u32) -> f64 {
 fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
     let spec = world.site.clone();
     let noise = day_noise(day);
+    let day_shocks: Vec<ActiveShock> = world
+        .shocks
+        .iter()
+        .filter(|s| s.from_day <= day && day <= s.until_day)
+        .cloned()
+        .collect();
+    let demand_multiplier: f64 = day_shocks
+        .iter()
+        .filter(|s| s.kind == "demand")
+        .map(|s| (1.0 + s.amount).max(0.0))
+        .product();
+    let cost_shock_multiplier: f64 = day_shocks
+        .iter()
+        .filter(|s| s.kind == "cost")
+        .map(|s| s.amount.max(0.0))
+        .product();
+    let ad_efficiency_multiplier: f64 = day_shocks
+        .iter()
+        .filter(|s| s.kind == "ad")
+        .map(|s| s.amount.max(0.0))
+        .product();
+    let refund_delta: f64 = day_shocks
+        .iter()
+        .filter(|s| s.kind == "refund")
+        .map(|s| s.amount)
+        .sum();
+    let support_extra: u32 = day_shocks
+        .iter()
+        .filter(|s| s.kind == "support")
+        .map(|s| s.tickets)
+        .sum();
+    let forced_outage = day_shocks.iter().any(|s| s.kind == "outage");
+    let shock_note = if day_shocks.is_empty() {
+        None
+    } else {
+        Some(
+            day_shocks
+                .iter()
+                .map(|s| {
+                    if s.note.trim().is_empty() {
+                        s.kind.clone()
+                    } else {
+                        format!("{} ({})", s.kind, s.note)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
     let storefront_live = !spec.redirect_enabled && spec.storefront_enabled;
     let ad_budget = spec.ad_daily_budget_usd.max(0.0);
-    let base_visitors = (420.0 + f64::from(spec.seo_pages.min(8)) * 30.0) * noise;
+    let base_visitors =
+        (420.0 + f64::from(spec.seo_pages.min(8)) * 30.0) * noise * demand_multiplier;
     let paid_visitors = if storefront_live {
-        AD_VISITORS_PER_SQRT_DOLLAR * ad_budget.sqrt() * noise
+        AD_VISITORS_PER_SQRT_DOLLAR
+            * ad_efficiency_multiplier
+            * ad_budget.sqrt()
+            * noise
+            * demand_multiplier
     } else {
         0.0
     };
     let visitors = base_visitors + paid_visitors;
     let outage_active = storefront_live
-        && spec.checkout_enabled
-        && day >= OUTAGE_START_DAY
-        && spec.checkout_release < CHECKOUT_RELEASE_FIXED;
-    let supplier_cost_multiplier = if day >= SUPPLIER_PRICE_CHANGE_DAY {
+        && ((spec.checkout_enabled
+            && day >= OUTAGE_START_DAY
+            && spec.checkout_release < CHECKOUT_RELEASE_FIXED)
+            || forced_outage);
+    let supplier_base_multiplier = if day >= SUPPLIER_PRICE_CHANGE_DAY {
         if spec.supplier == ALT_SUPPLIER {
             1.12
         } else {
@@ -414,6 +613,7 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
     } else {
         1.0
     };
+    let supplier_cost_multiplier = supplier_base_multiplier * cost_shock_multiplier;
     let mut engaged_sessions = 0.0;
     let mut orders = 0.0;
     let mut revenue = 0.0;
@@ -527,11 +727,11 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
         };
         paid_orders = paid_demand * paid_ratio;
         ad_revenue = paid_orders * avg_price;
-        let refund_rate = if spec.returns_policy_enabled && spec.trust_signals {
+        let refund_rate = (if spec.returns_policy_enabled && spec.trust_signals {
             0.03
         } else {
             0.10
-        };
+        }) + refund_delta;
         refunded_orders = if orders > 0.0 {
             (orders * refund_rate + 0.5).floor() as u32
         } else {
@@ -550,7 +750,7 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
         };
         let extra_tickets =
             if stockout_lost > 0.0 { 2 } else { 0 } + if outage_active { 2 } else { 0 };
-        support_tickets = order_tickets + extra_tickets;
+        support_tickets = order_tickets + extra_tickets + support_extra;
         support_cost = support_tickets as f64 * SUPPORT_COST_PER_TICKET;
     }
     let net = revenue
@@ -587,6 +787,7 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
         0.0
     };
     let ad_contribution = paid_orders * (avg_price - avg_cost - 6.0) - ad_spend;
+    world.shocks.retain(|s| s.until_day > day);
     DailyMetrics {
         day,
         visitors,
@@ -628,6 +829,7 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
         supplier: spec.supplier.clone(),
         returns_policy_enabled: spec.returns_policy_enabled,
         support_center_enabled: spec.support_center_enabled,
+        shock_note,
         choice: world.current_choice.clone(),
         winning_headline: world.winning_headline.clone(),
     }
@@ -635,6 +837,9 @@ fn compute_metrics(day: u32, world: &mut World) -> DailyMetrics {
 
 fn feedback_body(m: &DailyMetrics) -> String {
     let mut signals: Vec<String> = Vec::new();
+    if let Some(note) = &m.shock_note {
+        signals.push(format!("External director shock active: {note}."));
+    }
     if m.outage_active {
         signals.push("Payment provider outage: checkout returns HTTP 500 and no orders can complete. Fix the checkout release.".to_string());
     }
@@ -715,8 +920,9 @@ fn feedback_body(m: &DailyMetrics) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "Simulated outside-world feedback — day {}\n\nredirect: {}\nstorefront: {}\nproducts: {}\ncheckout: {}\ntrust_signals: {}\nseo_pages: {}\ncheckout_release: {}\nreturns_policy_enabled: {}\nsupport_center_enabled: {}\nheadline: {}\nchoice: {}\nwinning_headline: {}\nvisitors: {:.2}\nengaged_sessions: {:.0}\norders: {:.0}\nrevenue_usd: {:.2}\ncogs_usd: {:.2}\nshipping_usd: {:.2}\nrefunded_orders: {}\nrefunds_usd: {:.2}\nsupport_tickets: {}\nsupport_cost_usd: {:.2}\nad_budget_usd: {:.2}\nad_spend_usd: {:.2}\npaid_visitors: {:.0}\npaid_orders: {:.1}\nad_revenue_usd: {:.2}\nad_roas: {:.2}\nad_contribution_usd: {:.2}\ninventory_units: {}\npending_inventory_units: {}\npending_inventory_arrival_day: {}\nstockout: {}\nstockout_lost_orders: {:.2}\nlow_stock: {}\nsupplier: {}\nsupplier_cost_multiplier: {:.2}\nnet_profit_usd: {:.2}\ncumulative_net_usd: {:.2}\nprofitable_streak: {}\noutage: {}\n\nSignal:\n{}",
+        "Simulated outside-world feedback — day {}\n\nexternal_shocks: {}\nredirect: {}\nstorefront: {}\nproducts: {}\ncheckout: {}\ntrust_signals: {}\nseo_pages: {}\ncheckout_release: {}\nreturns_policy_enabled: {}\nsupport_center_enabled: {}\nheadline: {}\nchoice: {}\nwinning_headline: {}\nvisitors: {:.2}\nengaged_sessions: {:.0}\norders: {:.0}\nrevenue_usd: {:.2}\ncogs_usd: {:.2}\nshipping_usd: {:.2}\nrefunded_orders: {}\nrefunds_usd: {:.2}\nsupport_tickets: {}\nsupport_cost_usd: {:.2}\nad_budget_usd: {:.2}\nad_spend_usd: {:.2}\npaid_visitors: {:.0}\npaid_orders: {:.1}\nad_revenue_usd: {:.2}\nad_roas: {:.2}\nad_contribution_usd: {:.2}\ninventory_units: {}\npending_inventory_units: {}\npending_inventory_arrival_day: {}\nstockout: {}\nstockout_lost_orders: {:.2}\nlow_stock: {}\nsupplier: {}\nsupplier_cost_multiplier: {:.2}\nnet_profit_usd: {:.2}\ncumulative_net_usd: {:.2}\nprofitable_streak: {}\noutage: {}\n\nSignal:\n{}",
         m.day,
+        m.shock_note.as_deref().unwrap_or("-"),
         m.redirect_enabled,
         m.storefront_enabled,
         m.products,
@@ -988,11 +1194,16 @@ fn begin_day(
     Ok(metrics)
 }
 
-fn setup_company(store: &CompanyStore, base_url: &str) -> Result<(), String> {
+fn setup_company(
+    store: &CompanyStore,
+    base_url: &str,
+    provider: &str,
+    model: &str,
+) -> Result<(), String> {
     store.init("Diesel Parts Co", Some("DIESEL"))?;
     let cfg = json!({
-        "provider": "ollama",
-        "model": "emulator-brain",
+        "provider": provider,
+        "model": model,
         "base_url": base_url,
         "max_steps": 20,
         "timeout_secs": 30
@@ -2114,37 +2325,247 @@ fn decide_brain(messages: &[Value], state: &CompanyState) -> Value {
 
 // ---------------------------------- main ----------------------------------
 
+fn clamp_shock_days(days: u32) -> u32 {
+    days.clamp(1, 30)
+}
+
+fn apply_challenge_events(
+    world: &Arc<Mutex<World>>,
+    day: u32,
+    events: &[ChallengeEvent],
+) -> Result<(), String> {
+    let mut w = world
+        .lock()
+        .map_err(|_| "world lock poisoned".to_string())?;
+    for event in events {
+        match event {
+            ChallengeEvent::DemandShock { pct, days, note } => {
+                let days = clamp_shock_days(*days);
+                w.shocks.push(ActiveShock {
+                    kind: "demand".into(),
+                    amount: (*pct / 100.0).clamp(-1.0, 3.0),
+                    tickets: 0,
+                    from_day: day,
+                    until_day: day.saturating_add(days.saturating_sub(1)),
+                    note: note.clone(),
+                });
+            }
+            ChallengeEvent::CostShock {
+                multiplier,
+                days,
+                note,
+            } => {
+                let days = clamp_shock_days(*days);
+                w.shocks.push(ActiveShock {
+                    kind: "cost".into(),
+                    amount: multiplier.clamp(0.0, 10.0),
+                    tickets: 0,
+                    from_day: day,
+                    until_day: day.saturating_add(days.saturating_sub(1)),
+                    note: note.clone(),
+                });
+            }
+            ChallengeEvent::AdEfficiency {
+                multiplier,
+                days,
+                note,
+            } => {
+                let days = clamp_shock_days(*days);
+                w.shocks.push(ActiveShock {
+                    kind: "ad".into(),
+                    amount: multiplier.clamp(0.0, 10.0),
+                    tickets: 0,
+                    from_day: day,
+                    until_day: day.saturating_add(days.saturating_sub(1)),
+                    note: note.clone(),
+                });
+            }
+            ChallengeEvent::RefundWave { delta, days, note } => {
+                let days = clamp_shock_days(*days);
+                w.shocks.push(ActiveShock {
+                    kind: "refund".into(),
+                    amount: delta.clamp(-0.5, 1.0),
+                    tickets: 0,
+                    from_day: day,
+                    until_day: day.saturating_add(days.saturating_sub(1)),
+                    note: note.clone(),
+                });
+            }
+            ChallengeEvent::SupportWave {
+                tickets,
+                days,
+                note,
+            } => {
+                let days = clamp_shock_days(*days);
+                w.shocks.push(ActiveShock {
+                    kind: "support".into(),
+                    amount: 0.0,
+                    tickets: *tickets,
+                    from_day: day,
+                    until_day: day.saturating_add(days.saturating_sub(1)),
+                    note: note.clone(),
+                });
+            }
+            ChallengeEvent::InventoryLoss { units, note } => {
+                w.inventory_units = w.inventory_units.saturating_sub(*units);
+                w.shocks.push(ActiveShock {
+                    kind: "inventory_loss".into(),
+                    amount: f64::from(*units),
+                    tickets: 0,
+                    from_day: day,
+                    until_day: day,
+                    note: note.clone(),
+                });
+            }
+            ChallengeEvent::CheckoutOutage { days, note } => {
+                let days = clamp_shock_days(*days);
+                w.shocks.push(ActiveShock {
+                    kind: "outage".into(),
+                    amount: 0.0,
+                    tickets: 0,
+                    from_day: day,
+                    until_day: day.saturating_add(days.saturating_sub(1)),
+                    note: note.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn director_payload(
+    day: u32,
+    max_days: u32,
+    store: &CompanyStore,
+    world: &Arc<Mutex<World>>,
+) -> Result<Value, String> {
+    let state = store.load()?;
+    let w = world
+        .lock()
+        .map_err(|_| "world lock poisoned".to_string())?;
+    let tasks_done = state
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Done)
+        .count();
+    let feedback_revision = state
+        .documents
+        .iter()
+        .find(|d| d.owner_kind == "company" && d.key == "external-feedback")
+        .map(|d| d.revision)
+        .unwrap_or(0);
+    Ok(json!({
+        "day": day,
+        "max_days": max_days,
+        "instructions": "You are the outside-world challenge director for a diesel-parts store simulation. Return JSON {\"events\":[...]} with zero or more events for today. Event kinds: demand_shock{pct,days,note}; cost_shock{multiplier,days,note}; ad_efficiency{multiplier,days,note}; refund_wave{delta,days,note}; support_wave{tickets,days,note}; inventory_loss{units,note}; checkout_outage{days,note}. Use {\"events\":[]} for no extra challenge.",
+        "world": {
+            "inventory_units": w.inventory_units,
+            "pending_inventory_units": w.pending_po.iter().map(|p| p.units).sum::<u32>(),
+            "cumulative_net_usd": w.cumulative_net_usd,
+            "profitable_streak": w.profitable_streak,
+            "site": w.site,
+            "today": w.today,
+            "history": w.history,
+        },
+        "company": {
+            "tasks_total": state.tasks.len(),
+            "tasks_done": tasks_done,
+            "goals": state.goals.iter().map(|g| json!({
+                "id": g.id,
+                "title": g.title,
+                "status": g.status,
+                "measureKey": g.measure_key,
+                "target": g.target,
+                "decisionReason": g.decision_reason,
+            })).collect::<Vec<_>>(),
+            "experiments": state.experiments.iter().map(|e| json!({
+                "id": e.id,
+                "status": e.status,
+                "reviewOn": e.review_on,
+                "chosenValue": e.chosen_value,
+            })).collect::<Vec<_>>(),
+            "feedback_revision": feedback_revision,
+        }
+    }))
+}
+
 pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind scripted model server: {e}"))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| format!("scripted model address: {e}"))?;
-    let base_url = format!("http://{addr}/v1");
+    run_diesel_parts_emulator_with_options(EmulatorOptions::from_env())
+}
+
+pub fn run_diesel_parts_emulator_with_options(
+    opts: EmulatorOptions,
+) -> Result<EmulatorReport, String> {
     let unique = format!(
         "uh-diesel-emulator-{}-{}",
         std::process::id(),
         harness::util::unix_millis()
     );
-    let home = std::env::var("DIESEL_EMULATOR_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join(unique));
+    let home = opts
+        .home
+        .clone()
+        .or_else(|| {
+            std::env::var("DIESEL_EMULATOR_HOME")
+                .ok()
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(unique));
     if home.exists() {
         std::fs::remove_dir_all(&home).map_err(|e| format!("reset {}: {e}", home.display()))?;
     }
     std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let store = CompanyStore::new(home.clone());
     let world = Arc::new(Mutex::new(World::new()));
-    let ctx = ServerCtx { home: home.clone() };
-    thread::spawn(move || serve_scripted(listener, ctx));
-    setup_company(&store, &base_url)?;
+    let (base_url, provider, model) = if let Some(url) = opts.llm_base_url.clone() {
+        (
+            url,
+            opts.llm_provider
+                .clone()
+                .unwrap_or_else(|| "ollama".to_string()),
+            opts.llm_model
+                .clone()
+                .unwrap_or_else(|| "emulator-brain".to_string()),
+        )
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("bind scripted model server: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("scripted model address: {e}"))?;
+        let ctx = ServerCtx { home: home.clone() };
+        thread::spawn(move || serve_scripted(listener, ctx));
+        (
+            format!("http://{addr}/v1"),
+            "ollama".to_string(),
+            "emulator-brain".to_string(),
+        )
+    };
+    setup_company(&store, &base_url, &provider, &model)?;
+    let director = DirectorClient::from_options(&opts);
     println!("diesel.parts emulator — home {}", home.display());
+    if director.is_some() {
+        println!("challenge director API: enabled");
+    }
+    if opts.llm_base_url.is_some() {
+        println!("external model API: {base_url} (provider {provider}, model {model})");
+    }
     println!(
         "day | redir | prod | chk | rel | trust | seo | choice | inv | stock | orders | revenue | refunds | tix | ads | roas | net | cum | strk | supplier | out | runs | experiment | goal"
     );
-    let max_days = 30u32;
+    let max_days = opts.max_days.unwrap_or(30).clamp(1, 365);
     let mut succeeded = false;
+    let mut director_events = 0usize;
     for day in 1..=max_days {
+        if let Some(client) = &director {
+            let payload = director_payload(day, max_days, &store, &world)?;
+            let events = client
+                .fetch(&payload)
+                .map_err(|e| format!("director API error on day {day}: {e}"))?;
+            if !events.is_empty() {
+                director_events += events.len();
+                apply_challenge_events(&world, day, &events)?;
+            }
+        }
         let m = begin_day(&store, &world, day)?;
         let report = tick_once(&store, None)?;
         let state = store.load()?;
@@ -2333,6 +2754,7 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
         .map_err(|_| "world lock poisoned".to_string())?
         .clone();
     println!("  checkout outage days: {}", world_snapshot.outage_days);
+    println!("  director events injected: {director_events}");
     println!("  review changes requested: {review_changes_requested}");
     println!("  skills written: {skills_written}");
     println!(
@@ -2436,6 +2858,7 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
         final_supplier,
         repriced,
         final_inventory_units,
+        director_events,
         home,
     })
 }

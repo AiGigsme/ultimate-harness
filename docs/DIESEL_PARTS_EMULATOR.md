@@ -116,6 +116,81 @@ Final totals: 48/48 tasks done, 95 readings, 3 company documents (`diesel-site-s
 `northstar-parts` with repriced catalog, final inventory 169 units, approved headline
 `Diesel Parts In Stock`.
 
+
+## External APIs (optional)
+
+The default run is fully offline and deterministic. Two optional API hooks let you make the loop
+less predictable and harder:
+
+### Challenge director API
+
+Set `DIESEL_EMULATOR_DIRECTOR_URL` (optional bearer key in `DIESEL_EMULATOR_DIRECTOR_API_KEY`)
+and the emulator POSTs a snapshot at the start of every simulated day, before that day's metrics
+are computed:
+
+```json
+{
+  "day": 10,
+  "max_days": 30,
+  "instructions": "Return JSON {\"events\":[...]}; event kinds: ...",
+  "world": {"inventory_units": 10, "cumulative_net_usd": -1167, "site": {...}, "today": {...}, "history": [...]},
+  "company": {"tasks_total": 24, "tasks_done": 20, "goals": [...], "experiments": [...], "feedback_revision": 10}
+}
+```
+
+The endpoint returns `{"events":[...]}` (or a bare array). Each event is applied to the day/world:
+
+| Event | Fields | Effect |
+|---|---|---|
+| `demand_shock` | `pct`, `days`, `note` | multiplies organic + paid traffic by `1 + pct/100` for `days` days (e.g. `-25` for competitor price war) |
+| `cost_shock` | `multiplier`, `days`, `note` | multiplies parts cost for `days` days |
+| `ad_efficiency` | `multiplier`, `days`, `note` | scales paid-ad traffic efficiency (e.g. `0.6` for ad platform inflation) |
+| `refund_wave` | `delta`, `days`, `note` | adds to the refund rate (e.g. `0.08`) |
+| `support_wave` | `tickets`, `days`, `note` | adds support tickets per day |
+| `inventory_loss` | `units`, `note` | immediately removes units from inventory |
+| `checkout_outage` | `days`, `note` | forces checkout outage for `days` days |
+
+Events appear in the `external-feedback` document (`external_shocks:` plus a Signal line) so the
+team sees them like any other outside-world signal. A failed/invalid director response fails the
+run with the day and error; the report exposes `director_events` as the number injected. The
+regression test `diesel_parts_emulator_accepts_external_director_shock` runs the loop with a local
+director server injecting a day-10 competitor demand shock.
+
+You can point the director at any service, including an LLM wrapper that reads the snapshot and
+returns JSON events. The API is pull-based (one POST per simulated day), so no inbound port or
+callback is required.
+
+### External model API
+
+By default the three agents use the local scripted model server. To let a real model drive the
+company, set:
+
+```bash
+DIESEL_EMULATOR_LLM_BASE_URL=http://127.0.0.1:11434/v1  # or hosted OpenAI-compatible base URL
+DIESEL_EMULATOR_LLM_MODEL=gpt-oss:20b
+DIESEL_EMULATOR_LLM_PROVIDER=ollama                     # provider id understood by uh_local
+DIESEL_EMULATOR_MAX_DAYS=45
+cargo run --release --example diesel_parts_emulator
+```
+
+When `DIESEL_EMULATOR_LLM_BASE_URL` is set, the emulator skips its scripted model server and points
+the real `uh_local` agents at that endpoint (configure provider keys with `uh keys` or standard
+environment credentials). The world, tool catalog, feedback documents and director hooks stay the
+same; the model's choices are no longer scripted, so runs can fail, wander or take longer — use
+`DIESEL_EMULATOR_MAX_DAYS` to bound them.
+
+### Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `DIESEL_EMULATOR_HOME` | Override persistent state directory |
+| `DIESEL_EMULATOR_MAX_DAYS` | Simulated day cap (default 30) |
+| `DIESEL_EMULATOR_DIRECTOR_URL` | Enable per-day challenge API POSTs |
+| `DIESEL_EMULATOR_DIRECTOR_API_KEY` | Optional bearer token for the director API |
+| `DIESEL_EMULATOR_LLM_BASE_URL` | Use an external OpenAI-compatible/Ollama API instead of the scripted model |
+| `DIESEL_EMULATOR_LLM_MODEL` | Model id for the external API |
+| `DIESEL_EMULATOR_LLM_PROVIDER` | UH provider id for the external API (default `ollama`) |
+
 ## What this exercises
 
 - Real `tick_once` scheduler with routine materialization, assigned wakes, task creation,
@@ -131,13 +206,15 @@ Final totals: 48/48 tasks done, 95 readings, 3 company documents (`diesel-site-s
   ROAS-driven budget cut; refunds/support tickets with policy fixes; supplier price shock with
   supplier switch + catalog reprice; checkout outage hotfix; noisy demand; contaminated experiment
   medians; sustained profitability + cumulative loss recovery.
-- Regression test (`tests/diesel_parts_emulator.rs`) asserts day ≤ 20, net ≥ target, cumulative ≥ 0,
-  streak ≥ 3, goal met, headline B, outage days ≥ 2, review changes ≥ 1, skill ≥ 1, stockout days
-  ≥ 1, lost orders ≥ 1, restock orders ≥ 1, refunds > 0, support tickets ≥ 1, ad spend > 0, final
-  ad budget ≤ $100, supplier `northstar-parts`, repriced, final inventory > 0, readings ≥ 90, tasks
-  ≥ 45 all done.
+- Regression tests (`tests/diesel_parts_emulator.rs`, 2 tests): the deterministic run asserts day
+  ≤ 20, net ≥ target, cumulative ≥ 0, streak ≥ 3, goal met, headline B, outage days ≥ 2, review
+  changes ≥ 1, skill ≥ 1, stockout days ≥ 1, lost orders ≥ 1, restock orders ≥ 1, refunds > 0,
+  support tickets ≥ 1, ad spend > 0, final ad budget ≤ $100, supplier `northstar-parts`, repriced,
+  final inventory > 0, readings ≥ 90, tasks ≥ 45 all done; the director test injects a day-10
+  demand shock through a local challenge API and asserts it still reaches the goal by day 25 with
+  `director_events == 1`.
 
-The emulator is deterministic and fast (seconds in release). Implemented in
+The default emulator is deterministic and fast (seconds in release); API hooks are optional. Implemented in
 `examples/support/diesel_parts_emulator.rs`; the world model and scripted policy live in that single
 Rust file and can be edited to test other site fixes, prices, experiments, outages or stronger
 requirements (e.g. multi-SKU inventory, ad channels, more supplier tiers).
