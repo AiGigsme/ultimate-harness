@@ -56,9 +56,32 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Injected by the harness (step warnings, nudges), not typed by the user.
+    /// Kept in the session log so resume can tell them apart; never sent to a
+    /// provider. Compaction must not mistake one for the task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub harness: bool,
 }
 
 impl Message {
+    fn harness_note(text: &str) -> Self {
+        Self {
+            harness: true,
+            ..Self::user(text)
+        }
+    }
+
+    /// A real user request. Logs written before v0.28.3 have no `harness`
+    /// flag, so the note prefixes used then are recognized too.
+    fn is_user_task(&self) -> bool {
+        let text = self.content.as_deref().unwrap_or("");
+        self.role == "user"
+            && !self.harness
+            && !text.starts_with("[harness] ")
+            && !text.starts_with("Your last reply was empty. Continue the task now:")
+            && !text.starts_with("Your last reply ran out of output tokens before producing")
+    }
+
     fn user(text: &str) -> Self {
         Self {
             role: "user".into(),
@@ -76,7 +99,7 @@ impl Message {
             } else {
                 Some(tool_calls)
             },
-            tool_call_id: None,
+            ..Default::default()
         }
     }
 
@@ -84,8 +107,8 @@ impl Message {
         Self {
             role: "tool".into(),
             content: Some(content.to_string()),
-            tool_calls: None,
             tool_call_id: Some(tool_call_id.to_string()),
+            ..Default::default()
         }
     }
 }
@@ -913,81 +936,118 @@ impl AgentSession {
         let _ = memory::log_event(&self.paths, &self.session_id, event);
     }
 
-    fn context_chars(&self) -> usize {
-        self.system_prompt.chars().count()
-            + self
-                .messages
-                .iter()
-                .map(|m| {
-                    m.content.as_deref().unwrap_or("").chars().count()
-                        + m.tool_calls
-                            .as_ref()
-                            .map(|calls| {
-                                calls
-                                    .iter()
-                                    .map(|c| {
-                                        c.function.name.len() + c.function.arguments.len() + 16
-                                    })
-                                    .sum::<usize>()
-                            })
-                            .unwrap_or(0)
-                        + 16
+    fn message_chars(m: &Message) -> usize {
+        m.content.as_deref().unwrap_or("").chars().count()
+            + m.tool_calls
+                .as_ref()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .map(|c| c.function.name.len() + c.function.arguments.len() + 16)
+                        .sum::<usize>()
                 })
-                .sum::<usize>()
+                .unwrap_or(0)
+            + 16
     }
 
-    /// Drop the oldest whole turns (starting at user messages) when context exceeds budget.
+    fn context_chars(&self) -> usize {
+        self.system_prompt.chars().count()
+            + self.messages.iter().map(Self::message_chars).sum::<usize>()
+    }
+
+    /// Index of the request being worked on. Everything from here on is the
+    /// current turn and must survive compaction.
+    fn current_task_index(&self) -> Option<usize> {
+        self.messages.iter().rposition(Message::is_user_task)
+    }
+
+    /// Bring the context under budget: drop the oldest whole turns, then
+    /// shorten old tool results inside the current turn. The current request
+    /// is never dropped. Returns the number of dropped messages.
     pub fn compact_if_needed(&mut self) -> usize {
         let budget = self.context_budget_chars.max(4000);
         if self.context_chars() <= budget {
             return 0;
         }
-        let Some(last_user) = self.messages.iter().rposition(|m| m.role == "user") else {
+        let Some(task) = self.current_task_index() else {
             return 0;
         };
-        if last_user == 0 {
-            return 0;
-        }
         let system_len = self.system_prompt.chars().count();
         let available = budget.saturating_sub(system_len + 1500).max(3000);
-        let msg_len = |m: &Message| {
-            m.content.as_deref().unwrap_or("").chars().count()
-                + m.tool_calls
-                    .as_ref()
-                    .map(|cs| {
-                        cs.iter()
-                            .map(|c| c.function.name.len() + c.function.arguments.len() + 16)
-                            .sum::<usize>()
-                    })
-                    .unwrap_or(0)
-                + 16
-        };
         let mut cut = 0usize;
-        loop {
-            let remaining: usize = self.messages[cut..].iter().map(msg_len).sum();
-            if remaining <= available || cut >= last_user {
+        while cut < task {
+            let remaining: usize = self.messages[cut..].iter().map(Self::message_chars).sum();
+            if remaining <= available {
                 break;
             }
             cut += 1;
-            while cut < last_user && self.messages[cut].role != "user" {
+            while cut < task && !self.messages[cut].is_user_task() {
                 cut += 1;
             }
         }
-        if cut == 0 {
-            return 0;
+        let dropped = self.drop_prefix(cut, "context budget exceeded");
+        if self.context_chars() > budget {
+            // Shrink well below the budget so this does not run on every step
+            // (each rewrite also invalidates the provider's prompt cache).
+            self.shrink_old_tool_results(budget / 10 * 7, "context budget exceeded");
         }
-        self.drop_prefix(cut, "context budget exceeded")
+        dropped
+    }
+
+    /// Replace the oldest tool results with a short stub until the context is
+    /// at most `target` chars. The newest results stay intact.
+    fn shrink_old_tool_results(&mut self, target: usize, reason: &str) -> bool {
+        const KEEP_RECENT: usize = 4;
+        const HEAD: usize = 300;
+        const NOTE: &str = "\n[older tool output shortened by the harness to save context; call the tool again if you need it]";
+        let tools: Vec<usize> = (0..self.messages.len())
+            .filter(|&i| self.messages[i].role == "tool")
+            .collect();
+        let old = &tools[..tools.len().saturating_sub(KEEP_RECENT)];
+        let mut total = self.context_chars();
+        let mut shortened = 0usize;
+        for &i in old {
+            if total <= target {
+                break;
+            }
+            let content = self.messages[i].content.as_deref().unwrap_or("");
+            let len = content.chars().count();
+            if len <= HEAD + NOTE.len() {
+                continue;
+            }
+            let stub: String = content.chars().take(HEAD).chain(NOTE.chars()).collect();
+            total -= len - stub.chars().count();
+            self.messages[i].content = Some(stub);
+            shortened += 1;
+        }
+        if shortened == 0 {
+            return false;
+        }
+        self.log_internal(json!({
+            "type": "compaction",
+            "dropped_messages": 0,
+            "shortened_tool_results": shortened,
+            "remaining_messages": self.messages.len(),
+            "reason": reason,
+            "note": "full transcript remains in the session log",
+        }));
+        if !self.quiet {
+            println!(
+                "{}",
+                ui::dim(&format!(
+                    "  context compacted: shortened {shortened} older tool result(s); full transcript kept in session log"
+                ))
+            );
+        }
+        true
     }
 
     /// Explicit `/compact`: drop all turns before the latest user turn.
     pub fn compact_now(&mut self) -> usize {
-        let Some(last_user) = self.messages.iter().rposition(|m| m.role == "user") else {
+        let Some(task) = self.current_task_index() else {
             return 0;
         };
-        if last_user == 0 {
-            return 0;
-        }
-        self.drop_prefix(last_user, "manual compact")
+        self.drop_prefix(task, "manual compact")
     }
 
     fn drop_prefix(&mut self, cut: usize, reason: &str) -> usize {
@@ -1020,14 +1080,16 @@ impl AgentSession {
 
     /// Compact once after a provider-reported context overflow.
     fn compact_for_overflow(&mut self) -> bool {
-        if let Some(last_user) = self.messages.iter().rposition(|m| m.role == "user") {
-            if last_user > 0 {
-                self.drop_prefix(last_user, "context overflow");
+        if let Some(task) = self.current_task_index() {
+            if task > 0 {
+                self.drop_prefix(task, "context overflow");
                 return true;
             }
         }
-        // Single-turn overflow: truncate oversized tool results / user prompt in place.
-        let mut changed = false;
+        // Single-turn overflow: the provider's real limit is below our estimate,
+        // so shorten old tool results, then truncate what is still oversized.
+        let target = self.context_chars() / 2;
+        let mut changed = self.shrink_old_tool_results(target, "context overflow");
         for m in &mut self.messages {
             if let Some(content) = &m.content {
                 let max = match m.role.as_str() {
@@ -1970,7 +2032,7 @@ impl AgentSession {
             // nothing written. Three steps before the end, tell them to write.
             let left = self.max_steps + 1 - step;
             if self.max_steps >= 8 && left == 3 && step > 1 {
-                let warn = Message::user(
+                let warn = Message::harness_note(
                     "[harness] Only 3 steps left in this turn. Stop reading and exploring now: write or edit the deliverable files with what you already know (partial but working is better than nothing), then give your final summary.",
                 );
                 self.log_message(&warn);
@@ -2005,7 +2067,7 @@ impl AgentSession {
                     "finish_reason": reply.finish_reason,
                     "max_output_tokens": self.max_output_tokens,
                 }));
-                let nudge = Message::user(if truncated {
+                let nudge = Message::harness_note(if truncated {
                     "Your last reply ran out of output tokens before producing anything. Keep reasoning short and act now: call a tool (write_file, edit_file, run_command, read_file, ...) or give your final answer."
                 } else {
                     "Your last reply was empty. Continue the task now: call a tool (write_file, edit_file, run_command, read_file, ...) or, if the task is complete, give your final answer."
@@ -2032,7 +2094,7 @@ impl AgentSession {
                 && announces_unwritten_work(content_opt.as_deref().unwrap_or(""))
             {
                 write_nudged = true;
-                let nudge = Message::user(
+                let nudge = Message::harness_note(
                     "[harness] You ended your turn without writing any file — nothing you described exists yet. Do it now: call write_file / edit_file to create or change the files this task requires, then finish with a short summary. (If the existing files already fully satisfy the task, reply ALREADY DONE and stop.)",
                 );
                 self.log_message(&nudge);
@@ -2468,6 +2530,60 @@ mod tests {
                 .iter()
                 .any(|e| e.get("type").and_then(|t| t.as_str()) == Some("compaction"))
         );
+    }
+
+    #[test]
+    fn harness_notes_never_replace_the_task_during_compaction() {
+        let (_tmp, root) = setup_workspace();
+        let mut session = AgentSession::new(
+            &root,
+            Config {
+                max_context_chars: 30_000,
+                ..Default::default()
+            },
+            AgentOptions {
+                model: Some("fake-model".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let has = |s: &AgentSession, t: &str| {
+            s.messages
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.contains(t)))
+        };
+        session.messages.push(Message::user("OLD-TURN"));
+        session.messages.push(Message::tool("o", &"z".repeat(4000)));
+        session.messages.push(Message::user("THE-TASK"));
+        for i in 0..12 {
+            let body = format!("RESULT-{i} {}", "a".repeat(4000));
+            session.messages.push(Message::tool("x", &body));
+        }
+        session
+            .messages
+            .push(Message::harness_note("[harness] Only 3 steps left"));
+        assert!(session.compact_if_needed() > 0);
+        assert!(has(&session, "THE-TASK"), "the task was dropped");
+        assert!(!has(&session, "OLD-TURN"), "finished turns go first");
+        assert!(session.context_chars() <= session.context_budget_chars);
+        // The newest tool result is intact; the oldest is a stub.
+        let tools: Vec<&str> = session
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert_eq!(tools.len(), 12);
+        assert!(tools[11].len() > 4000);
+        assert!(tools[0].contains("shortened by the harness"));
+        // Manual and overflow compaction keep the task as well.
+        session.compact_now();
+        session.compact_for_overflow();
+        assert!(has(&session, "THE-TASK"));
+        // Logs from older versions carry no flag.
+        assert!(!Message::user("[harness] Only 3 steps left in this turn.").is_user_task());
     }
 
     #[test]

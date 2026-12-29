@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.28.3 — Workers keep their task, and tighter command safety
+
+- **Workers no longer lose their task near the end of a run:** harness notes ("Only 3 steps left",
+  empty-reply nudges) were logged as plain user messages, so compaction took the newest one for the
+  current request and dropped the real task with all work before it. Notes are now marked
+  (`harness: true` in the session log, never sent to providers) and the current request always
+  survives compaction.
+- **Context budget applies inside a turn:** when one task exceeds `max_context_chars`, the oldest tool
+  results are shortened (newest four kept). In a scripted 30-step run the largest request fell from
+  about 303k to 69k characters.
+- **Child commands get an allowlisted environment:** names such as `DATABASE_URL`,
+  `AWS_SECRET_ACCESS_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are no longer inherited by tools, builds,
+  hooks, adopted tools or project MCP servers. **Behavior change:** to let a command inherit a
+  variable, set `HARNESS_ENV_PASSTHROUGH=NAME1,NAME2` in your own environment (provider keys are never
+  passed). `env` entries in `.harness/mcp_servers.json` still work.
+- **Sandbox hides more credentials:** only specific toolchain folders in `~/.local` are readable (not
+  `~/.local/share/opencode`), and Cargo, Git and Hugging Face credential files are masked. Maven and
+  Gradle user settings stay readable because those tools fail without them.
+- **Timeouts hold with background processes:** `server &` no longer blocks a command until the server
+  exits; a process still holding the output 2 seconds after the shell ends is stopped and reported.
+- **MCP servers can time out:** 120 s to start, 300 s per call (`HARNESS_MCP_TIMEOUT_SECS`).
+- **Self-improve cannot edit more of its guardrails:** `orchestrator.rs`, `tools.rs`, `config.rs`,
+  `exec.rs`, `hooks.rs`, `testquality.rs` and `update.rs` are protected, renames are caught, and
+  existing tests under `tests/` can be added to but not removed or rewritten. Unit tests inside
+  unprotected `src/` files are not covered.
+
 ## v0.28.2 — Constructor verification cleanup + Code Map test-command budget
 
 Fixes harness issues surfaced by the `ai-music-earner` Constructor run:

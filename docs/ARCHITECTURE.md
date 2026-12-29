@@ -253,7 +253,9 @@ duplicated. CLI syntax: one-shot `uh launch --resume "prompt"` or `--resume <kno
 
 Budget is `config.max_context_chars` (8k..400k, default 60k) including system prompt. When exceeded,
 the oldest whole turns are dropped: cut points advance to the next `user` message so assistant/tool
-call pairs stay intact; the latest user turn is always retained. A `compaction` event records counts.
+call pairs stay intact; the latest user turn is always retained. Harness notes (`harness: true`) do
+not count as user turns. If the current turn alone exceeds the budget, its oldest tool results are
+shortened to a stub (newest four kept). A `compaction` event records counts.
 `/compact` forces dropping everything before the latest user turn. The full transcript remains in the
 JSONL log. This is deterministic budget trimming, not model summarization.
 
@@ -1559,3 +1561,15 @@ Surfaces and wiring:
 - **Tests/verification:** cleanup/preservation unit test, base-verify artifact cleanup integration
   test, filter budget test, prose parser assertion; full suite 386 tests (304 unit + 75 CLI + 1
   integration + 6 property); release eval 29/29 166/166; E2E 6/6.
+
+## 39. Task retention and command safety (v0.28.3)
+
+- `Message.harness` marks notes injected by the loop; `current_task_index` ignores them, so
+  compaction and overflow recovery keep the real request.
+- `exec::strip_secret_env` allowlists inherited variables (`ENV_ALLOW`, `ENV_ALLOW_PREFIXES`) and
+  drops credential-shaped names; `HARNESS_ENV_PASSTHROUGH` is a user-level opt-in.
+- Output readers share their buffer, so a detached process cannot block a command past its grace
+  period. MCP client reads run on a thread with a deadline.
+- `sandbox::toolchain_secret_files` masks credential files inside readable toolchain folders.
+- `self_improve::violates_protection` judges each changed file's diff: protected files may not
+  change, and existing lines under `tests/` may not be removed.
