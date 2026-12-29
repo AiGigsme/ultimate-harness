@@ -1389,21 +1389,20 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 
 - **E2E operation check:** `scripts/uh-e2e-verify.sh` runs six isolated end-to-end suites against
   the built binary (`eval`, `project`, `workbench`, `dashboard`, `codemap`, `self`); CI runs it after the release build.
-- **Latest release:** [`v0.29.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.29.0)
-  — **`uh company` add-on (M0) + v0.28.3 task-retention and command-safety fixes:**
-  standalone Flywheel-style team orchestration (`uh company init/agent/task/work/doc/inbox/skill/run/budget/mcp/serve`)
-  with the local `uh_local` harness on UH providers (no Claude Code/Codex required), 31 P0
-  `flywheel_*` tools with claims/audit, locked JSON company state, wake queue, admission gates,
-  scheduler tick, stdio MCP per run and read-only dashboard (see [`docs/COMPANY.md`](docs/COMPANY.md)).
-  v0.28.3 keeps the real task through compaction, allowlists inherited child environment
-  (`HARNESS_ENV_PASSTHROUGH`), masks more credential files in the sandbox, bounds background
-  commands and MCP timeouts, and protects more self-improve guardrails. Includes v0.28.2
-  Constructor verification cleanup/Code Map filter budget and all **v0.28.0 / Proof hygiene & Phase B**
-  features: `Proof:`/`Not checked:` final-answer contract, weak-test verification gate, corrections
-  log (`uh correct`/`uh corrections`), read-only Monday audit (`uh audit`), structured skills
-  (`when/steps/never/proof`, `uh skill add/remove`, `save_skill` tool, built-in `redteam`), trust
-  ladder (`uh ladder`), goal-restatement plan intake (`restatement`/`limits`/`assumptions`), and
-  shared-model verifier-diversity audit.
+- **Latest release:** [`v0.30.0`](https://github.com/AiGigsme/ultimate-harness/releases/tag/v0.30.0)
+  — **`uh company` M1a/M1b loops (55 tools) + diesel.parts emulator test app:**
+  loop-complete team orchestration on top of M0/v0.28.3: tier-1 loop tools (`schedule_wake`,
+  `block_task`, `request_review`, `request_task_changes`, `hand_over`, `reassign_task`,
+  `reply_to_request`, `read_progress`) with dependency/children/review/approval wakes and
+  `needs_followup` outcomes; routines + cron/interval runner, skill authoring (`write_skill`,
+  `edit_skill`), measures/readings/north star, goals and A/B experiments with review-day tasks.
+  Includes `examples/diesel_parts_emulator.rs` (simulated `diesel.parts` startup starting as a
+  redirect; scripted CEO/engineer/analyst drive the real loop to $205/day profit and a met goal on
+  simulated day 10) and its `cargo test` regression. Includes all v0.29.0 M0 + v0.28.3 safety
+  fixes, v0.28.2 Constructor verification cleanup/Code Map filter budget and **v0.28.0 / Proof
+  hygiene & Phase B** features (`Proof:`/`Not checked:` final-answer contract, weak-test gate,
+  corrections log, read-only Monday audit, structured skills, trust ladder, plan restatement, and
+  verifier-diversity audit).
   Also: **Code Map (v0.27.3):** local code graph (Lite + SCIP verified edges), `uh codemap` CLI, `code_*` agent &
   MCP tools, Constructor context packs + post-merge syncs, affected-tests verification with
   full-suite fallback, Orchestrator blast radius, dashboard/Builds/Mind Map/Self-improve surfaces,
@@ -1418,13 +1417,14 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
 - **Tests:** 359 unit + 75 end-to-end CLI + 7 company end-to-end + 1 emulator + 1 integration + 6 property tests
-  (**449 total** on main after M1a/M1b; v0.29.0 shipped 428); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
+  (**449 total** in v0.30.0); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
   (`sandbox-exec`) and Linux; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
-- **Highlights:** `uh company` add-on (M0) — standalone team orchestration, local `uh_local` agent
-  harness, claim-filtered `flywheel_*` tools, work products/documents/inbox/budgets, stdio MCP and
-  read-only dashboard; bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
+- **Highlights:** `uh company` add-on (M0–M1b) — standalone team orchestration, local `uh_local`
+  agent harness, 55 claim-filtered `flywheel_*` tools, work products/documents/inbox/budgets,
+  routines, skills, measures/north star, goals, A/B experiments, loop-closing wakes, stdio MCP,
+  read-only dashboard, and the `diesel_parts_emulator` loop test app; bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
   Anthropic, xAI/Grok, Claude, ChatGPT, Gemini, …); durable sessions + resume + trace + compaction;
   rules/skills/memory/automatic learning; guarded tools, approvals, OS sandbox (`sandbox-exec`,
   `bubblewrap`, Docker); deterministic plays and repair loops; MCP server **and** MCP client;

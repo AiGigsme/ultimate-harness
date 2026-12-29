@@ -1575,7 +1575,7 @@ Surfaces and wiring:
 - `self_improve::violates_protection` judges each changed file's diff: protected files may not
   change, and existing lines under `tests/` may not be removed.
 
-## 40. Company add-on (`uh company`, v0.29.0)
+## 40. Company add-on (`uh company`, v0.30.0)
 
 - `src/company/` is a standalone, dependency-light (serde/serde_json) team orchestration layer:
   `model.rs` (company, agents, tasks, work products/types/stages, documents/revisions, inbox,
@@ -1583,26 +1583,31 @@ Surfaces and wiring:
   per-run dirs, `audit.jsonl`), `claims.rs` (21 claims + standard/empty low-trust presets),
   `wakes.rs` (refused/duplicate/deferred/coalesced/pending), `admission.rs` (pure ordered gates),
   `executor.rs` (scheduler tick + `uh_local` runs through `AgentSession` with
-  `company_tools_only=true`), `prompt.rs`, `tools.rs` (31 P0 `flywheel_*` tools, audit on writes),
+  `company_tools_only=true`), `prompt.rs`, `tools.rs` (55 `flywheel_*` tools: 31 M0 P0 + 8 M1a + 16 M1b, audit on writes),
   `mcp.rs` (stdio MCP with sha256 per-run key validation), `agents.rs`, `cli.rs` (CLI + read-only
   `serve` dashboard), `schedule.rs` (five-field UTC cron next-time), `routine.rs` (due-routine task
   materialization, skip overlap, refused paused agents, routine_runs).
 - Integration seam in `src/agent.rs`: `company: Option<AgentBinding>` adds claim-filtered company
   tools; `company_tools_only` removes workspace/shell/MCP tools for company agents.
-- **M1a loop tools (unreleased):** `schedule_wake`, `block_task`, `request_review`,
+- **M1a loop tools:** `schedule_wake`, `block_task`, `request_review`,
   `request_task_changes`, `hand_over`, `reassign_task`, `reply_to_request`, `read_progress` plus
   loop-closing wakes in `finish_closed_task` (dependency cleared, parent `children_completed`,
   review approval/changes, scheduled due wakes). Task gains blocked/review fields; inbox threads
   carry message history; `read_progress` summarizes company state.
-- **M1b (unreleased):** 16 tools for routines (`create_routine`, `list_routines`, `update_routine`,
+- **M1b:** 16 tools for routines (`create_routine`, `list_routines`, `update_routine`,
   `delete_routine`), skills (`write_skill`, `edit_skill`), measures/north star (`declare_measure`,
   `record_reading`, `read_north_star`), goals (`set_goal`, `list_goals`, `change_goal`, `decide_goal`)
   and experiments (`start_experiment`, `list_experiments`, `decide_experiment`). Scheduler tick
   fires due routines (materialize assigned task + wake; skip overlap; refuse paused agents) and
   creates `Decide the test: ...` review tasks on experiment review days.
+- **Emulator (v0.30.0):** `examples/diesel_parts_emulator.rs` + `examples/support/diesel_parts_emulator.rs`
+  + `tests/diesel_parts_emulator.rs` simulate a `diesel.parts` startup (redirect → storefront →
+  headline A/B → goal met day 10 at $205/day) through the real scheduler/routines/tools/readings/
+  experiments with a scripted local model server; documented in `docs/DIESEL_PARTS_EMULATOR.md`.
 - Validation: 50 company unit tests + `tests/company.rs` (7 e2e tests with scripted local model
-  server, review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio); full suite
-  449 tests (359 unit + 75 CLI + 7 company + 1 emulator + 1 integration + 6 property), release eval 29/29
+  server, review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio) and
+  `tests/diesel_parts_emulator.rs` (the diesel.parts loop emulator); full suite 449 tests
+  (359 unit + 75 CLI + 7 company + 1 emulator + 1 integration + 6 property), release eval 29/29
   scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone Ollama `gpt-oss:20b` run completing
   a task via `flywheel_add_comment` + `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,

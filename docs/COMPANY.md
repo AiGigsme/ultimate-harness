@@ -171,13 +171,22 @@ wake due promotion, inbox thread messages, and `needs_followup` outcomes for in-
   `routine create/list/delete`, `measure list/declare`, `goal list`, `experiment list`.
   Prompt includes north star, active goals and running experiments.
 
-## Verification (v0.29.0 M0 + unreleased M1a/M1b)
+### Loop emulator/test app
+
+- `examples/diesel_parts_emulator.rs` + `examples/support/diesel_parts_emulator.rs` +
+  `docs/DIESEL_PARTS_EMULATOR.md`: simulated `diesel.parts` startup starting as a redirect; real
+  company scheduler/routines/`uh_local` runs/tools/readings/experiments/review job drive it to
+  $205/day net profit and a met goal on simulated day 10. `tests/diesel_parts_emulator.rs` runs the
+  same simulation under `cargo test`.
+
+## Verification (v0.30.0: M0 + M1a + M1b + emulator)
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
 - `cargo test --locked` — 449 tests on main after M1b: 359 unit (50 company), 75 CLI, 7 company
   end-to-end (scripted local model HTTP server, MCP stdio, multi-run review→changes→approval loop,
-  scheduled-wake due timing, routine create+fire), 1 integration, 6 property. Company unit coverage
+  scheduled-wake due timing, routine create+fire), 1 diesel.parts emulator, 1 integration, 6
+  property. Company unit coverage
   includes cron next-time, routine overlap/paused refusal, experiment review-job creation, skills
   versions/edit, measures/readings/north star/goals and experiment medians/decisions.
 - Live standalone smoke: `uh company` with `uh_local` + Ollama `gpt-oss:20b` created company
@@ -193,10 +202,6 @@ wake due promotion, inbox thread messages, and `needs_followup` outcomes for in-
 
 ## Not yet implemented (next milestones, see the port blueprint)
 
-- **Loop emulator/test app:** `examples/diesel_parts_emulator.rs` + `docs/DIESEL_PARTS_EMULATOR.md`
-  runs a simulated `diesel.parts` startup (redirect → storefront → headline experiment → goal met
-  on day 10, $205/day net profit) through the real company scheduler, routines, `uh_local` runs,
-  tools, readings, experiments and review job with a scripted local model server.
 - **M1b simplifications:** cron evaluated in UTC (timezone stored only), skills flat `SKILL.md`
   only (no extra skill files/agent assignment), experiments group by `choiceValue`/copied
   work-product field, no hypotheses entity yet, routines fire once per scheduler tick.

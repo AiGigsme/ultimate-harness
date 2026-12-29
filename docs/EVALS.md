@@ -51,7 +51,7 @@ uh eval --suite core          # suite selection (core is the default/current sui
 
 ```json
 {
-  "version": "0.29.0",
+  "version": "0.30.0",
   "suite": "core",
   "generated_at": "2026-12-22T...Z",
   "ok": true,

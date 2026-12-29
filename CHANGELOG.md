@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased — M1a/M1b loop-complete, routine, skill and feedback tools
+## v0.30.0 — `uh company` M1a/M1b loops (55 tools), routines/skills/goals/experiments + diesel.parts emulator
+
+Adds the loop-complete M1a/M1b tools, scheduler jobs, CLI/operator commands and a Rust emulator
+test app on top of the M0 company add-on and v0.28.3 safety fixes.
+
+### M1a: loop-complete tools
 
 Tier-1 loop tools from the Flywheel port plus the wake/transition machinery that lets agents keep
 work moving without a human initiating each run:
@@ -29,13 +34,13 @@ work moving without a human initiating each run:
   `unblocked`, `dependency_cleared`) instead of treating them as `no_progress`.
 - **Data/CLI:** Task gains `blocked_reason`, `review_of_task_id`, `review_summary`, `review_decision`;
   inbox interactions gain message history; `uh company inbox answer` appends the person's message;
-  `uh capabilities` reports company add-on `m1a`.
+  `uh capabilities` reports company add-on `m1b`.
 - **Tests/docs:** 41 company unit tests + 6 company end-to-end tests (new: review→changes→approval
   multi-run loop and scheduled-wake due test); full suite 438 tests (350 unit + 75 CLI + 6 company +
   1 integration + 6 property); fmt/clippy clean. `docs/COMPANY.md`, README, ARCHITECTURE updated.
 
 
-### M1b — routines, skills, measures/goals/experiments (16 more tools)
+### M1b: routines, skills, measures/goals/experiments (16 more tools)
 
 - **Routines:** `create_routine` (interval seconds/minutes or five-field UTC cron, assignee, task
   title template with `{date}`, skills/documents, reason), `list_routines`, `update_routine`,
@@ -71,7 +76,7 @@ work moving without a human initiating each run:
   routines fire once per scheduler tick, no hypotheses entity yet.
 
 
-### M1b emulator test app
+### Diesel.parts emulator test app
 
 - **`examples/diesel_parts_emulator.rs`** (`cargo run --release --example diesel_parts_emulator`):
   Rust simulation/test app running the real `uh company` loop for a startup diesel-parts store

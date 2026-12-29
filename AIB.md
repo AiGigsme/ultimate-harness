@@ -2,7 +2,7 @@
 
 **Baseline reviewed:** `uh` v0.1.0 (`4464316`) — 55 unit + 9 CLI tests, live Ollama checks  
 **Blueprint date:** 2026-12-18  
-**Releases:** v0.1.1 safety hotfix (P0, implemented) → v0.2.0 model/sandbox/evals (P1, implemented) → v0.3.0 orchestration/customization (P2, implemented); later releases through v0.29.0 are recorded in `CHANGELOG.md`
+**Releases:** v0.1.1 safety hotfix (P0, implemented) → v0.2.0 model/sandbox/evals (P1, implemented) → v0.3.0 orchestration/customization (P2, implemented); later releases through v0.30.0 are recorded in `CHANGELOG.md`
 **Sources:** v0.1.0 code review against the attached harness research (Memory File as one layer, HarnessMM deterministic graphs, durable loop, verification, observability) and the newly added references:
 
 | Reference | Signal adopted |

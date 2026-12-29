@@ -1,4 +1,4 @@
-# Diesel.parts emulator — end-to-end loop test app
+# Diesel.parts emulator — end-to-end loop test app (v0.30.0)
 
 `examples/diesel_parts_emulator.rs` is a Rust test app that runs the real `uh company` loop
 against a simulated outside world for a startup diesel-parts store, `diesel.parts`.
