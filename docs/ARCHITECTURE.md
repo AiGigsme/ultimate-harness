@@ -1643,16 +1643,17 @@ Surfaces and wiring:
   support/inventory/outage) from a webhook snapshot, and `DIESEL_EMULATOR_LLM_BASE_URL` swaps the
   scripted model server for a real `uh_local` model endpoint. Documented in
   `docs/DIESEL_PARTS_EMULATOR.md`.
-- Validation: 63 company unit tests (including harness validation/args/stream parsers/env
+- Validation: 64 company unit tests (including harness validation/args/stream parsers/env
   identity/availability/timeouts, agent config redaction, launchd/systemd unit rendering) +
-  `tests/company.rs` (19 e2e tests with
+  `tests/company.rs` (25 e2e tests with
   scripted local model server, review/changes/approval loop, scheduled-wake timing, routine fire,
   MCP stdio, process harness env/stdin/key/timeout kill, no-harness gate, process failure, HTTP
   webhook, fake Claude CLI updating a task through MCP, fake Codex CLI args/usage/billing, crash
   recovery + cancel, failed-run retry + routine recovery, unpriced-token budget cutoff, run loop,
   process-harness sandbox confinement, vendor opt-in gate, user price-table pricing, service
-  print/status) and `tests/diesel_parts_emulator.rs` (2 tests: deterministic loop + external
-  director shock); full suite 475 tests (372 unit + 75 CLI + 19 company + 2 emulator + 1
+  print/status, live-run protection, crash-retry limit, cancel, company-data fence, abandoned
+  routine tasks, dashboard redaction) and `tests/diesel_parts_emulator.rs` (2 tests: deterministic loop + external
+  director shock); full suite 482 tests (373 unit + 75 CLI + 25 company + 2 emulator + 1
   integration + 6 property),
   release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone Ollama
   `gpt-oss:20b` run completing a task via `flywheel_add_comment` + `flywheel_update_task`.

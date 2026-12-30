@@ -49,17 +49,17 @@ and `--json`. Run `uh company help` for the full command list.
 | Module | Responsibility |
 |---|---|
 | `src/company/model.rs` | serde model: Company, Agent, Task, Comment/Activity, WorkProduct/Type/Stage, Document/Revision, InboxInteraction, Wake, Run, CostEvent, BudgetPolicy, Skill, Rule |
-| `src/company/store.rs` | `CompanyStore`: `state.json` atomic snapshot under a `flock` state lock, `audit.jsonl`, per-run dirs (`prompt.txt`, `meta.json`, `key` 0600, `events.jsonl`), private dirs/files (0700/0600) |
+| `src/company/store.rs` | `CompanyStore`: `state.json` atomic snapshot under a `flock` state lock, `audit.jsonl`, per-run dirs (`prompt.txt`, `meta.json`, `key` 0600, `events.jsonl`, `owner.lock`), private dirs/files (0700/0600) |
 | `src/company/claims.rs` | 21 claims, `standard` and `low_trust_review` presets, `effective_claims`, `cap_claims` |
 | `src/company/wakes.rs` | durable wake queue: refused → duplicate → deferred (agent running on same task) → coalesced (pending same agent+task) → pending; deferred drain after run |
 | `src/company/admission.rs` | pure `decide_admission` in Flywheel gate order: draining, WIP wait, agent status/lastError/harness, task closed/not-started/assignment/stage/checkout/running/blockers/children, timer actionable, daily caps (person wakes skip), budget, concurrency, no-progress cooldown |
-| `src/company/executor.rs` | scheduler tick (crash recovery of stale active runs, promote scheduled tasks, due timers, claim+admit pending wakes), `uh_local` run executor through `AgentSession` with `company_tools_only=true` plus dispatch to external harness adapters, outcome/effects, bounded failure retries, subscription/fallback cost accounting, continuation wakes (max 2), run cancel, run event log |
+| `src/company/executor.rs` | scheduler tick (crash recovery of runs whose owner process is gone, promote scheduled tasks, due timers, claim+admit pending wakes), `uh_local` run executor through `AgentSession` with `company_tools_only=true` plus dispatch to external harness adapters, outcome/effects, bounded failure retries, subscription/fallback cost accounting, continuation wakes (max 2), run cancel, run event log |
 | `src/company/harness.rs` | external harness adapters: `claude_local` (Claude Code stream-json, per-run MCP config, resume, usage/billing), `codex_local` (Codex exec JSONL, MCP overrides, sandbox, resume, login-status billing), `process` (command/stdin/env), `http` (webhook request/response), availability checks, env allowlist, async stdin + process-group timeout/background cleanup |
 | `src/company/prompt.rs` | ordered prompt sections: title, wake, agent/claims, task (+subtasks/blockers), work product stage, rules, skills, tools, comments, documents, this-run instructions, open tasks |
 | `src/company/tools.rs` | 55 `flywheel_*` tools (31 M0 P0 + 8 M1a loop + 16 M1b routine/skill/metric tools), claims-filtered, JSON schemas, in-process dispatch, audit of every write (including refusals), task/work-product/document/inbox/loop/metric logic; agent tool outputs redact harness secrets (`env`, `headers`, key/token fields) |
 | `src/company/schedule.rs` | minimal five-field UTC cron validation and next-time calculation (timezone stored only in M1b) |
-| `src/company/routine.rs` | due-routine firing: materialize task + assigned wake, `skip` overlap policy, refuse paused/missing agents, `routine_runs` log |
-| `src/company/mcp.rs` | `uh company mcp --run <id>` stdio MCP server: per-run sha256 key validation, claim-filtered `tools/list`, `tools/call` errors as text (`isError`) |
+| `src/company/routine.rs` | due-routine firing: materialize task + assigned wake, `skip` overlap policy (abandoned tasks are closed first), refuse paused/missing agents, `routine_runs` log |
+| `src/company/mcp.rs` | `uh company mcp --run <id>` stdio MCP server: per-run sha256 key validation, claim-filtered `tools/list`, `tools/call` errors as text (`isError`); per-run Unix-socket broker for sandboxed `process` agents |
 | `src/company/agents.rs` | hire/pause/resume/retire, role defaults, charters, heartbeat, harness config validation |
 | `src/company/cli.rs` | `uh company` CLI + read-only loopback `serve` dashboard/API |
 | `src/company/service.rs` | OS scheduler service management for `run loop`: macOS launchd LaunchAgent plist + `launchctl` bootstrap/bootout, Linux systemd user unit (`systemctl --user`), status, `--print` dry-run |
@@ -72,7 +72,8 @@ State layout:
   state.json          # all company entities (atomic replace, 0600)
   state.lock          # flock for mutations
   audit.jsonl         # every agent write tool call (ok/refused/arguments), 0600
-  runs/<run-id>/      # prompt.txt, meta.json, key (0600), events.jsonl, mcp.json (external Claude runs)
+  runs/<run-id>/      # prompt.txt, meta.json, key (0600), events.jsonl, owner.lock (held while the run executes), cancelled
+                      # (cancel marker), mcp.json (external Claude runs)
   work/<task-id>/     # per-task agent workdir (AgentSession session logs live under .harness)
   dashboard.token     # generated by `uh company serve` (0600)
 ```
@@ -294,15 +295,15 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --locked` — 475 tests on main after company safety fixes + stage-1/2 hardening
-  (sandbox, price tables, OS service), external harness adapters and emulator API hooks: 372 unit
-  (63 company), 75 CLI, 19 company end-to-end (scripted local
+- `cargo test --locked` — 482 tests on main: 373 unit (64 company), 75 CLI, 25 company end-to-end (scripted local
   model HTTP server, MCP stdio, multi-run review→changes→approval loop, scheduled-wake due timing,
   routine create+fire, process harness env/stdin/args + key hash, no-harness gate + process failure
   + HTTP webhook, fake Claude CLI updating a task through MCP, fake Codex CLI args/usage/billing,
   crash recovery + run cancel, failed-run retry + routine recovery, unpriced-token budget cutoff,
   run loop, process-harness timeout kill, process-harness sandbox write confinement, vendor
-  `allowUnsandboxed` gate, user price-table pricing, `run service --print`/status),
+  `allowUnsandboxed` gate, user price-table pricing, `run service --print`/status, live runs left
+  alone by other schedulers, crash-retry limit, cancel stopping the worker, process agents reaching
+  company data only through the tools, abandoned routine tasks, dashboard redaction),
   2 diesel.parts emulator, 1 integration, 6 property.
   Company unit coverage includes cron next-time, routine overlap/paused refusal, experiment
   review-job creation, skills versions/edit, measures/readings/north star/goals, experiment

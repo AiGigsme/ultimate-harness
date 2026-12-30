@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| `0.12.x` (latest release) | ✅ |
+| `0.30.x` (latest release) | ✅ |
 | `main` branch | ✅ (development) |
 | older releases | ❌ — please upgrade with `uh update --apply` |
 
@@ -34,8 +34,9 @@ Maintainers will acknowledge reports on a best-effort basis and coordinate a fix
   `0600` in a `0700` directory) or supplied via environment variables. They are never written to
   project files, memory, logs, or dashboard responses; `uh providers`, `uh keys list`, `uh status`,
   and the dashboard expose only set/unset + source. Child project commands (`run_command`, builds,
-  tests, plays, hooks, custom tools) and MCP client servers have harness/provider key env vars
-  scrubbed before spawn. MCP servers receive only their explicit manifest `env`.
+  tests, plays, hooks, custom tools) and MCP client servers inherit only an allowlist of ordinary
+  environment variables; add others from your own shell with `HARNESS_ENV_PASSTHROUGH` (provider
+  keys are never passed). MCP servers receive only their explicit manifest `env`.
 - **Trust boundary:** untrusted workspaces ignore project config (provider/model/base_url, roles,
   hierarchy, budgets, sandbox policy, auto approval) and never launch repo-configured hooks, custom
   plays/tools, roles, MCP servers, or auto edits until `uh trust` (developer profile). `uh profile
@@ -45,8 +46,8 @@ Maintainers will acknowledge reports on a best-effort basis and coordinate a fix
   confined to the workspace with symlink-escape refusal; destructive commands hit a blocklist;
   memory rejects secret-looking text heuristically.
 - **OS sandbox:** commands run under `sandbox-exec` (macOS) or `bubblewrap`/Docker (Linux) by
-  default, with network denied except trusted build/test/lint when `sandbox.build_network` is true
-  (default) or explicitly opted in. The sandbox is **not a VM boundary** — build/test commands
+  default, with network denied unless you opt in (`sandbox.build_network` for trusted
+  build/test/lint, default `false`; `sandbox.network` or `--sandbox-network` for everything). The sandbox is **not a VM boundary** — build/test commands
   execute project-defined code, and `--sandbox none` or an auto-fallback with no usable backend runs
   commands with your user permissions. Only build/run projects you trust.
 - **Control Room dashboard:** binds to `127.0.0.1` only and requires a random per-run token on every
@@ -55,6 +56,12 @@ Maintainers will acknowledge reports on a best-effort basis and coordinate a fix
 - **Constructor Manager:** worker changes are made in isolated worktrees, verified by the detected
   test command in a sandboxed worktree before merge, and merged only through the merge gate; failing
   verification is not merged (worktree kept for review).
+- **Company add-on (`uh company`):** agents change company data only through claim-checked tools with
+  a per-run key; writes are audited and credentials in agent settings are redacted from tool output
+  and the dashboard. `process` agents run in the OS sandbox at their task folder with the company home
+  hidden. `claude_local`/`codex_local` run the vendor CLI **outside** the UH sandbox and need
+  `allowUnsandboxed: true`; with that, or with `sandbox: "none"`, an agent has your user permissions
+  and can reach company data.
 - **Self-update:** `uh update --apply` verifies SHA-256 against the release `SHA256SUMS` before
   atomically replacing the binary (unless `--force`); HTTPS downloads and model calls use system
   `curl` (no bundled TLS stack).

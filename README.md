@@ -1414,21 +1414,26 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   verifies, installs and rolls back improvements on a copy of its own source. Also the model team
   (Orchestrator / Manager / Worker), planning that reuses what is on the machine, and many
   Constructor reliability fixes. See [`CHANGELOG.md`](CHANGELOG.md).
+- **On `main`, not yet released** (build from source to use it; details under *Unreleased* in
+  [`CHANGELOG.md`](CHANGELOG.md)): external company harnesses (`claude_local`, `codex_local`,
+  `process`, `http`), `uh company run loop` and an OS scheduler service, crash recovery that leaves
+  live runs alone, `run cancel` that stops the worker, bounded retries, budgets that count models
+  without a price, process agents fenced off from company data, and redacted agent credentials.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 372 unit + 75 end-to-end CLI + 19 company end-to-end + 2 emulator + 1 integration + 6 property tests
-  (**475 total** on main after company safety fixes + sandbox/price-table/service hardening, external harness adapters and emulator API hooks; v0.30.0 shipped 449); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
+- **Tests:** 373 unit + 75 end-to-end CLI + 25 company end-to-end + 2 emulator + 1 integration + 6 property tests
+  (**482 total** on `main`; v0.30.0 shipped 449); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
   (`sandbox-exec`) and Linux; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
 - **Highlights:** `uh company` add-on (M0–M1b) — standalone team orchestration, local `uh_local`
   agent harness, 55 claim-filtered `flywheel_*` tools, work products/documents/inbox/budgets,
   routines, skills, measures/north star, goals, A/B experiments, loop-closing wakes, external
-  harness adapters (`claude_local`, `codex_local`, `process`, `http`), crash recovery + `run cancel`
-  + bounded failure retries, built-in `run loop` scheduler, fallback budget accounting for unpriced
+  harness adapters (`claude_local`, `codex_local`, `process`, `http`), owner-aware crash recovery + `run cancel`
+  + bounded failure and crash retries, built-in `run loop` scheduler, fallback budget accounting for unpriced
   models, price-table-aware budgets, subscription billing isolation, harness timeout process-group
-  kills, process-harness OS sandbox + vendor opt-in gate, launchd/systemd scheduler service
+  kills, process-harness OS sandbox with company tools over a per-run socket + vendor opt-in gate, launchd/systemd scheduler service
   management, agent-secret redaction, stdio MCP, read-only dashboard, and the hardened
   `diesel_parts_emulator` loop test app
   (review changes, checkout outage, noisy A/B, inventory stockouts/restock, diminishing-returns ads,

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — external company harness adapters (`claude_local`, `codex_local`, `process`, `http`)
+## Unreleased — external company harnesses, scheduler and loop safety
 
 ### Company loop safety fixes, round 2
 
@@ -16,6 +16,8 @@
 - **Abandoned routine tasks no longer block the routine:** closed when the routine is next due.
 - **Crash retries are bounded:** 4 crashes in a row block the task (or cancel a routine task).
 - **Dashboard JSON redacts agent credentials** like the agent tools do.
+- **Tests and dependencies:** 7 new tests (482 total); `libc` 0.2.192; README, SECURITY, CONTRIBUTING
+  and company docs brought up to date.
 
 ### Company loop safety fixes (review follow-up)
 
@@ -104,7 +106,7 @@ Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loo
 - **Tests/docs:** 7 harness unit tests (config validation, CLI args, stream parsers, env identity,
   availability) and 4 company end-to-end tests (process env/stdin/args + key hash; no-harness gate,
   process failure and HTTP webhook; fake Claude CLI updating a task through MCP; fake Codex CLI
-  args/usage/billing); full suite 475 tests on main (372 unit + 75 CLI + 19 company + 2 emulator +
+  args/usage/billing); full suite 482 tests on main (373 unit + 75 CLI + 25 company + 2 emulator +
   1 integration + 6 property). Docs updated in `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
 
 ### Hardened `diesel.parts` emulator

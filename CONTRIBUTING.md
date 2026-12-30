@@ -66,7 +66,7 @@ that require live provider credentials or external network access.
 - [ ] `cargo fmt --check` clean
 - [ ] `cargo clippy --all-targets -- -D warnings` clean
 - [ ] `cargo test --locked` passes
-- [ ] `./target/release/uh eval --json` passes (9/9 scenarios, 52/52 checks)
+- [ ] `./target/release/uh eval --json` passes (29/29 scenarios, 166/166 checks)
 - [ ] Docs/CHANGELOG/AIB updated for user-visible changes
 - [ ] No secrets or personal machine paths in code/docs/tests
 - [ ] PR description explains the change, motivation, and tests run
