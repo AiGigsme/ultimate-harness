@@ -43,11 +43,18 @@
   outside the UH sandbox. Removed the legacy unsandboxed `hooks::run_event` and
   `exec::run_shell`/`run_shell_full` helpers (tests call `run_event_in`/`run_shell_sandboxed`
   explicitly).
-- **Tests:** full suite 471 tests (370 unit incl. 61 company; 75 CLI; 17 company end-to-end;
+- **Stage-2 completion:** company runs load price tables from user-level
+  `<harness_home>/config.json` (and trusted project `.harness/config.json`, overriding user prices)
+  for `uh_local` and external harness token usage; unbounded `run loop` logs transient tick errors
+  and continues; `run service install|uninstall|status [--interval SECS] [--print] [--json]` manages
+  a macOS launchd LaunchAgent or Linux systemd user unit logging to `<company-home>/logs/loop.log`;
+  CI concurrency only cancels superseded pull-request runs (main/tag runs keep macOS/Linux results).
+- **Tests:** full suite 475 tests (372 unit incl. 63 company; 75 CLI; 19 company end-to-end;
   2 emulator; 1 integration; 6 property). New end-to-end coverage for crash recovery + cancel,
   failed-run retry + routine recovery, unpriced-token budget cutoff, `run loop`,
   process-harness timeout/background-process kill, process-harness sandbox write confinement,
-  and vendor `allowUnsandboxed` gate; unit coverage for harness timeouts, redaction and command risk.
+  vendor `allowUnsandboxed` gate, user price-table pricing, and service print/status; unit
+  coverage for harness timeouts, redaction, command risk, and launchd/systemd unit rendering.
 
 Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loop:
 
@@ -82,7 +89,7 @@ Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loo
 - **Tests/docs:** 7 harness unit tests (config validation, CLI args, stream parsers, env identity,
   availability) and 4 company end-to-end tests (process env/stdin/args + key hash; no-harness gate,
   process failure and HTTP webhook; fake Claude CLI updating a task through MCP; fake Codex CLI
-  args/usage/billing); full suite 471 tests on main (370 unit + 75 CLI + 17 company + 2 emulator +
+  args/usage/billing); full suite 475 tests on main (372 unit + 75 CLI + 19 company + 2 emulator +
   1 integration + 6 property). Docs updated in `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
 
 ### Hardened `diesel.parts` emulator

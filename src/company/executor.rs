@@ -18,12 +18,12 @@ use crate::company::model::{
 use crate::company::prompt::{build_run_prompt, system_prompt};
 use crate::company::store::CompanyStore;
 use crate::company::tools::AgentBinding;
-use crate::config::Config;
+use crate::config::{Config, ModelPrice};
 use crate::tools::ApprovalMode;
 use crate::util::{sha256_hex, today_utc, utc_now_iso};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct TickFilter {
@@ -51,6 +51,47 @@ const MAX_RUN_RETRIES: usize = 3;
 /// no user price table entry: $1/M input tokens, $4/M output tokens.
 const UNPRICED_INPUT_CENTS_PER_MILLION: f64 = 100.0;
 const UNPRICED_OUTPUT_CENTS_PER_MILLION: f64 = 400.0;
+
+fn merge_price_config(prices: &mut HashMap<String, ModelPrice>, path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(cfg) = serde_json::from_str::<Config>(&text) else {
+        return;
+    };
+    for (model, price) in cfg.prices {
+        prices.insert(model, price);
+    }
+}
+
+/// User-level prices from `<harness_home>/config.json`, plus trusted project
+/// `.harness/config.json` prices from the launch directory (project overrides).
+pub fn company_price_table() -> HashMap<String, ModelPrice> {
+    let mut prices = HashMap::new();
+    merge_price_config(
+        &mut prices,
+        &crate::util::harness_home().join("config.json"),
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        let root = crate::util::canonical_dir(&cwd).unwrap_or(cwd);
+        if crate::config::is_trusted(&root) {
+            merge_price_config(&mut prices, &root.join(".harness").join("config.json"));
+        }
+    }
+    prices
+}
+
+fn priced_cost_cents(
+    prices: &HashMap<String, ModelPrice>,
+    model: Option<&str>,
+    usage: &RunUsage,
+) -> Option<f64> {
+    let price = prices.get(model?)?;
+    let dollars = usage.input_tokens as f64 * price.input_per_million / 1_000_000.0
+        + usage.output_tokens as f64 * price.output_per_million / 1_000_000.0;
+    let cents = dollars * 100.0;
+    (cents.is_finite() && cents >= 0.0).then_some(cents)
+}
 
 fn estimated_unpriced_cost_cents(usage: &RunUsage) -> Option<f64> {
     if usage.input_tokens == 0 && usage.output_tokens == 0 {
@@ -790,6 +831,7 @@ pub fn execute_run(store: &CompanyStore, run_id: &str) -> Result<Run, String> {
     );
 
     let cfg_json = &agent.harness.config;
+    let prices = company_price_table();
     let external_harness = agent.harness.kind != "uh_local";
     let finalize = if external_harness {
         let shared_dir = store.home.join("shared");
@@ -870,6 +912,7 @@ pub fn execute_run(store: &CompanyStore, run_id: &str) -> Result<Run, String> {
             timeout_secs,
             max_retries: 1,
             forced_final: true,
+            prices: prices.clone(),
             ..Config::default()
         };
         let options = AgentOptions {
@@ -981,7 +1024,7 @@ pub fn execute_run(store: &CompanyStore, run_id: &str) -> Result<Run, String> {
             },
         }
     };
-    let finalized = finalize_run(store, run_id, finalize, cfg_json)?;
+    let finalized = finalize_run(store, run_id, finalize, cfg_json, &prices)?;
     let _ = store.append_run_event(
         run_id,
         &json!({
@@ -1001,6 +1044,7 @@ fn finalize_run(
     run_id: &str,
     res: FinalizeResult,
     harness_config: &Value,
+    prices: &HashMap<String, ModelPrice>,
 ) -> Result<Run, String> {
     let now = utc_now_iso();
     let now_ms = crate::company::ids::now_ms();
@@ -1117,6 +1161,14 @@ fn finalize_run(
             )
         } else if res.cost_status.as_deref() == Some("included") {
             (0.0, 0.0, "included".to_string())
+        } else if let Some(est) = priced_cost_cents(
+            prices,
+            res.model
+                .as_deref()
+                .or_else(|| harness_config.get("model").and_then(|v| v.as_str())),
+            &res.usage,
+        ) {
+            (est, est, "estimated".to_string())
         } else if let Some(est) = estimated_unpriced_cost_cents(&res.usage) {
             (est, est, "estimated".to_string())
         } else {

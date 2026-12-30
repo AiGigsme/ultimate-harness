@@ -62,6 +62,7 @@ and `--json`. Run `uh company help` for the full command list.
 | `src/company/mcp.rs` | `uh company mcp --run <id>` stdio MCP server: per-run sha256 key validation, claim-filtered `tools/list`, `tools/call` errors as text (`isError`) |
 | `src/company/agents.rs` | hire/pause/resume/retire, role defaults, charters, heartbeat, harness config validation |
 | `src/company/cli.rs` | `uh company` CLI + read-only loopback `serve` dashboard/API |
+| `src/company/service.rs` | OS scheduler service management for `run loop`: macOS launchd LaunchAgent plist + `launchctl` bootstrap/bootout, Linux systemd user unit (`systemctl --user`), status, `--print` dry-run |
 | `src/agent.rs` | integration seam: `company: Option<AgentBinding>` adds company tools to `AgentSession`; `company_tools_only` removes workspace/shell/MCP tools for company runs |
 
 State layout:
@@ -112,17 +113,24 @@ Behavior implemented in M0:
 - Costs: one cost event per run with tokens/usage, `included|reported|estimated|unpriced` status.
   Reported harness costs keep `reported`; subscription runs (`billing: "subscription"` or Claude
   `apiKeySource: none`/Codex login status) keep any equivalent value in `cost_cents` but bill `0`
-  with `included`; unpriced token usage gets the conservative fallback estimate `$1/M` input +
-  `$4/M` output (`100`/`400` cents per million tokens) as `estimated`/billed so budgets work without
-  a price table. Company budgets (default monthly 2500 cents hard stop) check billed cents in
-  admission; legacy unpriced events with tokens are also counted via fallback; no pre-run
+  with `included`. Price tables from user-level `<harness_home>/config.json` (and trusted project
+  `.harness/config.json` at the launch directory, overriding user prices) are loaded into company
+  runs: `uh_local` uses them directly, and external harness token usage without a reported cost is
+  priced from them. Models without a price entry get the conservative fallback estimate `$1/M`
+  input + `$4/M` output (`100`/`400` cents per million tokens) as `estimated`/billed so budgets
+  work without a price table. Company budgets (default monthly 2500 cents hard stop) check billed
+  cents in admission; legacy unpriced events with tokens are also counted via fallback; no pre-run
   reservation yet.
 - Loop safety: each `run tick` first recovers stale `queued`/`running` runs as failed `interrupted`,
   releases claimed wakes/checkouts and queues a `retry` wake for open tasks; `run cancel <runId>
   [--reason R] [--retry]` cancels an active run manually. Non-configuration failures retry up to 3
   times (4 attempts); after exhaustion a routine task is auto-cancelled so overlap policy does not
   wedge. `uh company run loop [--interval SECS] [--max-ticks N] [--json]` is the built-in scheduler
-  loop (aliases `daemon`/`watch`).
+  loop (aliases `daemon`/`watch`); an unbounded loop logs transient tick errors and continues,
+  while `--max-ticks` bounded runs return the error. `uh company run service
+  install|uninstall|status [--interval SECS] [--print] [--json]` manages an OS service (macOS
+  LaunchAgent via launchd with KeepAlive, Linux systemd user unit with Restart=always), logging to
+  `<company-home>/logs/loop.log`; `--print` shows the generated plist/unit without installing.
 - Claims: standard preset has 11 claims (no `governance:approvals:decide`, no `company:admin`);
   `low_trust_review` is empty and receives **no tools**. Tool lists and calls are claim-filtered;
   request_approval requires `governance:approvals:request`.
@@ -274,15 +282,16 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --locked` — 471 tests on main after company safety fixes + stage-1 sandbox hardening,
-  external harness adapters and emulator API hooks: 370 unit (61 company), 75 CLI, 17 company
-  end-to-end (scripted local
+- `cargo test --locked` — 475 tests on main after company safety fixes + stage-1/2 hardening
+  (sandbox, price tables, OS service), external harness adapters and emulator API hooks: 372 unit
+  (63 company), 75 CLI, 19 company end-to-end (scripted local
   model HTTP server, MCP stdio, multi-run review→changes→approval loop, scheduled-wake due timing,
   routine create+fire, process harness env/stdin/args + key hash, no-harness gate + process failure
   + HTTP webhook, fake Claude CLI updating a task through MCP, fake Codex CLI args/usage/billing,
   crash recovery + run cancel, failed-run retry + routine recovery, unpriced-token budget cutoff,
   run loop, process-harness timeout kill, process-harness sandbox write confinement, vendor
-  `allowUnsandboxed` gate), 2 diesel.parts emulator, 1 integration, 6 property.
+  `allowUnsandboxed` gate, user price-table pricing, `run service --print`/status),
+  2 diesel.parts emulator, 1 integration, 6 property.
   Company unit coverage includes cron next-time, routine overlap/paused refusal, experiment
   review-job creation, skills versions/edit, measures/readings/north star/goals, experiment
   medians/decisions, harness validation/args/stream parsers/env identity/availability/timeout

@@ -1586,7 +1586,8 @@ Surfaces and wiring:
   `company_tools_only=true`), `prompt.rs`, `tools.rs` (55 `flywheel_*` tools: 31 M0 P0 + 8 M1a + 16 M1b, audit on writes),
   `mcp.rs` (stdio MCP with sha256 per-run key validation), `agents.rs`, `cli.rs` (CLI + read-only
   `serve` dashboard), `schedule.rs` (five-field UTC cron next-time), `routine.rs` (due-routine task
-  materialization, skip overlap, refused paused agents, routine_runs), `harness.rs` (external
+  materialization, skip overlap, refused paused agents, routine_runs), `service.rs` (launchd plist
+  + systemd user unit install/uninstall/status/print for `run loop`), `harness.rs` (external
   harness adapters: `claude_local`, `codex_local`, `process`, `http`; async stdin and process-group
   timeout/background cleanup).
 - Integration seam in `src/agent.rs`: `company: Option<AgentBinding>` adds claim-filtered company
@@ -1619,10 +1620,13 @@ Surfaces and wiring:
 - **Loop safety on main:** `tick_once` recovers stale active runs as `failed/interrupted`, releases
   wakes/checkouts and queues retries; `run cancel <runId> [--reason] [--retry]`; bounded failed-run
   retries (3 retries) with routine-task cancellation after exhaustion; `run loop [--interval]
-  [--max-ticks]` built-in scheduler; unpriced token usage budgeted with conservative fallback
-  estimate; subscription billing isolated (`billed_cents: 0`, `included`); agent tool outputs
-  redact harness secrets; `command_risk` hardened and bench/verify sandbox resolution fails closed;
-  `self_improve::PROTECTED` includes `src/company/*`.
+  [--max-ticks]` built-in scheduler (unbounded loop survives transient tick errors) plus
+  `run service install|uninstall|status` (launchd/systemd user service, `--print`); price tables
+  loaded from user config + trusted project config for `uh_local`/external usage; unpriced token
+  usage budgeted with conservative fallback estimate; subscription billing isolated
+  (`billed_cents: 0`, `included`); agent tool outputs redact harness secrets; `command_risk`
+  hardened and bench/verify sandbox resolution fails closed; `self_improve::PROTECTED` includes
+  `src/company/*`.
 - **Emulator (v0.30.0, hardened on main):** `examples/diesel_parts_emulator.rs` +
   `examples/support/diesel_parts_emulator.rs` + `tests/diesel_parts_emulator.rs` simulate a
   `diesel.parts` startup (redirect → basic storefront → draft review changes → trust/SEO/shipping
@@ -1637,15 +1641,17 @@ Surfaces and wiring:
   support/inventory/outage) from a webhook snapshot, and `DIESEL_EMULATOR_LLM_BASE_URL` swaps the
   scripted model server for a real `uh_local` model endpoint. Documented in
   `docs/DIESEL_PARTS_EMULATOR.md`.
-- Validation: 61 company unit tests (including harness validation/args/stream parsers/env
-  identity/availability/timeouts, agent config redaction) + `tests/company.rs` (17 e2e tests with
+- Validation: 63 company unit tests (including harness validation/args/stream parsers/env
+  identity/availability/timeouts, agent config redaction, launchd/systemd unit rendering) +
+  `tests/company.rs` (19 e2e tests with
   scripted local model server, review/changes/approval loop, scheduled-wake timing, routine fire,
   MCP stdio, process harness env/stdin/key/timeout kill, no-harness gate, process failure, HTTP
   webhook, fake Claude CLI updating a task through MCP, fake Codex CLI args/usage/billing, crash
   recovery + cancel, failed-run retry + routine recovery, unpriced-token budget cutoff, run loop,
-  process-harness sandbox confinement, vendor opt-in gate)
-  and `tests/diesel_parts_emulator.rs` (2 tests: deterministic loop + external director shock);
-  full suite 471 tests (370 unit + 75 CLI + 17 company + 2 emulator + 1 integration + 6 property),
+  process-harness sandbox confinement, vendor opt-in gate, user price-table pricing, service
+  print/status) and `tests/diesel_parts_emulator.rs` (2 tests: deterministic loop + external
+  director shock); full suite 475 tests (372 unit + 75 CLI + 19 company + 2 emulator + 1
+  integration + 6 property),
   release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone Ollama
   `gpt-oss:20b` run completing a task via `flywheel_add_comment` + `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,

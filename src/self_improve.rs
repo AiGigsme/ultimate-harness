@@ -64,6 +64,7 @@ pub const PROTECTED: &[&str] = &[
     "src/company/routine.rs",
     "src/company/harness.rs",
     "src/company/ids.rs",
+    "src/company/service.rs",
     "build.rs",
     ".cargo/config.toml",
 ];

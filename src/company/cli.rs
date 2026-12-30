@@ -10,6 +10,7 @@ use crate::company::model::{
     InboxMessage, InteractionKind, InteractionStatus, NorthStar, Task, TaskStatus, TrustPreset,
     WorkProduct, WpHistoryEvent, WpStatus,
 };
+use crate::company::service;
 use crate::company::store::CompanyStore;
 use crate::company::tools::{create_task_as, update_task_as};
 use crate::ui;
@@ -167,6 +168,8 @@ Commands:\n\
   run wake <agent> [--task TASK] [--reason manual] [--json]\n\
   run tick [--json]\n\
   run loop [--interval SECS] [--max-ticks N] [--json]  Built-in scheduler loop (ticks + sleeps)\n\
+  run service install|uninstall|status [--interval SECS] [--print] [--json]\n\
+                                              Install/remove OS service (launchd/systemd user)\n\
   run cancel <runId> [--reason R] [--retry] [--json] Cancel a stuck/active run\n\
   run list [--json] | run show <runId> [--json]\n\
   budget show [--json]\n\
@@ -1433,7 +1436,7 @@ fn cmd_run(store: &CompanyStore, args: &[String]) -> i32 {
     let sub = args[0].as_str();
     let p = match parse(
         &args[1..],
-        &["--json", "--help", "--retry"],
+        &["--json", "--help", "--retry", "--print"],
         &[
             "--task",
             "--reason",
@@ -1446,6 +1449,68 @@ fn cmd_run(store: &CompanyStore, args: &[String]) -> i32 {
         Err(e) => return fail(e),
     };
     match sub {
+        "service" => {
+            let action = p.pos.first().map(String::as_str).unwrap_or("status");
+            let interval = p
+                .val("--interval")
+                .or_else(|| p.val("--interval-secs"))
+                .unwrap_or("30")
+                .parse::<u64>()
+                .unwrap_or(30)
+                .clamp(1, 86_400);
+            let result = match action {
+                "install" | "add" | "print" => {
+                    service::install(store, interval, p.flag("--print") || action == "print")
+                }
+                "uninstall" | "remove" | "off" => service::uninstall(store),
+                "status" | "show" => service::status(store),
+                other => {
+                    return fail(format!(
+                        "unknown run service action `{other}` (use install|uninstall|status)"
+                    ));
+                }
+            };
+            match result {
+                Ok(v) => {
+                    if p.flag("--json") {
+                        print_json(&v)
+                    } else if v.get("printed").and_then(|b| b.as_bool()) == Some(true) {
+                        println!("{}", v["content"].as_str().unwrap_or(""));
+                        0
+                    } else if v.get("uninstalled").and_then(|b| b.as_bool()) == Some(true) {
+                        ui::ok(&format!(
+                            "Removed company service {}",
+                            v["label"].as_str().unwrap_or("")
+                        ));
+                        0
+                    } else if v.get("installed").and_then(|b| b.as_bool()) == Some(true)
+                        && action != "status"
+                        && action != "show"
+                    {
+                        ui::ok(&format!(
+                            "Installed company service {} ({}) · unit {} · log {}",
+                            v["label"].as_str().unwrap_or(""),
+                            v["platform"].as_str().unwrap_or(""),
+                            v["unit_path"].as_str().unwrap_or(""),
+                            v["log_path"].as_str().unwrap_or("")
+                        ));
+                        0
+                    } else {
+                        println!(
+                            "{} [{}] installed={} loaded={} unit={} log={}",
+                            v["label"].as_str().unwrap_or(""),
+                            v["platform"].as_str().unwrap_or(""),
+                            v["installed"].as_bool().unwrap_or(false),
+                            v["loaded"].as_bool().unwrap_or(false),
+                            v["unit_path"].as_str().unwrap_or(""),
+                            v["log_path"].as_str().unwrap_or("")
+                        );
+                        0
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
         "wake" => {
             let Some(agent) = p.pos.first() else {
                 return fail("usage: uh company run wake <agent> [--task TASK] [--reason manual]");
@@ -1622,7 +1687,16 @@ fn cmd_run(store: &CompanyStore, args: &[String]) -> i32 {
                             }
                         }
                     }
-                    Err(e) => return fail(format!("run loop tick failed: {e}")),
+                    Err(e) => {
+                        if max_ticks.is_some() {
+                            return fail(format!("run loop tick failed: {e}"));
+                        }
+                        if p.flag("--json") {
+                            eprintln!("run loop tick failed: {e}");
+                        } else {
+                            ui::err(&format!("run loop tick failed: {e}"));
+                        }
+                    }
                 }
                 if max_ticks.is_some_and(|m| ticks >= m) {
                     break;

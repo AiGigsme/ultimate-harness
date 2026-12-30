@@ -1856,3 +1856,120 @@ fn company_process_harness_sandbox_confines_writes() {
         "expected sandbox failure, got {run}"
     );
 }
+
+#[test]
+fn company_user_price_table_prices_unpriced_model_usage() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Pricing Co", "--key", "PRCE", "--json"]);
+    fs::write(
+        env.home.join("config.json"),
+        json!({
+            "prices": {
+                "scripted-model": {
+                    "input_per_million": 1000.0,
+                    "output_per_million": 2000.0
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (base_url, requests) = scripted_server(vec![
+        tool_call(
+            "p1",
+            "flywheel_update_task",
+            json!({"status": "done", "resolution": "priced task done"}),
+        ),
+        final_msg("Priced task finished."),
+    ]);
+    let _ = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Ada",
+        "--provider",
+        "ollama",
+        "--model",
+        "scripted-model",
+        "--base-url",
+        &base_url,
+        "--max-steps",
+        "6",
+        "--json",
+    ]);
+    let _ = env.json(&[
+        "task",
+        "create",
+        "Priced task",
+        "--assignee",
+        "Ada",
+        "--json",
+    ]);
+    let tick = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    let run = &tick["runs"][0];
+    assert_eq!(run["status"], "completed", "run: {run}");
+    assert_eq!(run["cost_status"], "estimated", "run: {run}");
+    // 51 input tokens at $1000/M + 16 output tokens at $2000/M = $0.083 = 8.3 cents.
+    assert!(
+        (run["cost_cents"].as_f64().unwrap() - 8.3).abs() < 1e-6,
+        "cost: {run}"
+    );
+    assert!(
+        (run["billed_cents"].as_f64().unwrap() - 8.3).abs() < 1e-6,
+        "billed: {run}"
+    );
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(env.company_home.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["cost_events"][0]["status"], "estimated");
+    assert!((state["cost_events"][0]["billed_cents"].as_f64().unwrap() - 8.3).abs() < 1e-6);
+    let _ = requests;
+}
+
+#[test]
+fn company_run_service_print_and_status_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Service Co", "--key", "SRVC", "--json"]);
+    let printed = env.json(&[
+        "run",
+        "service",
+        "install",
+        "--interval",
+        "60",
+        "--print",
+        "--json",
+    ]);
+    assert_eq!(printed["printed"], true, "printed: {printed}");
+    assert_eq!(printed["label"], "com.uh.company.service-co");
+    assert!(
+        printed["platform"] == "launchd" || printed["platform"] == "systemd",
+        "printed: {printed}"
+    );
+    assert_eq!(printed["interval"], 60);
+    let content = printed["content"].as_str().unwrap();
+    assert!(content.contains("run"), "{content}");
+    assert!(content.contains("loop"), "{content}");
+    assert!(content.contains("--interval"), "{content}");
+    assert!(content.contains("60"), "{content}");
+    assert!(
+        content.contains(&env.company_home.to_string_lossy().to_string()),
+        "{content}"
+    );
+    assert!(
+        printed["log_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("logs/loop.log"),
+        "printed: {printed}"
+    );
+    let unit_path = printed["unit_path"].as_str().unwrap();
+    assert!(
+        !std::path::Path::new(unit_path).exists(),
+        "print must not install"
+    );
+    let status = env.json(&["run", "service", "status", "--json"]);
+    assert_eq!(status["label"], "com.uh.company.service-co");
+    assert_eq!(status["installed"], false, "status: {status}");
+}

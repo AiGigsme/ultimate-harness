@@ -220,7 +220,7 @@ variables. If a project needs another one, such as `DATABASE_URL`, opt in from y
 | `uh learn [latest\|SESSION] [--json]` | Distill a session into `.harness/skills/learned-<id>.md` + a deduplicated memory fact (also automatic on finish with `auto_learn`) |
 | `uh campaign <task>... [--concurrency N] [--background] [--json]` | Run isolated worktree child agents concurrently (developer/`--yes`); parent merge gate via `uh tasks merge` |
 | `uh capabilities [--json]` | Inventory all wired tools, MCP surfaces, skills, hooks, plays, roles, profile, and sandbox policy |
-| `uh company <cmd>` | **Company add-on (M0 + M1a/M1b loops):** standalone Flywheel-style team orchestration — `init`, `agent hire/list/pause`, `task create/list/show/update`, `work create/move`, `doc`, `inbox`, `skill`, `routine`, `measure`, `northstar`, `goal`, `experiment`, `run wake/tick/loop/cancel/list/show`, `budget`, `mcp --run`, `serve`. Default `uh_local` harness runs on UH providers (Ollama/hosted) with no Claude Code/Codex CLI needed; 55 claim-filtered `flywheel_*` tools include M1a loop tools (`schedule_wake`, `block_task`, `request_review`, `request_task_changes`, `hand_over`, `reassign_task`, `reply_to_request`, `read_progress`) and M1b loops (`create_routine`, `write_skill`/`edit_skill`, `declare_measure`/`record_reading`/`read_north_star`, `set_goal`/`list_goals`/`change_goal`/`decide_goal`, `start_experiment`/`list_experiments`/`decide_experiment`); see [`docs/COMPANY.md`](docs/COMPANY.md) and the runnable loop simulator `cargo run --release --example diesel_parts_emulator` ([`docs/DIESEL_PARTS_EMULATOR.md`](docs/DIESEL_PARTS_EMULATOR.md)) |
+| `uh company <cmd>` | **Company add-on (M0 + M1a/M1b loops):** standalone Flywheel-style team orchestration — `init`, `agent hire/list/pause`, `task create/list/show/update`, `work create/move`, `doc`, `inbox`, `skill`, `routine`, `measure`, `northstar`, `goal`, `experiment`, `run wake/tick/loop/service/cancel/list/show`, `budget`, `mcp --run`, `serve`. Default `uh_local` harness runs on UH providers (Ollama/hosted) with no Claude Code/Codex CLI needed; 55 claim-filtered `flywheel_*` tools include M1a loop tools (`schedule_wake`, `block_task`, `request_review`, `request_task_changes`, `hand_over`, `reassign_task`, `reply_to_request`, `read_progress`) and M1b loops (`create_routine`, `write_skill`/`edit_skill`, `declare_measure`/`record_reading`/`read_north_star`, `set_goal`/`list_goals`/`change_goal`/`decide_goal`, `start_experiment`/`list_experiments`/`decide_experiment`); see [`docs/COMPANY.md`](docs/COMPANY.md) and the runnable loop simulator `cargo run --release --example diesel_parts_emulator` ([`docs/DIESEL_PARTS_EMULATOR.md`](docs/DIESEL_PARTS_EMULATOR.md)) |
 | `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — Overview, **Orchestrator**, **Constructor**, **Builds**, **Self-improve**, Workbench, **Sites**, **PC Mind Map**, **Sandbox**, Live Trace, Controls, Connections, Campaigns, Memory & Skills, Diagnostics. Reloading the tab reconnects |
 | `uh dashboard url` | Print the running dashboard's address (with its session token) again |
 | `uh site [list\|presets\|add\|login\|tools\|call\|access\|client-id\|logout\|remove]` | **Sites:** sign in once (OAuth 2.1 + PKCE, or a token) to hosted MCP servers — Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok or any MCP URL — then list and call their tools; `uh site call <site> <tool> '<json>'` is how programs UH builds use a site |
@@ -631,7 +631,8 @@ network for **trusted** `build`/`test`/`lint` and built-in repair plays so depen
   `total_tokens`; Anthropic `input_tokens`/`output_tokens`) and logs a `model_call` event with
   tokens, latency, retries, finish reason, model/provider, and stream mode. Session summaries and
   `uh trace` accumulate/show tokens; the launch footer and REPL `/usage` show turn/session totals.
-- **Cost:** add an optional user price table in `.harness/config.json` (per million tokens):
+- **Cost:** add an optional user price table in `.harness/config.json` (or user-level
+  `<harness_home>/config.json`; company runs load both) per million tokens:
   ```json
   "prices": { "eval-model": { "input_per_million": 2.0, "output_per_million": 8.0 } }
   ```
@@ -1416,8 +1417,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 370 unit + 75 end-to-end CLI + 17 company end-to-end + 2 emulator + 1 integration + 6 property tests
-  (**471 total** on main after company safety fixes + sandbox hardening, external harness adapters and emulator API hooks; v0.30.0 shipped 449); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
+- **Tests:** 372 unit + 75 end-to-end CLI + 19 company end-to-end + 2 emulator + 1 integration + 6 property tests
+  (**475 total** on main after company safety fixes + sandbox/price-table/service hardening, external harness adapters and emulator API hooks; v0.30.0 shipped 449); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
   (`sandbox-exec`) and Linux; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
@@ -1426,9 +1427,10 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   routines, skills, measures/north star, goals, A/B experiments, loop-closing wakes, external
   harness adapters (`claude_local`, `codex_local`, `process`, `http`), crash recovery + `run cancel`
   + bounded failure retries, built-in `run loop` scheduler, fallback budget accounting for unpriced
-  models, subscription billing isolation, harness timeout process-group kills, process-harness
-  OS sandbox + vendor opt-in gate, agent-secret redaction, stdio MCP, read-only dashboard, and the
-  hardened `diesel_parts_emulator` loop test app
+  models, price-table-aware budgets, subscription billing isolation, harness timeout process-group
+  kills, process-harness OS sandbox + vendor opt-in gate, launchd/systemd scheduler service
+  management, agent-secret redaction, stdio MCP, read-only dashboard, and the hardened
+  `diesel_parts_emulator` loop test app
   (review changes, checkout outage, noisy A/B, inventory stockouts/restock, diminishing-returns ads,
   refunds/support tickets, supplier price shock + reprice, sustained-profitability goal, optional
   challenge-director API and external model API); bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native
