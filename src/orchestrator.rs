@@ -1903,9 +1903,26 @@ fn verify_dir_at(
         items,
     };
     let policy = Config::default().sandbox;
-    let sandbox = ResolvedSandbox::resolve(&policy, sandbox_mode, None, dir)
-        .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
+    let sandbox = match ResolvedSandbox::resolve(&policy, sandbox_mode, None, dir) {
+        Ok(s) => s,
+        Err(e) => {
+            return VerifyOutcome::Failed {
+                cmd: chain_cmd,
+                detail: format!("verify chain sandbox could not be resolved: {e}"),
+                run_id: run_id.to_string(),
+                tail: String::new(),
+            };
+        }
+    };
     let requested = sandbox_mode.unwrap_or(policy.mode);
+    if let Err(e) = crate::tools::unattended_unsandboxed_error(requested, sandbox.backend) {
+        return VerifyOutcome::Failed {
+            cmd: chain_cmd,
+            detail: format!("verify chain refused to run without a sandbox: {e}"),
+            run_id: run_id.to_string(),
+            tail: String::new(),
+        };
+    }
     let mut internal_bench = bench_cfg.clone();
     internal_bench.enabled = true;
     internal_bench.auto_repair = false;

@@ -46,6 +46,24 @@ pub const PROTECTED: &[&str] = &[
     "src/bench/run.rs",
     "src/self_improve.rs",
     "src/builds.rs",
+    // Company engine handles API keys, launches external harnesses and owns
+    // durable multi-agent state.
+    "src/company/mod.rs",
+    "src/company/model.rs",
+    "src/company/store.rs",
+    "src/company/claims.rs",
+    "src/company/wakes.rs",
+    "src/company/admission.rs",
+    "src/company/executor.rs",
+    "src/company/prompt.rs",
+    "src/company/tools.rs",
+    "src/company/mcp.rs",
+    "src/company/agents.rs",
+    "src/company/cli.rs",
+    "src/company/schedule.rs",
+    "src/company/routine.rs",
+    "src/company/harness.rs",
+    "src/company/ids.rs",
     "build.rs",
     ".cargo/config.toml",
 ];
@@ -213,7 +231,7 @@ pub fn violates_protection(file: &str, diff: &str) -> bool {
             removed = true;
         }
     }
-    if PROTECTED.contains(&file) {
+    if PROTECTED.contains(&file) || file.starts_with("src/company/") {
         return added || removed;
     }
     file.starts_with("tests/") && removed
@@ -2561,6 +2579,10 @@ mod tests {
             "src/config.rs",
             "src/exec.rs",
             "src/sandbox.rs",
+            "src/company/executor.rs",
+            "src/company/harness.rs",
+            "src/company/tools.rs",
+            "src/company/new_module.rs",
             "build.rs",
         ] {
             assert!(violates_protection(f, add), "{f}");

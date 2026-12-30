@@ -53,10 +53,10 @@ and `--json`. Run `uh company help` for the full command list.
 | `src/company/claims.rs` | 21 claims, `standard` and `low_trust_review` presets, `effective_claims`, `cap_claims` |
 | `src/company/wakes.rs` | durable wake queue: refused → duplicate → deferred (agent running on same task) → coalesced (pending same agent+task) → pending; deferred drain after run |
 | `src/company/admission.rs` | pure `decide_admission` in Flywheel gate order: draining, WIP wait, agent status/lastError/harness, task closed/not-started/assignment/stage/checkout/running/blockers/children, timer actionable, daily caps (person wakes skip), budget, concurrency, no-progress cooldown |
-| `src/company/executor.rs` | scheduler tick (promote scheduled tasks, due timers, claim+admit pending wakes), `uh_local` run executor through `AgentSession` with `company_tools_only=true` plus dispatch to external harness adapters, outcome/effects, cost ledger, continuation wakes (max 2), run event log |
-| `src/company/harness.rs` | external harness adapters: `claude_local` (Claude Code stream-json, per-run MCP config, resume, usage/billing), `codex_local` (Codex exec JSONL, MCP overrides, sandbox, resume, login-status billing), `process` (command/stdin/env), `http` (webhook request/response), availability checks and env allowlist |
+| `src/company/executor.rs` | scheduler tick (crash recovery of stale active runs, promote scheduled tasks, due timers, claim+admit pending wakes), `uh_local` run executor through `AgentSession` with `company_tools_only=true` plus dispatch to external harness adapters, outcome/effects, bounded failure retries, subscription/fallback cost accounting, continuation wakes (max 2), run cancel, run event log |
+| `src/company/harness.rs` | external harness adapters: `claude_local` (Claude Code stream-json, per-run MCP config, resume, usage/billing), `codex_local` (Codex exec JSONL, MCP overrides, sandbox, resume, login-status billing), `process` (command/stdin/env), `http` (webhook request/response), availability checks, env allowlist, async stdin + process-group timeout/background cleanup |
 | `src/company/prompt.rs` | ordered prompt sections: title, wake, agent/claims, task (+subtasks/blockers), work product stage, rules, skills, tools, comments, documents, this-run instructions, open tasks |
-| `src/company/tools.rs` | 55 `flywheel_*` tools (31 M0 P0 + 8 M1a loop + 16 M1b routine/skill/metric tools), claims-filtered, JSON schemas, in-process dispatch, audit of every write (including refusals), task/work-product/document/inbox/loop/metric logic |
+| `src/company/tools.rs` | 55 `flywheel_*` tools (31 M0 P0 + 8 M1a loop + 16 M1b routine/skill/metric tools), claims-filtered, JSON schemas, in-process dispatch, audit of every write (including refusals), task/work-product/document/inbox/loop/metric logic; agent tool outputs redact harness secrets (`env`, `headers`, key/token fields) |
 | `src/company/schedule.rs` | minimal five-field UTC cron validation and next-time calculation (timezone stored only in M1b) |
 | `src/company/routine.rs` | due-routine firing: materialize task + assigned wake, `skip` overlap policy, refuse paused/missing agents, `routine_runs` log |
 | `src/company/mcp.rs` | `uh company mcp --run <id>` stdio MCP server: per-run sha256 key validation, claim-filtered `tools/list`, `tools/call` errors as text (`isError`) |
@@ -109,10 +109,20 @@ Behavior implemented in M0:
   `inbox answer --text|--approve|--deny` answers and enqueues `question_answered`/`approval_approved`.
 - Skills: three seeded skills (`starting-and-ending-a-task`, `handing-work-to-another-agent`,
   `memory-protocol`), list/get/use_skill.
-- Costs: one cost event per run with tokens/usage, `included|reported|estimated|unpriced` status
-  (M0 prices via UH user price table if configured, else unpriced; harness config `billing:
-  "subscription"` → included). Company budgets (default monthly 2500 cents hard stop) checked in
-  admission; no reservations yet.
+- Costs: one cost event per run with tokens/usage, `included|reported|estimated|unpriced` status.
+  Reported harness costs keep `reported`; subscription runs (`billing: "subscription"` or Claude
+  `apiKeySource: none`/Codex login status) keep any equivalent value in `cost_cents` but bill `0`
+  with `included`; unpriced token usage gets the conservative fallback estimate `$1/M` input +
+  `$4/M` output (`100`/`400` cents per million tokens) as `estimated`/billed so budgets work without
+  a price table. Company budgets (default monthly 2500 cents hard stop) check billed cents in
+  admission; legacy unpriced events with tokens are also counted via fallback; no pre-run
+  reservation yet.
+- Loop safety: each `run tick` first recovers stale `queued`/`running` runs as failed `interrupted`,
+  releases claimed wakes/checkouts and queues a `retry` wake for open tasks; `run cancel <runId>
+  [--reason R] [--retry]` cancels an active run manually. Non-configuration failures retry up to 3
+  times (4 attempts); after exhaustion a routine task is auto-cancelled so overlap policy does not
+  wedge. `uh company run loop [--interval SECS] [--max-ticks N] [--json]` is the built-in scheduler
+  loop (aliases `daemon`/`watch`).
 - Claims: standard preset has 11 claims (no `governance:approvals:decide`, no `company:admin`);
   `low_trust_review` is empty and receives **no tools**. Tool lists and calls are claim-filtered;
   request_approval requires `governance:approvals:request`.
@@ -227,6 +237,12 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
   `--args` (JSON array or whitespace string), `--cwd`, `--url`, `--method`, `--headers JSON`,
   `--permission-mode`, `--code-access`, `--sandbox` in addition to `--model`, `--provider`,
   `--base-url`, `--max-steps`, `--timeout`, `--billing`.
+- **Timeouts/background jobs:** child stdin is written on a separate thread (a command that ignores
+  a large prompt cannot block the timer), children run in their own process group, timeouts kill the
+  whole group, and background processes holding output pipes are stopped after a short grace period.
+- **Secret handling:** `me` / `list_agents` / `get_agent` redact `env` and `headers` values and
+  secret-like config keys (`api_key`, token, secret, password, credential) before returning agents
+  to models.
 
 ### Loop emulator/test app
 
@@ -251,14 +267,17 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --locked` — 461 tests on main after external harness adapters and emulator API hooks:
-  366 unit (57 company), 75 CLI, 11 company end-to-end (scripted local model HTTP server, MCP stdio,
-  multi-run review→changes→approval loop, scheduled-wake due timing, routine create+fire, process
-  harness env/stdin/args + key hash, no-harness gate + process failure + HTTP webhook, fake Claude
-  CLI updating a task through MCP, fake Codex CLI args/usage/billing), 2 diesel.parts emulator, 1
-  integration, 6 property. Company unit coverage includes cron next-time, routine overlap/paused
-  refusal, experiment review-job creation, skills versions/edit, measures/readings/north star/goals,
-  experiment medians/decisions, harness validation/args/stream parsers/env identity/availability.
+- `cargo test --locked` — 470 tests on main after company safety fixes, external harness adapters
+  and emulator API hooks: 370 unit (61 company), 75 CLI, 16 company end-to-end (scripted local
+  model HTTP server, MCP stdio, multi-run review→changes→approval loop, scheduled-wake due timing,
+  routine create+fire, process harness env/stdin/args + key hash, no-harness gate + process failure
+  + HTTP webhook, fake Claude CLI updating a task through MCP, fake Codex CLI args/usage/billing,
+  crash recovery + run cancel, failed-run retry + routine recovery, unpriced-token budget cutoff,
+  run loop, process-harness timeout kill), 2 diesel.parts emulator, 1 integration, 6 property.
+  Company unit coverage includes cron next-time, routine overlap/paused refusal, experiment
+  review-job creation, skills versions/edit, measures/readings/north star/goals, experiment
+  medians/decisions, harness validation/args/stream parsers/env identity/availability/timeout
+  process-group kills, agent config redaction.
 - Live standalone smoke: `uh company` with `uh_local` + Ollama `gpt-oss:20b` created company
   `Local Co`, hired LocalBot, ran task `LOCAL-1` in one tick (~8.5s): `flywheel_add_comment`
   → `"hello from uh_local"`, `flywheel_update_task` done → resolution `"local run completed"`,
@@ -289,5 +308,6 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
   credential requests, dynamic connector tools + tool policies, catalog install.
 - Other M0 simplifications: single-writer JSON state (no Postgres/multi-worker leases), no
   cross-run session resume/held-prompt fingerprints, no rule holds/approval-committed acts, no
-  stage-owner/transition guards beyond the checks above, no budget reservation or rate-card table,
+  stage-owner/transition guards beyond the checks above, no pre-run budget reservation or rate-card
+  table (unpriced tokens use the conservative fallback estimate above),
   no dynamic connectors/browser/media, `serve` dashboard is read-only JSON/HTML only.

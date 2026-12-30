@@ -2,7 +2,7 @@
 //! disturb the existing top-level CLI parser.
 
 use crate::company::agents::hire_agent;
-use crate::company::executor::{TickFilter, run_events_tail, tick_once, wake_now};
+use crate::company::executor::{TickFilter, cancel_run, run_events_tail, tick_once, wake_now};
 use crate::company::ids::{new_id, now_ms};
 use crate::company::mcp::run_mcp_stdio;
 use crate::company::model::{
@@ -166,6 +166,8 @@ Commands:\n\
   skill list | skill show <slug> [--json]\n\
   run wake <agent> [--task TASK] [--reason manual] [--json]\n\
   run tick [--json]\n\
+  run loop [--interval SECS] [--max-ticks N] [--json]  Built-in scheduler loop (ticks + sleeps)\n\
+  run cancel <runId> [--reason R] [--retry] [--json] Cancel a stuck/active run\n\
   run list [--json] | run show <runId> [--json]\n\
   budget show [--json]\n\
   budget set --limit-cents N [--window month|day] [--soft] [--json]\n\
@@ -1427,7 +1429,17 @@ fn cmd_run(store: &CompanyStore, args: &[String]) -> i32 {
         return help();
     }
     let sub = args[0].as_str();
-    let p = match parse(&args[1..], &["--json", "--help"], &["--task", "--reason"]) {
+    let p = match parse(
+        &args[1..],
+        &["--json", "--help", "--retry"],
+        &[
+            "--task",
+            "--reason",
+            "--interval",
+            "--interval-secs",
+            "--max-ticks",
+        ],
+    ) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -1521,6 +1533,105 @@ fn cmd_run(store: &CompanyStore, args: &[String]) -> i32 {
             }
             Err(e) => fail(e),
         },
+        "cancel" => {
+            let Some(id) = p.pos.first() else {
+                return fail("usage: uh company run cancel <runId> [--reason R] [--retry]");
+            };
+            let reason = p.val("--reason").unwrap_or("cancelled by operator");
+            match cancel_run(store, id, reason, p.flag("--retry")) {
+                Ok(run) => {
+                    if p.flag("--json") {
+                        print_json(&json!(run))
+                    } else {
+                        ui::ok(&format!(
+                            "Cancelled run {} (agent {}, task {}){}",
+                            run.id,
+                            run.agent_id,
+                            run.task_id.as_deref().unwrap_or("-"),
+                            if p.flag("--retry") {
+                                " · retry wake queued"
+                            } else {
+                                ""
+                            }
+                        ));
+                        0
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "loop" | "daemon" | "watch" => {
+            let interval = p
+                .val("--interval")
+                .or_else(|| p.val("--interval-secs"))
+                .unwrap_or("30")
+                .parse::<u64>()
+                .unwrap_or(30)
+                .clamp(1, 86_400);
+            let max_ticks = match p.val("--max-ticks") {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(n) if n > 0 => Some(n),
+                    _ => return fail("--max-ticks must be a positive number"),
+                },
+                None => None,
+            };
+            let json_lines = p.flag("--json") && max_ticks.is_none();
+            let collect = p.flag("--json") && max_ticks.is_some();
+            let mut collected: Vec<Value> = Vec::new();
+            let mut ticks: u64 = 0;
+            loop {
+                match tick_once(store, None::<TickFilter>) {
+                    Ok(report) => {
+                        ticks += 1;
+                        if collect {
+                            collected.push(serde_json::to_value(&report).unwrap_or(Value::Null));
+                        } else if json_lines {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                            );
+                            let _ = std::io::stdout().flush();
+                        } else if !p.flag("--json")
+                            && (report.processed_wakes > 0
+                                || !report.started_runs.is_empty()
+                                || !report.notes.is_empty()
+                                || ticks == 1)
+                        {
+                            ui::ok(&format!(
+                                "tick {ticks}: processed {} wake(s), started {} run(s), refused {}, dropped {}",
+                                report.processed_wakes,
+                                report.started_runs.len(),
+                                report.refused.len(),
+                                report.dropped.len()
+                            ));
+                            for note in &report.notes {
+                                println!("  note: {note}");
+                            }
+                            for r in &report.runs {
+                                println!(
+                                    "  run {} — {} / {}",
+                                    r.id,
+                                    r.status.as_str(),
+                                    r.outcome.clone().unwrap_or_else(|| "-".into())
+                                );
+                                if let Some(e) = &r.failure_message {
+                                    println!("    error: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => return fail(format!("run loop tick failed: {e}")),
+                }
+                if max_ticks.is_some_and(|m| ticks >= m) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(interval));
+            }
+            if collect {
+                print_json(&json!({"ticks": collected, "count": ticks}));
+            }
+            0
+        }
         "list" => match store.load() {
             Ok(st) => {
                 if p.flag("--json") {

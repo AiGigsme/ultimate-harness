@@ -45,6 +45,40 @@ pub fn company_harness_configured(agent: &Agent) -> bool {
     crate::company::harness::is_configured(agent)
 }
 
+/// Consecutive failed runs retried automatically before a routine task is abandoned.
+const MAX_RUN_RETRIES: usize = 3;
+/// Conservative fallback price used only for budget accounting when a model has
+/// no user price table entry: $1/M input tokens, $4/M output tokens.
+const UNPRICED_INPUT_CENTS_PER_MILLION: f64 = 100.0;
+const UNPRICED_OUTPUT_CENTS_PER_MILLION: f64 = 400.0;
+
+fn estimated_unpriced_cost_cents(usage: &RunUsage) -> Option<f64> {
+    if usage.input_tokens == 0 && usage.output_tokens == 0 {
+        return None;
+    }
+    let cents = (usage.input_tokens as f64 * UNPRICED_INPUT_CENTS_PER_MILLION
+        + usage.output_tokens as f64 * UNPRICED_OUTPUT_CENTS_PER_MILLION)
+        / 1_000_000.0;
+    (cents.is_finite() && cents > 0.0).then_some(cents)
+}
+
+/// Billed cents for budget accounting, including legacy unpriced events that
+/// still carry token usage.
+fn event_billed_cents(e: &CostEvent) -> f64 {
+    if e.billed_cents > 0.0 {
+        return e.billed_cents;
+    }
+    if e.status == "unpriced" || e.status == "estimated" {
+        let usage = RunUsage {
+            input_tokens: e.input_tokens,
+            output_tokens: e.output_tokens,
+            ..Default::default()
+        };
+        return estimated_unpriced_cost_cents(&usage).unwrap_or(0.0);
+    }
+    e.billed_cents
+}
+
 fn budget_refusal(state: &CompanyState, now_iso: &str) -> Option<BudgetRefusal> {
     let today = &now_iso[..10.min(now_iso.len())];
     let month = &now_iso[..7.min(now_iso.len())];
@@ -59,7 +93,7 @@ fn budget_refusal(state: &CompanyState, now_iso: &str) -> Option<BudgetRefusal> 
                 "day" => e.occurred_at.starts_with(today),
                 _ => e.occurred_at.starts_with(month),
             })
-            .map(|e| e.billed_cents)
+            .map(event_billed_cents)
             .sum();
         if spent >= b.limit_cents {
             let code = if b.hard_stop {
@@ -125,7 +159,7 @@ fn build_snapshot(state: &CompanyState, wake: &Wake, now_ms: u64) -> Option<Admi
         .iter()
         .filter(|e| e.agent_id.as_deref() == Some(wake.agent_id.as_str()))
         .filter(|e| e.occurred_at.starts_with(today))
-        .map(|e| e.billed_cents)
+        .map(event_billed_cents)
         .sum();
     let mut no_progress_streak = 0usize;
     let mut last_run_finished_ms = None;
@@ -302,16 +336,190 @@ fn enqueue_due_experiment_reviews(state: &mut CompanyState, now_ms: u64) -> Resu
     Ok(count)
 }
 
+/// Mark active runs left behind by a crash as failed, release their wakes and
+/// task checkouts, and queue retry wakes for open tasks.
+struct InterruptedRun {
+    idx: usize,
+    run_id: String,
+    agent_id: String,
+    task_id: Option<String>,
+    wake_id: Option<String>,
+    prev_status: RunStatus,
+}
+
+pub fn recover_interrupted_runs(state: &mut CompanyState, now_ms: u64) -> Vec<String> {
+    let now = utc_now_iso();
+    let active: Vec<InterruptedRun> = state
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.status.is_active())
+        .map(|(i, r)| InterruptedRun {
+            idx: i,
+            run_id: r.id.clone(),
+            agent_id: r.agent_id.clone(),
+            task_id: r.task_id.clone(),
+            wake_id: r.wake_id.clone(),
+            prev_status: r.status,
+        })
+        .collect();
+    let mut notes = Vec::new();
+    for run in &active {
+        let InterruptedRun {
+            idx,
+            run_id,
+            agent_id,
+            task_id,
+            wake_id,
+            prev_status,
+        } = run;
+        {
+            let run = &mut state.runs[*idx];
+            run.status = RunStatus::Failed;
+            run.outcome = Some("failed".to_string());
+            run.failure_code = Some("interrupted".to_string());
+            run.failure_message = Some(format!(
+                "run was interrupted while {} before completion (recovered by scheduler)",
+                prev_status.as_str()
+            ));
+            run.finished_at = Some(now.clone());
+            run.finished_ms = Some(now_ms);
+        }
+        if let Some(wid) = wake_id {
+            if let Some(w) = state.wakes.iter_mut().find(|w| w.id == *wid) {
+                if w.status == WakeStatus::Claimed {
+                    w.status = WakeStatus::Done;
+                    w.note = Some("run interrupted; recovered by scheduler".to_string());
+                    w.updated_at = now.clone();
+                }
+            }
+        }
+        if let Some(tid) = task_id {
+            if let Some(task) = state.task_mut(tid) {
+                if task
+                    .checkout
+                    .as_ref()
+                    .is_some_and(|c| c.agent_id == *agent_id)
+                {
+                    task.checkout = None;
+                    task.updated_at = now.clone();
+                }
+            }
+        }
+        notes.push(format!(
+            "recovered interrupted run {run_id} (agent {agent_id}, was {})",
+            prev_status.as_str()
+        ));
+    }
+    for run in &active {
+        if let Some(tid) = &run.task_id {
+            if state.task(tid).is_some_and(|t| t.status.is_open()) {
+                let cause = format!("recovered-{}", run.run_id);
+                let enq = crate::company::wakes::enqueue_wake(
+                    state,
+                    &run.agent_id,
+                    Some(tid),
+                    "retry",
+                    Some(&cause),
+                );
+                if enq.status == "pending" {
+                    notes.push(format!("queued retry wake for task {tid}"));
+                }
+            }
+        }
+    }
+    notes
+}
+
+/// Operator cancellation of an active run: marks it cancelled, releases the
+/// claimed wake and task checkout, and optionally queues a retry wake.
+pub fn cancel_run(
+    store: &CompanyStore,
+    run_id: &str,
+    reason: &str,
+    retry: bool,
+) -> Result<Run, String> {
+    let now = utc_now_iso();
+    let now_ms = crate::company::ids::now_ms();
+    store.with_state(|st| {
+        let idx = st
+            .runs
+            .iter()
+            .position(|r| r.id == run_id)
+            .ok_or_else(|| format!("run not found: {run_id}"))?;
+        if !st.runs[idx].status.is_active() {
+            return Err(format!(
+                "run {run_id} is {} and cannot be cancelled",
+                st.runs[idx].status.as_str()
+            ));
+        }
+        let agent_id = st.runs[idx].agent_id.clone();
+        let task_id = st.runs[idx].task_id.clone();
+        let wake_id = st.runs[idx].wake_id.clone();
+        {
+            let run = &mut st.runs[idx];
+            run.status = RunStatus::Cancelled;
+            run.outcome = Some("cancelled".to_string());
+            run.failure_code = Some("cancelled".to_string());
+            run.failure_message = Some(if reason.trim().is_empty() {
+                "cancelled by operator".to_string()
+            } else {
+                reason.trim().to_string()
+            });
+            run.finished_at = Some(now.clone());
+            run.finished_ms = Some(now_ms);
+        }
+        if let Some(wid) = &wake_id {
+            if let Some(w) = st.wakes.iter_mut().find(|w| w.id == *wid) {
+                if w.status == WakeStatus::Claimed {
+                    w.status = WakeStatus::Done;
+                    w.note = Some("run cancelled by operator".to_string());
+                    w.updated_at = now.clone();
+                }
+            }
+        }
+        if let Some(tid) = &task_id {
+            if let Some(task) = st.task_mut(tid) {
+                if task
+                    .checkout
+                    .as_ref()
+                    .is_some_and(|c| c.agent_id == agent_id)
+                {
+                    task.checkout = None;
+                    task.updated_at = now.clone();
+                }
+            }
+        }
+        crate::company::wakes::drain_deferred_wakes(st, &agent_id, task_id.as_deref());
+        if retry {
+            if let Some(tid) = &task_id {
+                if st.task(tid).is_some_and(|t| t.status.is_open()) {
+                    let cause = format!("cancelled-{run_id}");
+                    let _ = crate::company::wakes::enqueue_wake(
+                        st,
+                        &agent_id,
+                        Some(tid),
+                        "retry",
+                        Some(&cause),
+                    );
+                }
+            }
+        }
+        Ok(st.runs[idx].clone())
+    })
+}
+
 /// Run one scheduler tick: promote scheduled work, fire due timers, claim and
 /// run due pending wakes (optionally filtered to one agent/task).
 pub fn tick_once(store: &CompanyStore, filter: Option<TickFilter>) -> Result<TickReport, String> {
     let now_ms = crate::company::ids::now_ms();
-    store.with_state(|st| {
+    let recovered_notes = store.with_state(|st| {
+        let notes = recover_interrupted_runs(st, now_ms);
         promote_scheduled_tasks(st, now_ms);
         enqueue_due_timers(st, now_ms);
         crate::company::routine::enqueue_due_routines(st, now_ms)?;
         enqueue_due_experiment_reviews(st, now_ms)?;
-        Ok(())
+        Ok(notes)
     })?;
     let state = store.load()?;
     let mut queue: Vec<Wake> = state
@@ -330,7 +538,10 @@ pub fn tick_once(store: &CompanyStore, filter: Option<TickFilter>) -> Result<Tic
         .cloned()
         .collect();
     queue.sort_by_key(|w| w.created_ms);
-    let mut report = TickReport::default();
+    let mut report = TickReport {
+        notes: recovered_notes,
+        ..Default::default()
+    };
     let mut seen: HashSet<String> = HashSet::new();
     for wake in queue {
         if !seen.insert(wake.id.clone()) {
@@ -875,7 +1086,18 @@ fn finalize_run(
             "no_progress".to_string()
         };
 
-        let (cost_cents, billed_cents, cost_status) = if let Some(cents) = res.cost_cents {
+        let subscription = res.usage.billing.as_deref() == Some("subscription")
+            || harness_config.get("billing").and_then(|v| v.as_str()) == Some("subscription");
+        let (cost_cents, billed_cents, cost_status) = if subscription {
+            // Subscription runs may report an equivalent API value, but they do
+            // not consume the company's metered budget.
+            let reported = res
+                .cost_cents
+                .map(|c| c.max(0.0))
+                .or_else(|| res.cost_usd.map(|u| (u * 100.0).max(0.0)))
+                .unwrap_or(0.0);
+            (reported, 0.0, "included".to_string())
+        } else if let Some(cents) = res.cost_cents {
             let cents = cents.max(0.0);
             (
                 cents,
@@ -893,11 +1115,10 @@ fn finalize_run(
                     .clone()
                     .unwrap_or_else(|| "estimated".to_string()),
             )
-        } else if res.cost_status.as_deref() == Some("included")
-            || res.usage.billing.as_deref() == Some("subscription")
-            || harness_config.get("billing").and_then(|v| v.as_str()) == Some("subscription")
-        {
+        } else if res.cost_status.as_deref() == Some("included") {
             (0.0, 0.0, "included".to_string())
+        } else if let Some(est) = estimated_unpriced_cost_cents(&res.usage) {
+            (est, est, "estimated".to_string())
         } else {
             (0.0, 0.0, "unpriced".to_string())
         };
@@ -964,6 +1185,53 @@ fn finalize_run(
             }
         }
 
+        // Failed runs: retry transient/adapter failures automatically with a
+        // bounded attempt count. When retries are exhausted for a routine task,
+        // cancel it so the routine's overlap policy does not wedge forever.
+        let failed_not_cancelled =
+            !res.ok && !matches!(res.failure_code.as_deref(), Some("cancelled"));
+        if failed_not_cancelled {
+            if let Some(tid) = task_id.as_deref() {
+                let task_open = st.task(tid).is_some_and(|t| t.status.is_open());
+                if task_open {
+                    let prior_failures = st
+                        .runs
+                        .iter()
+                        .filter(|r| {
+                            r.id != run_id
+                                && r.task_id.as_deref() == Some(tid)
+                                && r.status == RunStatus::Failed
+                                && !matches!(
+                                    r.failure_code.as_deref(),
+                                    Some("cancelled") | Some("interrupted")
+                                )
+                        })
+                        .count();
+                    let can_retry = res.failure_code.as_deref() != Some("configuration")
+                        && prior_failures < MAX_RUN_RETRIES;
+                    if can_retry {
+                        let cause = format!("failed-run-{run_id}");
+                        let _ = crate::company::wakes::enqueue_wake(
+                            st,
+                            &agent_id,
+                            Some(tid),
+                            "retry",
+                            Some(&cause),
+                        );
+                    } else if st.task(tid).and_then(|t| t.routine_id.clone()).is_some() {
+                        if let Some(t) = st.task_mut(tid) {
+                            t.status = TaskStatus::Cancelled;
+                            t.resolution = Some(format!(
+                                "Auto-cancelled after {} failed attempt(s); the routine will create a fresh task on its next run.",
+                                prior_failures + 1
+                            ));
+                            t.updated_at = now.clone();
+                            t.updated_ms = now_ms;
+                        }
+                    }
+                }
+            }
+        }
         // Release deferred wakes for this (agent, task), then queue a continuation
         // when a task run made no progress (max 2 continuations).
         crate::company::wakes::drain_deferred_wakes(st, &agent_id, task_id.as_deref());

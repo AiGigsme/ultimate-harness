@@ -4422,8 +4422,7 @@ fn bench_cli_context(
     let paths = HarnessPaths::new(&root);
     let trusted = config::is_trusted(&paths.root);
     let (cfg, _) = paths.load_config().effective_for_trust(trusted);
-    let sandbox = ResolvedSandbox::resolve(&cfg.sandbox, None, None, &root)
-        .unwrap_or_else(|_| ResolvedSandbox::unsandboxed());
+    let sandbox = ResolvedSandbox::resolve(&cfg.sandbox, None, None, &root)?;
     let home = harness_home();
     let user_home = std::env::var("HOME")
         .ok()

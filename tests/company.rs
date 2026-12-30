@@ -306,15 +306,15 @@ fn company_init_hire_task_local_run_and_mcp() {
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0]["body"], "Flywheel smoke test OK");
 
-    // Cost event booked once (unpriced: no model price table in M0).
+    // Cost event booked once with conservative fallback pricing for unpriced token usage.
     let show = env.json(&["show", "--json"]);
     assert_eq!(show["counts"]["runs"], 1);
     assert_eq!(show["cost"]["events"], 1);
     let state: Value =
         serde_json::from_str(&fs::read_to_string(env.company_home.join("state.json")).unwrap())
             .unwrap();
-    assert_eq!(state["runs"][0]["cost_status"], "unpriced");
-    assert_eq!(state["runs"][0]["billed_cents"], 0.0);
+    assert_eq!(state["runs"][0]["cost_status"], "estimated");
+    assert!(state["runs"][0]["billed_cents"].as_f64().unwrap() > 0.0);
 
     // Run artifacts exist and are private (0600).
     let run_dir = env.company_home.join("runs").join(&run_id);
@@ -1167,8 +1167,13 @@ printf '%s\n' '{"type":"result","session_id":"sess-claude-1","result":"claude ha
     assert_eq!(run["usage"]["cache_write_tokens"], 2);
     assert_eq!(run["usage"]["billing"], "subscription");
     assert!((run["cost_cents"].as_f64().unwrap() - 25.0).abs() < 1e-9);
-    assert!((run["billed_cents"].as_f64().unwrap() - 25.0).abs() < 1e-9);
-    assert_eq!(run["cost_status"], "reported");
+    assert_eq!(run["billed_cents"], 0.0);
+    assert_eq!(run["cost_status"], "included");
+    let claude_state: Value =
+        serde_json::from_str(&fs::read_to_string(env.company_home.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(claude_state["cost_events"][0]["billed_cents"], 0.0);
+    assert_eq!(claude_state["cost_events"][0]["status"], "included");
     let run_id = run["id"].as_str().unwrap().to_string();
 
     let run_dir = env.company_home.join("runs").join(&run_id);
@@ -1329,4 +1334,441 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input
     assert!(env_txt.contains(&format!("task={task_id}")), "{env_txt}");
     assert!(env_txt.contains("reason=assigned"), "{env_txt}");
     assert!(env_txt.contains(&format!("key={key}")), "{env_txt}");
+}
+
+#[test]
+fn company_crash_recovery_and_cancel_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Crash Co", "--key", "CRSH", "--json"]);
+    let script = env._base.path().join("ok-harness.sh");
+    write_script(&script, "#!/bin/sh\ncat >/dev/null\necho recovered-ok\n");
+    let cmd = script.to_string_lossy().to_string();
+    let agent = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Proc",
+        "--harness",
+        "process",
+        "--command",
+        &cmd,
+        "--timeout",
+        "10",
+        "--json",
+    ]);
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let created = env.json(&[
+        "task",
+        "create",
+        "Crash task",
+        "--assignee",
+        "Proc",
+        "--json",
+    ]);
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    let state_path = env.company_home.join("state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let wake_id = st["wakes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["task_id"] == task_id && w["status"] == "pending")
+        .and_then(|w| w["id"].as_str())
+        .unwrap()
+        .to_string();
+    for w in st["wakes"].as_array_mut().unwrap() {
+        if w["id"] == wake_id {
+            w["status"] = json!("claimed");
+        }
+    }
+    st["tasks"][0]["status"] = json!("in_progress");
+    st["tasks"][0]["checkout"] = json!({"agent_id": agent_id, "since_ms": 1});
+    let now = "2026-01-01T00:00:00Z";
+    st["runs"].as_array_mut().unwrap().push(json!({
+        "id": "run_crash",
+        "agent_id": agent_id,
+        "task_id": task_id,
+        "wake_id": wake_id,
+        "wake_reason": "assigned",
+        "status": "running",
+        "outcome": null,
+        "harness": "process",
+        "created_at": now,
+        "created_ms": 1,
+        "started_at": now,
+        "started_ms": 2
+    }));
+    fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+
+    let tick = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    assert_eq!(tick["runs"][0]["wake_reason"], "retry", "tick: {tick}");
+    assert_eq!(tick["runs"][0]["status"], "completed", "tick: {tick}");
+    assert_eq!(tick["runs"][0]["summary"], "recovered-ok");
+    assert!(
+        tick["notes"]
+            .to_string()
+            .contains("recovered interrupted run run_crash"),
+        "notes: {}",
+        tick["notes"]
+    );
+    let st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let old = st["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "run_crash")
+        .unwrap();
+    assert_eq!(old["status"], "failed");
+    assert_eq!(old["outcome"], "failed");
+    assert_eq!(old["failure_code"], "interrupted");
+    assert!(old["finished_at"].is_string());
+    let task = env.json(&["task", "show", &task_id, "--json"]);
+    assert!(task["checkout"].is_null(), "task: {task}");
+
+    // Operator cancel of a stuck run releases the wake/checkout and does not auto-retry.
+    let env2 = CompanyEnv::new();
+    env2.json(&["init", "Cancel Co", "--key", "CNCL", "--json"]);
+    let script2 = env2._base.path().join("sleep-harness.sh");
+    write_script(&script2, "#!/bin/sh\nsleep 5\n");
+    let cmd2 = script2.to_string_lossy().to_string();
+    let agent2 = env2.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Stuck",
+        "--harness",
+        "process",
+        "--command",
+        &cmd2,
+        "--timeout",
+        "10",
+        "--json",
+    ]);
+    let agent2_id = agent2["id"].as_str().unwrap().to_string();
+    let created2 = env2.json(&[
+        "task",
+        "create",
+        "Stuck task",
+        "--assignee",
+        "Stuck",
+        "--json",
+    ]);
+    let task2_id = created2["task"]["id"].as_str().unwrap().to_string();
+    let state2_path = env2.company_home.join("state.json");
+    let mut st2: Value = serde_json::from_str(&fs::read_to_string(&state2_path).unwrap()).unwrap();
+    let wake2_id = st2["wakes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["task_id"] == task2_id && w["status"] == "pending")
+        .and_then(|w| w["id"].as_str())
+        .unwrap()
+        .to_string();
+    for w in st2["wakes"].as_array_mut().unwrap() {
+        if w["id"] == wake2_id {
+            w["status"] = json!("claimed");
+        }
+    }
+    st2["tasks"][0]["status"] = json!("in_progress");
+    st2["tasks"][0]["checkout"] = json!({"agent_id": agent2_id, "since_ms": 1});
+    st2["runs"].as_array_mut().unwrap().push(json!({
+        "id": "run_stuck",
+        "agent_id": agent2_id,
+        "task_id": task2_id,
+        "wake_id": wake2_id,
+        "wake_reason": "assigned",
+        "status": "running",
+        "outcome": null,
+        "harness": "process",
+        "created_at": now,
+        "created_ms": 1,
+        "started_at": now,
+        "started_ms": 2
+    }));
+    fs::write(&state2_path, serde_json::to_string_pretty(&st2).unwrap()).unwrap();
+    let cancelled = env2.json(&[
+        "run",
+        "cancel",
+        "run_stuck",
+        "--reason",
+        "operator stop",
+        "--json",
+    ]);
+    assert_eq!(cancelled["status"], "cancelled", "cancel: {cancelled}");
+    assert_eq!(cancelled["outcome"], "cancelled");
+    assert_eq!(cancelled["failure_code"], "cancelled");
+    assert_eq!(cancelled["failure_message"], "operator stop");
+    let task2 = env2.json(&["task", "show", &task2_id, "--json"]);
+    assert!(task2["checkout"].is_null(), "task2: {task2}");
+    let st2: Value = serde_json::from_str(&fs::read_to_string(&state2_path).unwrap()).unwrap();
+    assert!(
+        st2["wakes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["status"] != "claimed" && w["status"] != "pending")
+    );
+    let tick2 = env2.json(&["run", "tick", "--json"]);
+    assert_eq!(tick2["runs"].as_array().unwrap().len(), 0, "tick2: {tick2}");
+}
+
+#[cfg(unix)]
+#[test]
+fn company_failed_run_retries_and_routine_recovers_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Retry Co", "--key", "RTRY", "--json"]);
+    let marker = env._base.path().join("failed-once.marker");
+    let script = env._base.path().join("flaky-harness.sh");
+    let shell_body = r#"#!/bin/sh
+if [ ! -f __MARKER__ ]; then
+  touch __MARKER__
+  echo "simulated 503" >&2
+  exit 2
+fi
+cat >/dev/null
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"flywheel_update_task","arguments":{"status":"done","resolution":"recovered after retry"}}}' | __BIN__ company --home "$UH_COMPANY_HOME" mcp --run "$UH_COMPANY_RUN_ID" >/dev/null
+echo "retry succeeded"
+"#
+    .replace("__MARKER__", &shell_quote(&marker.to_string_lossy()))
+    .replace("__BIN__", &shell_quote(bin()));
+    write_script(&script, &shell_body);
+    let cmd = script.to_string_lossy().to_string();
+    let _ = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Retry",
+        "--harness",
+        "process",
+        "--command",
+        &cmd,
+        "--timeout",
+        "20",
+        "--json",
+    ]);
+    let _ = env.json(&[
+        "routine",
+        "create",
+        "--name",
+        "Daily job",
+        "--instructions",
+        "Do it",
+        "--assign",
+        "Retry",
+        "--interval-seconds",
+        "3600",
+        "--json",
+    ]);
+    let state_path = env.company_home.join("state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    st["routines"][0]["next_run_ms"] = json!(0);
+    fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+
+    let tick1 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick1["runs"].as_array().unwrap().len(), 1, "tick1: {tick1}");
+    assert_eq!(tick1["runs"][0]["status"], "failed", "tick1: {tick1}");
+    assert_eq!(tick1["runs"][0]["failure_code"], "adapter_failed");
+    let st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(
+        st["wakes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["reason"] == "retry" && w["status"] == "pending"),
+        "retry wake missing: {}",
+        st["wakes"]
+    );
+
+    let tick2 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick2["runs"].as_array().unwrap().len(), 1, "tick2: {tick2}");
+    assert_eq!(tick2["runs"][0]["status"], "completed", "tick2: {tick2}");
+    assert_eq!(tick2["runs"][0]["outcome"], "completed", "tick2: {tick2}");
+    let tasks = env.json(&["task", "list", "--json"]);
+    assert_eq!(tasks["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tasks["items"][0]["status"], "done");
+    assert_eq!(tasks["items"][0]["resolution"], "recovered after retry");
+
+    // Next scheduled run fires again because the earlier task is closed.
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    st["routines"][0]["next_run_ms"] = json!(0);
+    fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    let tick3 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick3["runs"].as_array().unwrap().len(), 1, "tick3: {tick3}");
+    assert_eq!(tick3["runs"][0]["status"], "completed", "tick3: {tick3}");
+    let tasks = env.json(&["task", "list", "--json"]);
+    assert_eq!(tasks["items"].as_array().unwrap().len(), 2);
+    let st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        st["routine_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["outcome"] == "materialised")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn company_budget_blocks_unpriced_token_usage() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Budget Co", "--key", "BGT", "--json"]);
+    let _ = env.json(&[
+        "budget",
+        "set",
+        "--limit-cents",
+        "1",
+        "--window",
+        "month",
+        "--json",
+    ]);
+    let resp = json!({
+        "summary": "used a lot of tokens",
+        "usage": {"inputTokens": 3_000_000, "outputTokens": 0}
+    })
+    .to_string();
+    let (base_url, requests) = scripted_server(vec![resp]);
+    let url = format!("{base_url}/hook");
+    let _ = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Web",
+        "--harness",
+        "http",
+        "--url",
+        &url,
+        "--json",
+    ]);
+    let _ = env.json(&["task", "create", "Big task", "--assignee", "Web", "--json"]);
+    let tick1 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick1["runs"].as_array().unwrap().len(), 1, "tick1: {tick1}");
+    let run = &tick1["runs"][0];
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["cost_status"], "estimated", "run: {run}");
+    assert!((run["billed_cents"].as_f64().unwrap() - 300.0).abs() < 1e-6);
+    assert!((run["cost_cents"].as_f64().unwrap() - 300.0).abs() < 1e-6);
+
+    let tick2 = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick2["runs"].as_array().unwrap().len(), 0, "tick2: {tick2}");
+    let refused = tick2["refused"].as_array().unwrap();
+    assert!(
+        refused.iter().any(|r| r["code"] == "budget_hard_stop"),
+        "expected budget_hard_stop: {tick2}"
+    );
+    let _ = requests;
+}
+
+#[test]
+fn company_run_loop_ticks_due_routine() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Loop Co", "--key", "LOOP", "--json"]);
+    let (base_url, requests) = scripted_server(vec![
+        tool_call(
+            "l1",
+            "flywheel_update_task",
+            json!({"status": "done", "resolution": "loop task done"}),
+        ),
+        final_msg("Loop task finished."),
+    ]);
+    let _ = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Ada",
+        "--provider",
+        "ollama",
+        "--model",
+        "scripted-model",
+        "--base-url",
+        &base_url,
+        "--max-steps",
+        "6",
+        "--json",
+    ]);
+    let _ = env.json(&[
+        "routine",
+        "create",
+        "--name",
+        "Loop schedule",
+        "--instructions",
+        "Run the check",
+        "--assign",
+        "Ada",
+        "--interval-seconds",
+        "3600",
+        "--json",
+    ]);
+    let state_path = env.company_home.join("state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    st["routines"][0]["next_run_ms"] = json!(0);
+    fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    let out = env.json(&[
+        "run",
+        "loop",
+        "--interval",
+        "1",
+        "--max-ticks",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(out["count"], 1, "loop: {out}");
+    let ticks = out["ticks"].as_array().unwrap();
+    assert_eq!(ticks.len(), 1);
+    assert_eq!(ticks[0]["runs"].as_array().unwrap().len(), 1, "loop: {out}");
+    assert_eq!(ticks[0]["runs"][0]["status"], "completed");
+    let tasks = env.json(&["task", "list", "--json"]);
+    assert_eq!(tasks["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tasks["items"][0]["status"], "done");
+    let _ = requests;
+}
+
+#[cfg(unix)]
+#[test]
+fn company_process_harness_timeout_holds_e2e() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Timeout Co", "--key", "TIME", "--json"]);
+    let script = env._base.path().join("slow-harness.sh");
+    write_script(&script, "#!/bin/sh\nsleep 10 & sleep 10\n");
+    let cmd = script.to_string_lossy().to_string();
+    let _ = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Slow",
+        "--harness",
+        "process",
+        "--command",
+        &cmd,
+        "--timeout",
+        "1",
+        "--json",
+    ]);
+    let _ = env.json(&[
+        "task",
+        "create",
+        "Slow task",
+        "--assignee",
+        "Slow",
+        "--json",
+    ]);
+    let started = Instant::now();
+    let tick = env.json(&["run", "tick", "--json"]);
+    let elapsed = started.elapsed();
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    let run = &tick["runs"][0];
+    assert_eq!(run["status"], "failed", "run: {run}");
+    assert_eq!(run["failure_code"], "deadline", "run: {run}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "timeout took {:.1}s",
+        elapsed.as_secs_f64()
+    );
 }

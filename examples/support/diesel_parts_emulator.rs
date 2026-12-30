@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -59,6 +60,7 @@ const AD_ROAS_CUT_THRESHOLD: f64 = 3.5;
 const SUPPORT_COST_PER_TICKET: f64 = 6.0;
 const REFUND_FEE_USD: f64 = 8.0;
 const BASE_AVG_PRICE: f64 = 119.0;
+static EMULATOR_RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 const HEADLINE_A: &str = "Shop Diesel Parts";
 const HEADLINE_B: &str = "Diesel Parts In Stock";
 
@@ -2496,10 +2498,12 @@ pub fn run_diesel_parts_emulator() -> Result<EmulatorReport, String> {
 pub fn run_diesel_parts_emulator_with_options(
     opts: EmulatorOptions,
 ) -> Result<EmulatorReport, String> {
+    let sequence = EMULATOR_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let unique = format!(
-        "uh-diesel-emulator-{}-{}",
+        "uh-diesel-emulator-{}-{}-{}",
         std::process::id(),
-        harness::util::unix_millis()
+        harness::util::unix_millis(),
+        sequence
     );
     let home = opts
         .home

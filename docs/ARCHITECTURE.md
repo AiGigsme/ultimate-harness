@@ -1379,7 +1379,7 @@ warning, and one write nudge for Constructor workers that announce a write witho
   `*_SECRET`, `*_PASSWORD`, `UH_SITE_*`, `SSH_AUTH_SOCK`; `builds::spawn_run` calls it.
 - **Self-improve:** verify requires a clean tree, runs in the sandbox, writes a verified binary
   SHA-256 (`uh.verified.sha256`), and install refuses a changed binary; `build.rs` and
-  `.cargo/config.toml` are protected; sync ignores `.harness/` runtime dirt; status shows only
+  `.cargo/config.toml` and `src/company/*` (keys, external harnesses, durable state) are protected; sync ignores `.harness/` runtime dirt; status shows only
   net-diff surviving task changes.
 - **Global state lock:** `util::FileLock` (`flock`) guards `~/.ultimate-harness/orchestrator.json`
   via `orchestrator.lock`; dashboard holds it for its lifetime, CLI Constructor resume for its run.
@@ -1587,7 +1587,8 @@ Surfaces and wiring:
   `mcp.rs` (stdio MCP with sha256 per-run key validation), `agents.rs`, `cli.rs` (CLI + read-only
   `serve` dashboard), `schedule.rs` (five-field UTC cron next-time), `routine.rs` (due-routine task
   materialization, skip overlap, refused paused agents, routine_runs), `harness.rs` (external
-  harness adapters: `claude_local`, `codex_local`, `process`, `http`).
+  harness adapters: `claude_local`, `codex_local`, `process`, `http`; async stdin and process-group
+  timeout/background cleanup).
 - Integration seam in `src/agent.rs`: `company: Option<AgentBinding>` adds claim-filtered company
   tools; `company_tools_only` removes workspace/shell/MCP tools for company agents.
 - **M1a loop tools:** `schedule_wake`, `block_task`, `request_review`,
@@ -1611,6 +1612,13 @@ Surfaces and wiring:
   response). Availability checked at hire/assignment/admission (`no_harness`); CLI gains
   `--harness-config`, `--command`, `--args`, `--cwd`, `--url`, `--method`, `--headers`,
   `--permission-mode`, `--code-access`, `--sandbox`; `uh capabilities` lists supported harnesses.
+- **Loop safety on main:** `tick_once` recovers stale active runs as `failed/interrupted`, releases
+  wakes/checkouts and queues retries; `run cancel <runId> [--reason] [--retry]`; bounded failed-run
+  retries (3 retries) with routine-task cancellation after exhaustion; `run loop [--interval]
+  [--max-ticks]` built-in scheduler; unpriced token usage budgeted with conservative fallback
+  estimate; subscription billing isolated (`billed_cents: 0`, `included`); agent tool outputs
+  redact harness secrets; `command_risk` hardened and bench/verify sandbox resolution fails closed;
+  `self_improve::PROTECTED` includes `src/company/*`.
 - **Emulator (v0.30.0, hardened on main):** `examples/diesel_parts_emulator.rs` +
   `examples/support/diesel_parts_emulator.rs` + `tests/diesel_parts_emulator.rs` simulate a
   `diesel.parts` startup (redirect → basic storefront → draft review changes → trust/SEO/shipping
@@ -1625,15 +1633,16 @@ Surfaces and wiring:
   support/inventory/outage) from a webhook snapshot, and `DIESEL_EMULATOR_LLM_BASE_URL` swaps the
   scripted model server for a real `uh_local` model endpoint. Documented in
   `docs/DIESEL_PARTS_EMULATOR.md`.
-- Validation: 57 company unit tests (including harness validation/args/stream parsers/env
-  identity/availability) + `tests/company.rs` (11 e2e tests with scripted local model server,
-  review/changes/approval loop, scheduled-wake timing, routine fire, MCP stdio, process harness
-  env/stdin/key, no-harness gate, process failure, HTTP webhook, fake Claude CLI updating a task
-  through MCP, fake Codex CLI args/usage/billing) and `tests/diesel_parts_emulator.rs` (2 tests:
-  deterministic loop + external director shock); full suite 461 tests (366 unit + 75 CLI + 11
-  company + 2 emulator + 1 integration + 6 property), release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a
-  live standalone Ollama `gpt-oss:20b` run completing a task via `flywheel_add_comment` +
-  `flywheel_update_task`.
+- Validation: 61 company unit tests (including harness validation/args/stream parsers/env
+  identity/availability/timeouts, agent config redaction) + `tests/company.rs` (16 e2e tests with
+  scripted local model server, review/changes/approval loop, scheduled-wake timing, routine fire,
+  MCP stdio, process harness env/stdin/key/timeout kill, no-harness gate, process failure, HTTP
+  webhook, fake Claude CLI updating a task through MCP, fake Codex CLI args/usage/billing, crash
+  recovery + cancel, failed-run retry + routine recovery, unpriced-token budget cutoff, run loop)
+  and `tests/diesel_parts_emulator.rs` (2 tests: deterministic loop + external director shock);
+  full suite 470 tests (370 unit + 75 CLI + 16 company + 2 emulator + 1 integration + 6 property),
+  release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone Ollama
+  `gpt-oss:20b` run completing a task via `flywheel_add_comment` + `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,
   E2E 6/6 with `sandbox-exec`, explicit sandbox/env/compaction/timeout/self-improve tests) and
   merged with M0 as merge commit `5d11575`; only `CHANGELOG.md` needed conflict resolution.

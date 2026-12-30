@@ -3851,6 +3851,73 @@ fn handle_decide_experiment(
     Ok(experiment_with_medians(state, &exp))
 }
 
+fn secret_config_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "api_key"
+            | "apikey"
+            | "key"
+            | "token"
+            | "auth"
+            | "authorization"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "access_token"
+            | "refresh_token"
+    ) || lower.contains("api_key")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("token")
+        || lower.contains("credential")
+        || lower.ends_with("_key")
+        || lower.ends_with("_token")
+}
+
+fn redact_config_map(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                *val = json!("[redacted]");
+            }
+        }
+        Value::Null => {}
+        _ => *value = json!("[redacted]"),
+    }
+}
+
+fn redact_config_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                if lower == "env" || lower == "headers" || lower == "header" {
+                    redact_config_map(val);
+                } else if secret_config_key(&lower) {
+                    *val = json!("[redacted]");
+                } else {
+                    redact_config_value(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_config_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_agent_value(agent: &Agent) -> Value {
+    let mut value = serde_json::to_value(agent).unwrap_or(Value::Null);
+    if let Some(config) = value.get_mut("harness").and_then(|h| h.get_mut("config")) {
+        redact_config_value(config);
+    }
+    value
+}
+
 pub fn dispatch(
     state: &mut CompanyState,
     binding: &AgentBinding,
@@ -3871,7 +3938,7 @@ pub fn dispatch(
                 .and_then(|id| state.task(id))
                 .cloned();
             Ok(json!({
-                "agent": agent,
+                "agent": redact_agent_value(&agent),
                 "run": run,
                 "task": task,
                 "claims": binding.claims,
@@ -3901,7 +3968,7 @@ pub fn dispatch(
             Ok(json!({"items": items}))
         }
         "list_agents" => {
-            let items: Vec<&Agent> = state.agents.iter().collect();
+            let items: Vec<Value> = state.agents.iter().map(redact_agent_value).collect();
             Ok(json!({"items": items}))
         }
         "get_agent" => {
@@ -3909,7 +3976,7 @@ pub fn dispatch(
             let agent = state
                 .agent(raw)
                 .ok_or_else(|| format!("agent not found: {raw}"))?;
-            Ok(json!(agent))
+            Ok(redact_agent_value(agent))
         }
         "list_tasks" => {
             let status_filter: Vec<String> = match args.get("status") {
@@ -5920,5 +5987,55 @@ mod tests {
         assert_eq!(del["deleted"], rid);
         let list = call(&binding, "list_routines", json!({}));
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn agent_tool_outputs_redact_harness_secrets() {
+        let mut st = CompanyState::default();
+        let secret_config = json!({
+            "provider": "http",
+            "model": "m",
+            "command": "/bin/echo",
+            "api_key": "sk-api-secret",
+            "headers": {"Authorization": "Bearer hdr-secret", "X-Trace": "ok"},
+            "env": {"OPENAI_API_KEY": "sk-env-secret", "SAFE": "value"},
+            "nested": {"token": "nested-secret", "keep": 1}
+        });
+        st.agents.push(Agent {
+            id: "agt_a".into(),
+            name: "Ada".into(),
+            harness: crate::company::model::AgentHarness {
+                kind: "http".into(),
+                config: secret_config,
+            },
+            ..Default::default()
+        });
+        st.agents.push(Agent {
+            id: "agt_b".into(),
+            name: "Bob".into(),
+            ..Default::default()
+        });
+        let binding = AgentBinding {
+            home: std::path::PathBuf::from("."),
+            run_id: "run_a".into(),
+            agent_id: "agt_a".into(),
+            task_id: None,
+            claims: crate::company::claims::standard_claims(),
+        };
+        let outputs = [
+            dispatch(&mut st, &binding, "get_agent", &json!({"agentId": "Ada"})).unwrap(),
+            dispatch(&mut st, &binding, "list_agents", &json!({})).unwrap(),
+            dispatch(&mut st, &binding, "me", &json!({})).unwrap(),
+        ];
+        for out in outputs {
+            let text = serde_json::to_string(&out).unwrap();
+            assert!(!text.contains("sk-api-secret"), "{text}");
+            assert!(!text.contains("hdr-secret"), "{text}");
+            assert!(!text.contains("sk-env-secret"), "{text}");
+            assert!(!text.contains("nested-secret"), "{text}");
+            assert!(text.contains("[redacted]"), "{text}");
+        }
+        let get = dispatch(&mut st, &binding, "get_agent", &json!({"agentId": "Ada"})).unwrap();
+        assert_eq!(get["harness"]["config"]["model"], "m");
+        assert_eq!(get["harness"]["config"]["nested"]["keep"], 1);
     }
 }

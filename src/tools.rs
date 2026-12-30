@@ -919,43 +919,253 @@ fn safe_relative_subpath(input: &str) -> Result<String, String> {
     Ok(input.to_string())
 }
 
+fn command_basename(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+fn is_shell_separator(token: &str) -> bool {
+    matches!(token, ";" | "|" | "&" | "(" | ")")
+}
+
+fn dangerous_rm_target(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true; // "/" or "///"
+    }
+    if matches!(
+        trimmed,
+        "." | ".." | "~" | "$home" | "${home}" | "~/*" | "$home/*" | "${home}/*"
+    ) {
+        return true;
+    }
+    if trimmed.starts_with("/") {
+        let first = trimmed
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if first == "*" {
+            return true;
+        }
+        return matches!(
+            first,
+            "etc"
+                | "usr"
+                | "bin"
+                | "sbin"
+                | "lib"
+                | "lib64"
+                | "boot"
+                | "dev"
+                | "var"
+                | "system"
+                | "library"
+                | "applications"
+                | "opt"
+                | "home"
+                | "users"
+        ) || trimmed == "/";
+    }
+    false
+}
+
+fn root_target(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "/" || lower == "/*" || lower == "//" || lower == "//*"
+}
+
 /// Reject unambiguously destructive shell commands before any approval prompt.
 pub fn command_risk(command: &str) -> Result<(), String> {
-    let c = command.to_ascii_lowercase();
-    let compact: String = c.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let denied: &[(&str, &str)] = &[
-        ("rm -rf /", "recursive delete of the filesystem root"),
-        ("rm -fr /", "recursive delete of the filesystem root"),
-        ("rm -rf /*", "recursive delete of the filesystem root"),
-        ("rm -rf ~", "recursive delete of the home directory"),
-        ("rm -rf $home", "recursive delete of the home directory"),
-        ("mkfs", "filesystem formatting"),
-        ("diskutil erase", "disk erasure"),
-        ("dd if=", "raw block-device write (dd)"),
-        (":(){", "fork bomb pattern"),
-        ("chmod -r 777 /", "recursive permission change on root"),
-        ("shutdown", "system shutdown"),
-        ("reboot", "system reboot"),
-        ("poweroff", "system power-off"),
-        ("halt", "system halt"),
-        ("kill -9 -1", "killing all processes"),
-        ("> /dev/sd", "writing directly to a block device"),
-        ("mv /*", "moving the filesystem root"),
-    ];
-    for (pat, why) in denied {
-        let pat_compact: String = pat.chars().filter(|ch| !ch.is_whitespace()).collect();
-        if compact.contains(&pat_compact) {
-            return Err(format!(
-                "refused destructive command ({why}): matches `{pat}`"
-            ));
+    let lower = command.to_ascii_lowercase();
+    // Normalize quotes/escapes and split shell separators so flag order,
+    // quoting and nested `sh -c` variants cannot bypass the checks.
+    let mut spaced = String::with_capacity(lower.len() + 16);
+    for ch in lower.chars() {
+        match ch {
+            '\'' | '"' | '`' | '\\' => {}
+            ';' | '|' | '&' | '(' | ')' | '\n' | '\r' | '\t' => {
+                spaced.push(' ');
+                spaced.push(ch);
+                spaced.push(' ');
+            }
+            _ => spaced.push(ch),
         }
     }
-    let tokens: Vec<&str> = c.split_whitespace().collect();
-    if tokens.first() == Some(&"sudo") || compact.contains(";sudo") || compact.contains("&&sudo") {
-        return Err("refused command: privilege escalation via sudo is not allowed".to_string());
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '\'' | '"' | '`' | '\\'))
+        .collect();
+    if compact.contains(":(){") || compact.contains(":|:&") || compact.contains(":() {") {
+        return Err("refused destructive command (fork bomb pattern)".to_string());
     }
-    if compact.contains("rm-rf/") || compact.contains("rm-fr/") {
-        return Err("refused destructive command: recursive delete at absolute root".to_string());
+    if compact.contains("ddif=") || compact.contains("of=/dev/") {
+        return Err("refused destructive command (raw block-device write (dd))".to_string());
+    }
+    if compact.contains("diskutilerase") {
+        return Err("refused destructive command (disk erasure)".to_string());
+    }
+    if lower.contains(">/dev/sd")
+        || lower.contains(">/dev/disk")
+        || lower.contains(">/dev/nvme")
+        || lower.contains(">/dev/hd")
+        || lower.contains(">/dev/mmc")
+        || lower.contains("> /dev/sd")
+    {
+        return Err("refused destructive command (writing directly to a block device)".to_string());
+    }
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if is_shell_separator(tok) {
+            idx += 1;
+            continue;
+        }
+        let base = command_basename(tok);
+        if matches!(base, "sudo" | "doas" | "pkexec") {
+            return Err(format!(
+                "refused command: privilege escalation via {base} is not allowed"
+            ));
+        }
+        if base == "su"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|next| matches!(*next, "-" | "root" | "-l" | "--login"))
+        {
+            return Err("refused command: privilege escalation via su is not allowed".to_string());
+        }
+        if matches!(base, "shutdown" | "reboot" | "poweroff" | "halt") {
+            return Err(format!("refused destructive command (system {base})"));
+        }
+        if base.starts_with("mkfs") || matches!(base, "wipefs" | "fdisk" | "parted") {
+            return Err(format!("refused destructive command ({base})"));
+        }
+        if base == "diskutil"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|next| next.starts_with("erase"))
+        {
+            return Err("refused destructive command (disk erasure)".to_string());
+        }
+        if base == "rm" {
+            let mut j = idx + 1;
+            let mut recursive = false;
+            let mut no_preserve = false;
+            let mut targets: Vec<&str> = Vec::new();
+            let mut after_dashdash = false;
+            while j < tokens.len() && !is_shell_separator(tokens[j]) {
+                let arg = tokens[j];
+                if !after_dashdash && arg == "--" {
+                    after_dashdash = true;
+                } else if !after_dashdash && arg.starts_with("--") {
+                    if arg == "--recursive" {
+                        recursive = true;
+                    }
+                    if arg == "--no-preserve-root" {
+                        no_preserve = true;
+                    }
+                } else if !after_dashdash && arg.starts_with('-') && arg.len() > 1 {
+                    if arg.contains('r') || arg.contains('R') {
+                        recursive = true;
+                    }
+                } else {
+                    targets.push(arg);
+                }
+                j += 1;
+            }
+            if no_preserve {
+                return Err("refused destructive command (--no-preserve-root)".to_string());
+            }
+            if recursive && targets.iter().any(|t| dangerous_rm_target(t)) {
+                return Err(format!(
+                    "refused destructive command (recursive delete of protected path `{}`)",
+                    targets
+                        .iter()
+                        .find(|t| dangerous_rm_target(t))
+                        .copied()
+                        .unwrap_or("")
+                ));
+            }
+        }
+        if base == "dd" {
+            let mut j = idx + 1;
+            while j < tokens.len() && !is_shell_separator(tokens[j]) {
+                let arg = tokens[j];
+                if arg.starts_with("if=") || arg.starts_with("of=/dev/") {
+                    return Err(
+                        "refused destructive command (raw block-device write (dd))".to_string()
+                    );
+                }
+                j += 1;
+            }
+        }
+        if base == "mv" {
+            let mut j = idx + 1;
+            while j < tokens.len() && !is_shell_separator(tokens[j]) {
+                if root_target(tokens[j]) {
+                    return Err(
+                        "refused destructive command (moving the filesystem root)".to_string()
+                    );
+                }
+                j += 1;
+            }
+        }
+        if matches!(base, "chmod" | "chown") {
+            let mut j = idx + 1;
+            let mut recursive = false;
+            let mut targets: Vec<&str> = Vec::new();
+            while j < tokens.len() && !is_shell_separator(tokens[j]) {
+                let arg = tokens[j];
+                if arg.starts_with('-') && arg.len() > 1 {
+                    if arg.contains('r') || arg.contains('R') {
+                        recursive = true;
+                    }
+                } else if !arg
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '=' || c == '+' || c == '-')
+                {
+                    targets.push(arg);
+                }
+                j += 1;
+            }
+            if recursive && targets.iter().any(|t| dangerous_rm_target(t)) {
+                return Err(format!(
+                    "refused destructive command (recursive {base} on protected path)"
+                ));
+            }
+        }
+        if base == "kill" {
+            let mut j = idx + 1;
+            let mut has_kill9 = false;
+            let mut has_minus1 = false;
+            while j < tokens.len() && !is_shell_separator(tokens[j]) {
+                if tokens[j] == "-9" || tokens[j] == "-kill" || tokens[j] == "-sigkill" {
+                    has_kill9 = true;
+                }
+                if tokens[j] == "-1" {
+                    has_minus1 = true;
+                }
+                j += 1;
+            }
+            if has_kill9 && has_minus1 {
+                return Err("refused destructive command (killing all processes)".to_string());
+            }
+        }
+        if base == "truncate" {
+            let mut j = idx + 1;
+            while j < tokens.len() && !is_shell_separator(tokens[j]) {
+                if tokens[j].contains("/dev/") {
+                    return Err("refused destructive command (truncate block device)".to_string());
+                }
+                j += 1;
+            }
+        }
+        idx += 1;
     }
     Ok(())
 }
@@ -2306,6 +2516,41 @@ mod tests {
         assert!(command_risk("mkfs.ext4 /dev/sda").is_err());
         assert!(command_risk("git push --force").is_ok());
         assert!(command_risk("cargo test").is_ok());
+        for bad in [
+            "rm -r -f /",
+            "rm --recursive --force /",
+            "rm -rf /*",
+            "rm -rf $HOME",
+            "rm -rf ~/",
+            "rm -rf --no-preserve-root /",
+            "rm -rf .",
+            "sh -c 'rm -rf /etc'",
+            "echo hi | sudo ls",
+            "/usr/bin/sudo ls",
+            "bash -c \"doas rm x\"",
+            "su - root",
+            "dd if=/dev/zero of=/dev/sda",
+            "echo x > /dev/sda",
+            "chmod -R 777 /",
+            "chown -R nobody /usr",
+            "mv /* /tmp/x",
+            "kill -9 -1",
+            ":(){ :|:& };:",
+            "diskutil eraseDisk APFS X /dev/disk2",
+            "truncate -s 0 /dev/sda",
+        ] {
+            assert!(command_risk(bad).is_err(), "should refuse `{bad}`");
+        }
+        for ok in [
+            "rm -rf target",
+            "rm -rf /tmp/uh-test",
+            "rm -f notes.txt",
+            "chmod -R 755 target",
+            "mv ./a ./b",
+            "git status",
+        ] {
+            assert!(command_risk(ok).is_ok(), "should allow `{ok}`");
+        }
     }
 
     #[test]

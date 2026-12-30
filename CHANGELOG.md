@@ -2,6 +2,44 @@
 
 ## Unreleased — external company harness adapters (`claude_local`, `codex_local`, `process`, `http`)
 
+### Company loop safety fixes (review follow-up)
+
+- **Crash recovery + cancel:** `tick_once` now calls `recover_interrupted_runs`: stale `queued`/
+  `running` runs are marked `failed` (`failure_code: interrupted`), claimed wakes are closed, task
+  checkouts are released, and open tasks get a `retry` wake. Operators can also run
+  `uh company run cancel <runId> [--reason R] [--retry]` to cancel a stuck run and release its
+  wake/checkout (retry optional).
+- **Failed-run retries:** non-configuration failures automatically enqueue a `retry` wake (up to
+  3 retries / 4 attempts). After retries are exhausted, an open routine task is cancelled with a
+  clear resolution so the routine's overlap policy fires again on the next schedule.
+- **Budget enforcement for unpriced models:** unpriced token usage is accounted with a conservative
+  fallback estimate (`$1/M` input, `$4/M` output = `100`/`400` cents per million tokens) and recorded
+  as `estimated` with billed cents; budget checks also count legacy unpriced token events. A 1-cent
+  budget now blocks further runs after a large unpriced run.
+- **Subscription billing:** Claude/Codex subscription runs record any reported equivalent value in
+  `cost_cents` but set `billed_cents: 0` and `cost_status: included`, so they do not consume the
+  metered company/agent budget.
+- **Built-in scheduler loop:** `uh company run loop [--interval SECS] [--max-ticks N] [--json]`
+  (alias `daemon`/`watch`) ticks the scheduler and sleeps between ticks; `--max-ticks` bounds runs.
+- **Agent secret redaction:** `flywheel_me`, `list_agents` and `get_agent` redact `api_key`/
+  token/secret/password fields plus `env` and `headers` values from harness config before returning
+  agent data; safe fields such as model/command remain visible.
+- **External harness timeouts:** child stdin is written asynchronously, children are spawned in
+  their own process group, timeouts kill the whole group, and lingering background processes holding
+  stdout/stderr open are stopped after a short grace instead of blocking the run.
+- **Emulator temp-dir race:** deterministic and director emulator tests now include a process-local
+  atomic counter in the temp directory name, so parallel `cargo test` runs cannot share/remove each
+  other's state.
+- **Safety hardening:** `command_risk` normalizes quotes/separators/nested shells and catches
+  reordered `rm` flags, protected-path recursion, `sudo`/`doas`/`pkexec`/`su` escalation, block-device
+  writes, disk formatting, fork bombs, kill-all and chmod/chown/mv root variants. `uh bench`/verify
+  chain sandbox resolution now fails closed instead of falling back to an unsandboxed context, and
+  `self_improve::PROTECTED` covers `src/company/*` (plus a company prefix guard).
+- **Tests:** full suite 470 tests (370 unit incl. 61 company; 75 CLI; 16 company end-to-end;
+  2 emulator; 1 integration; 6 property). New end-to-end coverage for crash recovery + cancel,
+  failed-run retry + routine recovery, unpriced-token budget cutoff, `run loop`, and process-harness
+  timeout/background-process kill; unit coverage for harness timeouts, redaction and command risk.
+
 Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loop:
 
 - **`claude_local`:** spawns Claude Code with `-p --output-format stream-json --verbose`, system
@@ -35,8 +73,8 @@ Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loo
 - **Tests/docs:** 7 harness unit tests (config validation, CLI args, stream parsers, env identity,
   availability) and 4 company end-to-end tests (process env/stdin/args + key hash; no-harness gate,
   process failure and HTTP webhook; fake Claude CLI updating a task through MCP; fake Codex CLI
-  args/usage/billing); full suite 461 tests (366 unit + 75 CLI + 11 company + 2 emulator + 1
-  integration + 6 property). Docs updated in `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
+  args/usage/billing); full suite 470 tests on main (370 unit + 75 CLI + 16 company + 2 emulator +
+  1 integration + 6 property). Docs updated in `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
 
 ### Hardened `diesel.parts` emulator
 

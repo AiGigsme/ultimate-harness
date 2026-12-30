@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -354,6 +355,41 @@ fn read_limited(reader: impl Read, limit: usize) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
+#[cfg(unix)]
+fn kill_child_group(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    if pid > 0 {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            kill(-pid, 9);
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_child_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+}
+
+fn wait_child_output(rx: &mpsc::Receiver<String>, deadline: Instant) -> Option<String> {
+    let now = Instant::now();
+    if now >= deadline {
+        return match rx.try_recv() {
+            Ok(s) => Some(s),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(String::new()),
+        };
+    }
+    match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+        Ok(s) => Some(s),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(String::new()),
+    }
+}
+
 fn run_child(
     command: &str,
     args: &[String],
@@ -362,6 +398,7 @@ fn run_child(
     stdin_text: &str,
     timeout: Duration,
 ) -> ChildOutput {
+    let started = Instant::now();
     let mut cmd = Command::new(command);
     cmd.args(args)
         .current_dir(cwd)
@@ -371,6 +408,11 @@ fn run_child(
         .stderr(Stdio::piped());
     for (k, v) in envs {
         cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -385,36 +427,42 @@ fn run_child(
             };
         }
     };
+    // Feed stdin on its own thread: a command that ignores a large prompt must
+    // not block the timeout loop before it starts.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_text.as_bytes());
+        let data = stdin_text.to_string();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(data.as_bytes());
+        });
     }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || {
-        stdout_pipe
-            .map(|p| read_limited(p, 8 * 1024 * 1024))
-            .unwrap_or_default()
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        stderr_pipe
-            .map(|p| read_limited(p, 2 * 1024 * 1024))
-            .unwrap_or_default()
-    });
-    let started = Instant::now();
+    let (out_tx, out_rx) = mpsc::channel::<String>();
+    if let Some(pipe) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let _ = out_tx.send(read_limited(pipe, 8 * 1024 * 1024));
+        });
+    }
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    if let Some(pipe) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let _ = err_tx.send(read_limited(pipe, 2 * 1024 * 1024));
+        });
+    }
+    let deadline = started + timeout;
     let mut timed_out = false;
     let (exit_code, success) = loop {
         match child.try_wait() {
             Ok(Some(status)) => break (status.code(), status.success()),
             Ok(None) => {
-                if started.elapsed() >= timeout {
+                if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_child_group(&mut child);
                     let status = child.wait().ok();
                     break (status.and_then(|s| s.code()), false);
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
+                kill_child_group(&mut child);
                 return ChildOutput {
                     exit_code: None,
                     success: false,
@@ -426,13 +474,40 @@ fn run_child(
             }
         }
     };
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    // A background child can keep the output pipes open after the main child
+    // exits. Give it a short grace period bounded by the timeout, then stop the
+    // whole process group instead of waiting for EOF indefinitely.
+    let output_deadline = if timed_out {
+        Instant::now() + Duration::from_millis(800)
+    } else {
+        deadline.min(Instant::now() + Duration::from_secs(2))
+    };
+    let mut stdout = wait_child_output(&out_rx, output_deadline);
+    let mut stderr = wait_child_output(&err_rx, output_deadline);
+    let mut background_stopped = false;
+    if stdout.is_none() || stderr.is_none() {
+        background_stopped = true;
+        kill_child_group(&mut child);
+        let grace = Instant::now() + Duration::from_millis(500);
+        if stdout.is_none() {
+            stdout = wait_child_output(&out_rx, grace);
+        }
+        if stderr.is_none() {
+            stderr = wait_child_output(&err_rx, grace);
+        }
+    }
+    let mut stderr = stderr.unwrap_or_default();
+    if background_stopped {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str("[uh] the child left a background process or pipe open; it was stopped.\n");
+    }
     ChildOutput {
         exit_code,
         success,
         timed_out,
-        stdout,
+        stdout: stdout.unwrap_or_default(),
         stderr,
         spawn_error: None,
     }
@@ -1839,5 +1914,69 @@ mod tests {
             "codex_local",
             json!({"command": "/nonexistent/codex-xyz"})
         )));
+    }
+    #[test]
+    fn run_child_timeout_kills_background_grandchildren() {
+        let args: Vec<String> = vec!["-c".into(), "sleep 15 & sleep 15".into()];
+        let start = Instant::now();
+        let out = run_child(
+            "/bin/sh",
+            &args,
+            Path::new("."),
+            &[],
+            "",
+            Duration::from_secs(1),
+        );
+        assert!(out.timed_out, "stderr={} stdout={}", out.stderr, out.stdout);
+        assert!(out.spawn_error.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_child_timeout_does_not_block_on_unread_stdin() {
+        let args: Vec<String> = vec!["-c".into(), "sleep 15".into()];
+        let big = "x".repeat(4 * 1024 * 1024);
+        let start = Instant::now();
+        let out = run_child(
+            "/bin/sh",
+            &args,
+            Path::new("."),
+            &[],
+            &big,
+            Duration::from_secs(1),
+        );
+        assert!(out.timed_out);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_child_stops_background_process_after_quick_exit() {
+        let args: Vec<String> = vec!["-c".into(), "sleep 15 & echo started".into()];
+        let start = Instant::now();
+        let out = run_child(
+            "/bin/sh",
+            &args,
+            Path::new("."),
+            &[],
+            "",
+            Duration::from_secs(10),
+        );
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.timed_out);
+        assert_eq!(out.stdout, "started\n");
+        assert!(out.stderr.contains("background process"), "{}", out.stderr);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "background child kept pipes open for {:?}",
+            start.elapsed()
+        );
     }
 }
