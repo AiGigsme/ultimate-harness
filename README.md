@@ -1416,8 +1416,8 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on Ubuntu + macOS: fmt, clippy
   (`-D warnings`), full test suite, release build, smoke test, offline `uh eval`, and packages OS/arch
   artifacts.
-- **Tests:** 370 unit + 75 end-to-end CLI + 16 company end-to-end + 2 emulator + 1 integration + 6 property tests
-  (**470 total** on main after company safety fixes, external harness adapters and emulator API hooks; v0.30.0 shipped 449); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
+- **Tests:** 370 unit + 75 end-to-end CLI + 17 company end-to-end + 2 emulator + 1 integration + 6 property tests
+  (**471 total** on main after company safety fixes + sandbox hardening, external harness adapters and emulator API hooks; v0.30.0 shipped 449); offline `uh eval` = **29 scenarios / 166 checks**; E2E script 6/6 on macOS
   (`sandbox-exec`) and Linux; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
   clean; full suite passes on macOS and Linux without bubblewrap with `GITHUB_TOKEN`/`GH_TOKEN`
   both set and unset.
@@ -1426,8 +1426,9 @@ action-item blueprint and roadmap are in [`AIB.md`](AIB.md).
   routines, skills, measures/north star, goals, A/B experiments, loop-closing wakes, external
   harness adapters (`claude_local`, `codex_local`, `process`, `http`), crash recovery + `run cancel`
   + bounded failure retries, built-in `run loop` scheduler, fallback budget accounting for unpriced
-  models, subscription billing isolation, harness timeout process-group kills, agent-secret
-  redaction, stdio MCP, read-only dashboard, and the hardened `diesel_parts_emulator` loop test app
+  models, subscription billing isolation, harness timeout process-group kills, process-harness
+  OS sandbox + vendor opt-in gate, agent-secret redaction, stdio MCP, read-only dashboard, and the
+  hardened `diesel_parts_emulator` loop test app
   (review changes, checkout outage, noisy A/B, inventory stockouts/restock, diminishing-returns ads,
   refunds/support tickets, supplier price shock + reprice, sustained-profitability goal, optional
   challenge-director API and external model API); bring-your-own-model provider layer (local Ollama, OpenAI-compatible, native

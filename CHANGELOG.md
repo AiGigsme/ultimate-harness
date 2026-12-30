@@ -35,10 +35,19 @@
   writes, disk formatting, fork bombs, kill-all and chmod/chown/mv root variants. `uh bench`/verify
   chain sandbox resolution now fails closed instead of falling back to an unsandboxed context, and
   `self_improve::PROTECTED` covers `src/company/*` (plus a company prefix guard).
-- **Tests:** full suite 470 tests (370 unit incl. 61 company; 75 CLI; 16 company end-to-end;
+- **Stage-1 sandbox hardening:** `process` harnesses now run inside the UH OS sandbox rooted at
+  the company home (task workdir/shared/company MCP state writable, rest of HOME hidden; default
+  `sandbox: auto`, `network: false`; fail closed when auto resolves none unless `sandbox: "none"` or
+  `allowUnsandboxed: true`; `sandboxWritable`/`network` config). Vendor CLI harnesses
+  `claude_local`/`codex_local` require explicit `config.allowUnsandboxed: true` because they spawn
+  outside the UH sandbox. Removed the legacy unsandboxed `hooks::run_event` and
+  `exec::run_shell`/`run_shell_full` helpers (tests call `run_event_in`/`run_shell_sandboxed`
+  explicitly).
+- **Tests:** full suite 471 tests (370 unit incl. 61 company; 75 CLI; 17 company end-to-end;
   2 emulator; 1 integration; 6 property). New end-to-end coverage for crash recovery + cancel,
-  failed-run retry + routine recovery, unpriced-token budget cutoff, `run loop`, and process-harness
-  timeout/background-process kill; unit coverage for harness timeouts, redaction and command risk.
+  failed-run retry + routine recovery, unpriced-token budget cutoff, `run loop`,
+  process-harness timeout/background-process kill, process-harness sandbox write confinement,
+  and vendor `allowUnsandboxed` gate; unit coverage for harness timeouts, redaction and command risk.
 
 Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loop:
 
@@ -73,7 +82,7 @@ Adds M1 external harnesses to `uh company` alongside the built-in `uh_local` loo
 - **Tests/docs:** 7 harness unit tests (config validation, CLI args, stream parsers, env identity,
   availability) and 4 company end-to-end tests (process env/stdin/args + key hash; no-harness gate,
   process failure and HTTP webhook; fake Claude CLI updating a task through MCP; fake Codex CLI
-  args/usage/billing); full suite 470 tests on main (370 unit + 75 CLI + 16 company + 2 emulator +
+  args/usage/billing); full suite 471 tests on main (370 unit + 75 CLI + 17 company + 2 emulator +
   1 integration + 6 property). Docs updated in `docs/COMPANY.md`, `docs/ARCHITECTURE.md`, README.
 
 ### Hardened `diesel.parts` emulator

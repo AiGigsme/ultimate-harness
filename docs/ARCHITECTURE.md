@@ -1612,6 +1612,10 @@ Surfaces and wiring:
   response). Availability checked at hire/assignment/admission (`no_harness`); CLI gains
   `--harness-config`, `--command`, `--args`, `--cwd`, `--url`, `--method`, `--headers`,
   `--permission-mode`, `--code-access`, `--sandbox`; `uh capabilities` lists supported harnesses.
+  Stage-1 sandbox hardening: `process` runs under `ResolvedSandbox` rooted at company home (fail
+  closed when auto resolves none unless `sandbox: "none"`/`allowUnsandboxed: true`), vendor
+  `claude_local`/`codex_local` require explicit `allowUnsandboxed: true`, and the legacy unsandboxed
+  `hooks::run_event` + `exec::run_shell`/`run_shell_full` helpers are removed.
 - **Loop safety on main:** `tick_once` recovers stale active runs as `failed/interrupted`, releases
   wakes/checkouts and queues retries; `run cancel <runId> [--reason] [--retry]`; bounded failed-run
   retries (3 retries) with routine-task cancellation after exhaustion; `run loop [--interval]
@@ -1634,13 +1638,14 @@ Surfaces and wiring:
   scripted model server for a real `uh_local` model endpoint. Documented in
   `docs/DIESEL_PARTS_EMULATOR.md`.
 - Validation: 61 company unit tests (including harness validation/args/stream parsers/env
-  identity/availability/timeouts, agent config redaction) + `tests/company.rs` (16 e2e tests with
+  identity/availability/timeouts, agent config redaction) + `tests/company.rs` (17 e2e tests with
   scripted local model server, review/changes/approval loop, scheduled-wake timing, routine fire,
   MCP stdio, process harness env/stdin/key/timeout kill, no-harness gate, process failure, HTTP
   webhook, fake Claude CLI updating a task through MCP, fake Codex CLI args/usage/billing, crash
-  recovery + cancel, failed-run retry + routine recovery, unpriced-token budget cutoff, run loop)
+  recovery + cancel, failed-run retry + routine recovery, unpriced-token budget cutoff, run loop,
+  process-harness sandbox confinement, vendor opt-in gate)
   and `tests/diesel_parts_emulator.rs` (2 tests: deterministic loop + external director shock);
-  full suite 470 tests (370 unit + 75 CLI + 16 company + 2 emulator + 1 integration + 6 property),
+  full suite 471 tests (370 unit + 75 CLI + 17 company + 2 emulator + 1 integration + 6 property),
   release eval 29/29 scenarios / 166 checks, E2E 6/6 on macOS, and a live standalone Ollama
   `gpt-oss:20b` run completing a task via `flywheel_add_comment` + `flywheel_update_task`.
 - The v0.28.3 safety commit (`4d1502f`) was verified on macOS independently (391 tests, eval 29/29,

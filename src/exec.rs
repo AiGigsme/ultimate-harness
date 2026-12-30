@@ -357,31 +357,6 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Run a shell command in `root`. `timeout_secs` is clamped to at least 1s.
-pub fn run_shell(root: &Path, command: &str, timeout_secs: u64, echo: bool) -> CmdOutput {
-    run_shell_full(root, command, timeout_secs, echo, None, &[])
-}
-
-/// Like `run_shell`, optionally feeding stdin and extra environment variables.
-pub fn run_shell_full(
-    root: &Path,
-    command: &str,
-    timeout_secs: u64,
-    echo: bool,
-    stdin_data: Option<&str>,
-    envs: &[(&str, &str)],
-) -> CmdOutput {
-    run_shell_sandboxed(
-        root,
-        command,
-        timeout_secs,
-        echo,
-        stdin_data,
-        envs,
-        &crate::sandbox::ResolvedSandbox::unsandboxed(),
-    )
-}
-
 /// Run a shell command wrapped by an OS sandbox backend.
 pub fn run_shell_sandboxed(
     root: &Path,
@@ -585,6 +560,18 @@ pub fn run_shell_sandboxed_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_shell(root: &Path, command: &str, timeout_secs: u64, echo: bool) -> CmdOutput {
+        run_shell_sandboxed(
+            root,
+            command,
+            timeout_secs,
+            echo,
+            None,
+            &[],
+            &crate::sandbox::ResolvedSandbox::unsandboxed(),
+        )
+    }
 
     #[test]
     fn strip_secret_env_removes_known_and_shaped_credentials() {

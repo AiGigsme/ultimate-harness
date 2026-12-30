@@ -193,6 +193,7 @@ validated at hire time. All external adapters receive the allowlisted base env (
 `UH_COMPANY_TASK_ID`, optional `UH_COMPANY_API_URL`, and matching `FLYWHEEL_*` aliases. The per-run
 API key is validated by `uh company mcp` via its sha256 hash on the run.
 
+- **`claude_local` / `codex_local` trust gate:** both spawn vendor CLIs outside UH's OS sandbox and now require explicit `config.allowUnsandboxed: true` (validated at hire; otherwise the agent is refused with `allowUnsandboxed` in the error). Their own permission modes/sandbox flags still apply.
 - **`claude_local`:** resolves `config.command`, `~/.claude/local/claude` or `claude` on PATH.
   Args: `-p --output-format stream-json --verbose`, `--append-system-prompt <charter>` (fresh runs;
   resumed runs use `--resume <session_id>`), `--permission-mode` (`acceptEdits` default; adds
@@ -217,9 +218,15 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
   subscription vs API billing by probing `codex login status`.
 - **`process`:** runs `config.command` on PATH with `args` (array or whitespace-separated string) in
   the task workdir (optional relative `cwd`; absolute/`..` refused), prompt on stdin, per-agent
-  `env`, timeout `timeoutSec`/`timeout_secs` (0 or unset = 24h). Non-zero exit returns
-  `adapter_failed` with stderr's first line; success returns the last 2000 chars of stdout as
-  summary.
+  `env`, timeout `timeoutSec`/`timeout_secs` (0 or unset = 24h). It runs inside the UH OS sandbox
+  (`ResolvedSandbox`) rooted at the company home so the task workdir, shared dir and the MCP
+  server's state/runs/audit writes work while the rest of HOME stays hidden. Defaults to
+  `sandbox: "auto"` (network denied unless `network: true`); optional `sandbox`/`sandboxMode`
+  (`auto`, `none`, `bwrap`, `sandbox-exec`, `docker`), `network`/`sandboxNetwork`,
+  `sandboxWritable` paths. `auto` resolving to `none` fails closed unless `sandbox: "none"` or
+  `allowUnsandboxed: true` is explicitly set. The current `uh` binary and command parent dirs are
+  exposed read-only plus the shared dir writable. Non-zero exit returns `adapter_failed` with
+  stderr's first line; success returns the last 2000 chars of stdout as summary.
 - **`http`:** POST/PUT JSON `{runId, companyId, agentId, taskId, prompt, systemPrompt, api: {url,
   key, runIdHeader: "x-uh-company-run-id"}}` to `config.url` with `Content-Type: application/json`
   and custom `headers`, timeout `timeoutSec`/`timeout_secs` (default 600). Response handling: 429 →
@@ -267,13 +274,15 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --locked` — 470 tests on main after company safety fixes, external harness adapters
-  and emulator API hooks: 370 unit (61 company), 75 CLI, 16 company end-to-end (scripted local
+- `cargo test --locked` — 471 tests on main after company safety fixes + stage-1 sandbox hardening,
+  external harness adapters and emulator API hooks: 370 unit (61 company), 75 CLI, 17 company
+  end-to-end (scripted local
   model HTTP server, MCP stdio, multi-run review→changes→approval loop, scheduled-wake due timing,
   routine create+fire, process harness env/stdin/args + key hash, no-harness gate + process failure
   + HTTP webhook, fake Claude CLI updating a task through MCP, fake Codex CLI args/usage/billing,
   crash recovery + run cancel, failed-run retry + routine recovery, unpriced-token budget cutoff,
-  run loop, process-harness timeout kill), 2 diesel.parts emulator, 1 integration, 6 property.
+  run loop, process-harness timeout kill, process-harness sandbox write confinement, vendor
+  `allowUnsandboxed` gate), 2 diesel.parts emulator, 1 integration, 6 property.
   Company unit coverage includes cron next-time, routine overlap/paused refusal, experiment
   review-job creation, skills versions/edit, measures/readings/north star/goals, experiment
   medians/decisions, harness validation/args/stream parsers/env identity/availability/timeout

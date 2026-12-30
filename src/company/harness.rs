@@ -8,6 +8,7 @@
 
 use crate::company::model::{Agent, CompanyState, Run, RunStatus, RunUsage, Task};
 use crate::company::store::CompanyStore;
+use crate::sandbox::{ResolvedSandbox, SandboxMode, SandboxPolicy};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -54,11 +55,39 @@ pub fn validate_config(kind: &str, config: &Value) -> Result<(), String> {
         return Err("harness config must be a JSON object".to_string());
     }
     match kind {
-        "uh_local" | "claude_local" | "codex_local" => Ok(()),
+        "uh_local" => Ok(()),
+        "claude_local" | "codex_local" => {
+            if !allow_unsandboxed(config) {
+                return Err(format!(
+                    "{kind} launches its vendor CLI outside UH's OS sandbox; set config.allowUnsandboxed=true to acknowledge and enable it"
+                ));
+            }
+            Ok(())
+        }
         "process" => {
             let cmd = config.get("command").and_then(|v| v.as_str()).unwrap_or("");
             if cmd.trim().is_empty() {
                 return Err("process harness requires config.command".to_string());
+            }
+            if let Some(raw) = config
+                .get("sandbox")
+                .or_else(|| config.get("sandboxMode"))
+                .and_then(|v| v.as_str())
+            {
+                SandboxMode::parse(raw)?;
+            }
+            if let Some(net) = config
+                .get("network")
+                .or_else(|| config.get("sandboxNetwork"))
+            {
+                if !net.is_boolean() && !net.is_null() {
+                    return Err("process harness network must be a boolean".to_string());
+                }
+            }
+            if let Some(writable) = config.get("sandboxWritable") {
+                if !writable.is_array() {
+                    return Err("process harness sandboxWritable must be an array".to_string());
+                }
             }
             Ok(())
         }
@@ -87,6 +116,17 @@ pub fn validate_config(kind: &str, config: &Value) -> Result<(), String> {
             supported_kinds().join(", ")
         )),
     }
+}
+
+fn allow_unsandboxed(config: &Value) -> bool {
+    config
+        .get("allowUnsandboxed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -1377,9 +1417,19 @@ fn execute_process(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
             ..Default::default()
         };
     };
+    let command_path = if Path::new(&command).is_absolute() {
+        PathBuf::from(&command)
+    } else if command.contains('/') {
+        std::env::current_dir()
+            .map(|d| d.join(&command))
+            .unwrap_or_else(|_| PathBuf::from(&command))
+    } else {
+        PathBuf::from(&command)
+    };
     let args = process_args(config);
     let mut cwd = input.workdir.to_path_buf();
-    if let Some(rel) = config.get("cwd").and_then(|v| v.as_str()) {
+    let rel_cwd = config.get("cwd").and_then(|v| v.as_str());
+    if let Some(rel) = rel_cwd {
         let p = Path::new(rel);
         if p.is_absolute()
             || p.components()
@@ -1404,8 +1454,175 @@ fn execute_process(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
     } else {
         Duration::from_secs(timeout_secs)
     };
-    let envs = merged_env(input, Vec::new());
-    let child = run_child(&command, &args, &cwd, &envs, input.prompt, timeout);
+
+    let mode_override = match config
+        .get("sandbox")
+        .or_else(|| config.get("sandboxMode"))
+        .and_then(|v| v.as_str())
+    {
+        Some(raw) => match SandboxMode::parse(raw) {
+            Ok(mode) => Some(mode),
+            Err(e) => {
+                return HarnessOutcome {
+                    ok: false,
+                    failure_code: Some("configuration".into()),
+                    failure_message: Some(e),
+                    ..Default::default()
+                };
+            }
+        },
+        None => None,
+    };
+    let mut policy = SandboxPolicy::default();
+    if let Some(mode) = mode_override {
+        policy.mode = mode;
+    }
+    if let Some(net) = config
+        .get("network")
+        .or_else(|| config.get("sandboxNetwork"))
+        .and_then(|v| v.as_bool())
+    {
+        policy.network = net;
+    }
+    if let Some(writable) = config.get("sandboxWritable").and_then(|v| v.as_array()) {
+        let list: Vec<String> = writable
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if !list.is_empty() {
+            policy.writable = list;
+        }
+    }
+    // Root the process sandbox at the company home so the task workdir, shared
+    // dir and the company MCP server's state/runs/audit writes stay inside the
+    // sandbox while the rest of HOME remains hidden.
+    let mut sandbox = match ResolvedSandbox::resolve(&policy, None, None, &input.store.home) {
+        Ok(s) => s,
+        Err(e) => {
+            return HarnessOutcome {
+                ok: false,
+                failure_code: Some("configuration".into()),
+                failure_message: Some(format!("process harness sandbox: {e}")),
+                ..Default::default()
+            };
+        }
+    };
+    if sandbox.backend == SandboxMode::None
+        && mode_override != Some(SandboxMode::None)
+        && !allow_unsandboxed(config)
+    {
+        return HarnessOutcome {
+            ok: false,
+            failure_code: Some("configuration".into()),
+            failure_message: Some(
+                "process harness resolved sandbox=none; install bubblewrap/sandbox-exec or explicitly set config.sandbox=\"none\" / config.allowUnsandboxed=true"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+    }
+    // The company binary and command parent may live outside the task workdir;
+    // expose them read-only so MCP helpers/scripts still work inside the sandbox.
+    let mut read_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            read_dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(parent) = command_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            read_dirs.push(parent.to_path_buf());
+        }
+    }
+    let mut hidden_roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home_dir() {
+        hidden_roots.push(std::fs::canonicalize(&home).unwrap_or(home));
+    }
+    let harness_home = crate::util::harness_home();
+    hidden_roots.push(std::fs::canonicalize(&harness_home).unwrap_or(harness_home));
+    for dir in read_dirs {
+        if dir.is_dir() {
+            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            // Only paths under hidden roots need an explicit read-only bind;
+            // binding an ancestor of company/harness dirs could mask tmpfs hides.
+            let needs_bind = hidden_roots
+                .iter()
+                .any(|root| dir == *root || dir.starts_with(root));
+            if needs_bind && !sandbox.read_only_binds.iter().any(|(src, _)| src == &dir) {
+                sandbox.read_only_binds.push((dir.clone(), dir));
+            }
+        }
+    }
+    if let Some(shared) = input.shared_dir {
+        if shared.is_dir() {
+            let shared = std::fs::canonicalize(shared).unwrap_or_else(|_| shared.to_path_buf());
+            if !sandbox.writable.iter().any(|p| p == &shared) {
+                sandbox.writable.push(shared);
+            }
+        }
+    }
+
+    let mut shell_cmd = String::new();
+    if let Some(rel) = rel_cwd.filter(|r| !r.trim().is_empty() && *r != ".") {
+        shell_cmd.push_str(&format!("cd -- {} && ", shell_quote(rel)));
+    }
+    shell_cmd.push_str("exec ");
+    shell_cmd.push_str(&shell_quote(&command_path.to_string_lossy()));
+    for arg in &args {
+        shell_cmd.push(' ');
+        shell_cmd.push_str(&shell_quote(arg));
+    }
+
+    let scratch = std::env::temp_dir().join(format!(
+        "uh-company-sbx-{}-{}",
+        std::process::id(),
+        crate::util::unix_millis()
+    ));
+    if let Err(e) = std::fs::create_dir_all(&scratch) {
+        return HarnessOutcome {
+            ok: false,
+            failure_code: Some("configuration".into()),
+            failure_message: Some(format!("process harness scratch: {e}")),
+            ..Default::default()
+        };
+    }
+    let mut envs = merged_env(input, Vec::new());
+    let wrapped = sandbox.wrap_command(
+        &input.store.home,
+        &shell_cmd,
+        true,
+        &envs,
+        Some(scratch.as_path()),
+    );
+    let (program, wargs, extra_env) = match wrapped {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return HarnessOutcome {
+                ok: false,
+                failure_code: Some("configuration".into()),
+                failure_message: Some(format!("process harness sandbox: {e}")),
+                ..Default::default()
+            };
+        }
+    };
+    for (k, v) in extra_env {
+        if let Some(existing) = envs.iter_mut().find(|(name, _)| name == &k) {
+            existing.1 = v;
+        } else {
+            envs.push((k, v));
+        }
+    }
+    let _ = &cwd;
+    let child = run_child(
+        &program,
+        &wargs,
+        input.workdir,
+        &envs,
+        input.prompt,
+        timeout,
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
     if let Some(err) = child.spawn_error {
         return HarnessOutcome {
             ok: false,
@@ -1682,7 +1899,8 @@ mod tests {
     #[test]
     fn validate_and_supported_kinds() {
         assert!(validate_config("uh_local", &json!({})).is_ok());
-        assert!(validate_config("claude_local", &json!({})).is_ok());
+        assert!(validate_config("claude_local", &json!({})).is_err());
+        assert!(validate_config("claude_local", &json!({"allowUnsandboxed": true})).is_ok());
         assert!(validate_config("process", &json!({})).is_err());
         assert!(validate_config("process", &json!({"command":"/bin/echo"})).is_ok());
         assert!(validate_config("http", &json!({"url":"ftp://x"})).is_err());

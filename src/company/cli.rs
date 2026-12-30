@@ -182,8 +182,10 @@ Commands:\n\
 \n\
 The default harness is uh_local: UH's own agent loop and providers (Ollama/hosted), no Claude Code\n\
 or Codex CLI needed. External harnesses: claude_local/codex_local spawn the vendor CLI with the\n\
-per-run company MCP server; process runs a command receiving the prompt on stdin; http POSTs the\n\
-run to a webhook. Run one scheduler tick with `uh company run tick`; `run wake` enqueues and runs now."
+per-run company MCP server and require --harness-config '{{\"allowUnsandboxed\":true}}'; process runs\n\
+a command under the UH OS sandbox (config.sandbox/sandboxWritable/allowUnsandboxed) receiving the\n\
+prompt on stdin; http POSTs the run to a webhook. Run one scheduler tick with `uh company run tick`;\n\
+`run wake` enqueues and runs now; `run loop` runs the scheduler continuously."
     );
     0
 }

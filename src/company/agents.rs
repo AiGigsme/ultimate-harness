@@ -114,7 +114,7 @@ mod tests {
             None,
             None,
             "claude_local",
-            serde_json::json!({}),
+            serde_json::json!({"allowUnsandboxed": true}),
             TrustPreset::Standard,
             Heartbeat::default(),
         )

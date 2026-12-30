@@ -949,6 +949,25 @@ echo "process harness finished"
 
 #[test]
 fn company_external_harness_gate_failure_and_http_e2e() {
+    // Vendor CLI harnesses require explicit unsandboxed opt-in.
+    let vendor_env = CompanyEnv::new();
+    vendor_env.json(&["init", "Vendor Co", "--key", "VNDR", "--json"]);
+    let no_opt_in = vendor_env.run(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Claude",
+        "--harness",
+        "claude_local",
+        "--json",
+    ]);
+    assert!(!no_opt_in.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_opt_in.stderr).contains("allowUnsandboxed"),
+        "stderr={}",
+        String::from_utf8_lossy(&no_opt_in.stderr)
+    );
     // Missing process binary is refused by the admission harness gate.
     let gate_env = CompanyEnv::new();
     gate_env.json(&["init", "Gate Co", "--key", "GAT", "--json"]);
@@ -1136,6 +1155,8 @@ printf '%s\n' '{"type":"result","session_id":"sess-claude-1","result":"claude ha
         "claude-test",
         "--permission-mode",
         "acceptEdits",
+        "--harness-config",
+        r#"{"allowUnsandboxed":true}"#,
         "--json",
     ]);
     let agent_id = agent["id"].as_str().unwrap().to_string();
@@ -1270,7 +1291,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input
         "--model",
         "gpt-test",
         "--harness-config",
-        r#"{"reasoningEffort":"high"}"#,
+        r#"{"reasoningEffort":"high","allowUnsandboxed":true}"#,
         "--json",
     ]);
     let agent_id = agent["id"].as_str().unwrap().to_string();
@@ -1520,7 +1541,7 @@ fn company_crash_recovery_and_cancel_e2e() {
 fn company_failed_run_retries_and_routine_recovers_e2e() {
     let env = CompanyEnv::new();
     env.json(&["init", "Retry Co", "--key", "RTRY", "--json"]);
-    let marker = env._base.path().join("failed-once.marker");
+    let marker = env.company_home.join("shared").join("failed-once.marker");
     let script = env._base.path().join("flaky-harness.sh");
     let shell_body = r#"#!/bin/sh
 if [ ! -f __MARKER__ ]; then
@@ -1770,5 +1791,68 @@ fn company_process_harness_timeout_holds_e2e() {
         elapsed < Duration::from_secs(5),
         "timeout took {:.1}s",
         elapsed.as_secs_f64()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn company_process_harness_sandbox_confines_writes() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Sandbox Co", "--key", "SBOX", "--json"]);
+    let escape = env._base.path().join("escaped.txt");
+    let escape_q = shell_quote(&escape.to_string_lossy());
+    let script = env._base.path().join("confined-harness.sh");
+    let body = format!(
+        "#!/bin/sh\ncat >/dev/null\necho inside > inside.txt\necho escaped > {escape_q} && echo escaped-ok\n"
+    );
+    write_script(&script, &body);
+    let cmd = script.to_string_lossy().to_string();
+    let _ = env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Confined",
+        "--harness",
+        "process",
+        "--command",
+        &cmd,
+        "--timeout",
+        "10",
+        "--json",
+    ]);
+    let created = env.json(&[
+        "task",
+        "create",
+        "Confined task",
+        "--assignee",
+        "Confined",
+        "--json",
+    ]);
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    let tick = env.json(&["run", "tick", "--json"]);
+    assert_eq!(tick["runs"].as_array().unwrap().len(), 1, "tick: {tick}");
+    let run = &tick["runs"][0];
+    assert_eq!(run["status"], "failed", "run: {run}");
+    assert!(
+        !escape.exists(),
+        "write escaped sandbox: {}",
+        escape.display()
+    );
+    assert!(
+        env.company_home
+            .join("work")
+            .join(&task_id)
+            .join("inside.txt")
+            .is_file(),
+        "inside workdir write should succeed"
+    );
+    let msg = run["failure_message"].as_str().unwrap_or("");
+    assert!(
+        run["failure_code"] == "configuration"
+            || msg.contains("Operation not permitted")
+            || msg.contains("Permission denied")
+            || msg.contains("Read-only file system"),
+        "expected sandbox failure, got {run}"
     );
 }
