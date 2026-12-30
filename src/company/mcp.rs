@@ -222,11 +222,12 @@ pub const SOCKET_VAR: &str = "UH_COMPANY_SOCKET";
 #[cfg(unix)]
 pub mod broker {
     use super::*;
+    use std::collections::HashMap;
     use std::io::BufReader;
     use std::net::Shutdown;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -236,7 +237,8 @@ pub mod broker {
     pub struct Broker {
         pub socket: PathBuf,
         stop: Arc<AtomicBool>,
-        clients: Arc<Mutex<Vec<UnixStream>>>,
+        /// Open connections, so the end of the run can hang up on them.
+        clients: Arc<Mutex<HashMap<usize, UnixStream>>>,
         accept: Option<JoinHandle<()>>,
     }
 
@@ -248,31 +250,43 @@ pub mod broker {
                 .set_nonblocking(true)
                 .map_err(|e| format!("company tools socket: {e}"))?;
             let stop = Arc::new(AtomicBool::new(false));
-            let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
-            let open = Arc::new(AtomicUsize::new(0));
+            let clients: Arc<Mutex<HashMap<usize, UnixStream>>> = Arc::default();
             let accept = std::thread::spawn({
                 let (stop, clients) = (stop.clone(), clients.clone());
                 let (store, run_id) = (store.clone(), run_id.to_string());
                 move || {
+                    let mut next_id = 0usize;
                     while !stop.load(Ordering::SeqCst) {
                         let Ok((stream, _)) = listener.accept() else {
                             std::thread::sleep(Duration::from_millis(20));
                             continue;
                         };
-                        if open.load(Ordering::SeqCst) >= MAX_CLIENTS
-                            || stream.set_nonblocking(false).is_err()
-                        {
+                        let Ok(copy) = stream.try_clone() else {
+                            continue;
+                        };
+                        if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
-                        if let Ok(copy) = stream.try_clone() {
-                            clients.lock().unwrap_or_else(|e| e.into_inner()).push(copy);
+                        let id = next_id;
+                        next_id += 1;
+                        {
+                            let mut open = clients.lock().unwrap_or_else(|e| e.into_inner());
+                            if open.len() >= MAX_CLIENTS {
+                                continue;
+                            }
+                            open.insert(id, copy);
                         }
-                        open.fetch_add(1, Ordering::SeqCst);
-                        let (store, run_id, open) = (store.clone(), run_id.clone(), open.clone());
+                        let (store, run_id, clients) =
+                            (store.clone(), run_id.clone(), clients.clone());
                         std::thread::spawn(move || {
                             let _ = serve_client(&store, &run_id, &stream);
-                            let _ = stream.shutdown(Shutdown::Both);
-                            open.fetch_sub(1, Ordering::SeqCst);
+                            // Drop every handle so the client sees the end. macOS
+                            // may refuse shutdown() once the client half-closed.
+                            let _ = stream.shutdown(Shutdown::Write);
+                            clients
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&id);
                         });
                     }
                 }
@@ -296,7 +310,7 @@ pub mod broker {
                 .clients
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .iter()
+                .values()
             {
                 let _ = c.shutdown(Shutdown::Both);
             }
