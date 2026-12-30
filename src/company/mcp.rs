@@ -10,7 +10,7 @@ use crate::company::store::CompanyStore;
 use crate::company::tools::{AgentBinding, execute_tool_for_binding, tool_definitions};
 use crate::util::sha256_hex;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -59,49 +59,73 @@ pub fn validate_run_key(run: &Run, key: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Longest request line accepted from an agent.
+const MAX_LINE: u64 = 4 * 1024 * 1024;
+
 pub fn run_mcp_stdio(store: &CompanyStore, run_id: &str, key: Option<&str>) -> i32 {
-    let state = match store.load() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("uh company mcp: {e}");
-            return 1;
-        }
-    };
-    let Some(run) = state.runs.iter().find(|r| r.id == run_id) else {
-        eprintln!("uh company mcp: run not found: {run_id}");
-        return 1;
-    };
-    if matches!(
-        run.status,
-        RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
-    ) {
-        eprintln!("uh company mcp: run {run_id} is finished");
-        return 1;
+    #[cfg(unix)]
+    if let Some(socket) = std::env::var_os(SOCKET_VAR).filter(|v| !v.is_empty()) {
+        // Sandboxed agent: company data is out of reach here, so relay to the
+        // UH process that runs it.
+        return match broker::relay_stdio(Path::new(&socket), key) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("uh company mcp: {e}");
+                1
+            }
+        };
     }
-    if let Err(e) = validate_run_key(run, key) {
-        eprintln!("uh company mcp: {e}");
-        return 1;
-    }
-    let mut binding = match load_binding(&state, run) {
+    let binding = match open_run(store, run_id, key) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("uh company mcp: {e}");
             return 1;
         }
     };
+    serve_mcp(store, binding, io::stdin().lock(), io::stdout().lock());
+    0
+}
+
+/// Check that the run is active and the key is its own, and bind its agent.
+fn open_run(store: &CompanyStore, run_id: &str, key: Option<&str>) -> Result<AgentBinding, String> {
+    let state = store.load()?;
+    let run = state
+        .runs
+        .iter()
+        .find(|r| r.id == run_id)
+        .ok_or_else(|| format!("run not found: {run_id}"))?;
+    if matches!(
+        run.status,
+        RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+    ) {
+        return Err(format!("run {run_id} is finished"));
+    }
+    validate_run_key(run, key)?;
+    let mut binding = load_binding(&state, run)?;
     binding.home = store.home.clone();
+    Ok(binding)
+}
+
+/// Serve MCP requests line by line until the client hangs up.
+fn serve_mcp(
+    store: &CompanyStore,
+    mut binding: AgentBinding,
+    mut input: impl BufRead,
+    mut out: impl Write,
+) {
     let allowed_names: Vec<String> = tool_definitions(&binding)
         .into_iter()
         .map(|t| t.name)
         .collect();
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match (&mut input).take(MAX_LINE).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) if n as u64 == MAX_LINE && !buf.ends_with(b"\n") => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }
@@ -187,5 +211,141 @@ pub fn run_mcp_stdio(store: &CompanyStore, run_id: &str, key: Option<&str>) -> i
         }
         let _ = out.flush();
     }
-    0
+}
+
+/// Set for sandboxed agents: `uh company mcp` relays to this socket instead of
+/// opening the company home.
+pub const SOCKET_VAR: &str = "UH_COMPANY_SOCKET";
+
+/// Company tools for a sandboxed agent. The agent's sandbox hides the company
+/// home; UH serves the claim-checked tools for its one run on a Unix socket.
+#[cfg(unix)]
+pub mod broker {
+    use super::*;
+    use std::io::BufReader;
+    use std::net::Shutdown;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    const MAX_CLIENTS: usize = 16;
+
+    pub struct Broker {
+        pub socket: PathBuf,
+        stop: Arc<AtomicBool>,
+        clients: Arc<Mutex<Vec<UnixStream>>>,
+        accept: Option<JoinHandle<()>>,
+    }
+
+    impl Broker {
+        pub fn start(store: &CompanyStore, run_id: &str, socket: PathBuf) -> Result<Self, String> {
+            let listener = UnixListener::bind(&socket)
+                .map_err(|e| format!("bind {}: {e}", socket.display()))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("company tools socket: {e}"))?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let clients: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+            let open = Arc::new(AtomicUsize::new(0));
+            let accept = std::thread::spawn({
+                let (stop, clients) = (stop.clone(), clients.clone());
+                let (store, run_id) = (store.clone(), run_id.to_string());
+                move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let Ok((stream, _)) = listener.accept() else {
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        };
+                        if open.load(Ordering::SeqCst) >= MAX_CLIENTS
+                            || stream.set_nonblocking(false).is_err()
+                        {
+                            continue;
+                        }
+                        if let Ok(copy) = stream.try_clone() {
+                            clients.lock().unwrap_or_else(|e| e.into_inner()).push(copy);
+                        }
+                        open.fetch_add(1, Ordering::SeqCst);
+                        let (store, run_id, open) = (store.clone(), run_id.clone(), open.clone());
+                        std::thread::spawn(move || {
+                            let _ = serve_client(&store, &run_id, &stream);
+                            let _ = stream.shutdown(Shutdown::Both);
+                            open.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                }
+            });
+            Ok(Self {
+                socket,
+                stop,
+                clients,
+                accept: Some(accept),
+            })
+        }
+    }
+
+    impl Drop for Broker {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.accept.take() {
+                let _ = h.join();
+            }
+            for c in self
+                .clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+            {
+                let _ = c.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// First line is the run key; the answer is `ok` or an error, then MCP.
+    fn serve_client(store: &CompanyStore, run_id: &str, stream: &UnixStream) -> io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut key = String::new();
+        (&mut reader).take(1024).read_line(&mut key)?;
+        let mut out = stream;
+        match open_run(store, run_id, Some(key.trim())) {
+            Ok(binding) => {
+                writeln!(out, "ok")?;
+                serve_mcp(store, binding, reader, out);
+            }
+            Err(e) => writeln!(out, "{e}")?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn relay_stdio(socket: &Path, key: Option<&str>) -> Result<(), String> {
+        let key = key
+            .map(str::to_string)
+            .or_else(|| std::env::var("UH_COMPANY_API_KEY").ok())
+            .or_else(|| std::env::var("FLYWHEEL_API_KEY").ok())
+            .unwrap_or_default();
+        let fail = |e: io::Error| format!("company tools socket {}: {e}", socket.display());
+        let mut stream = UnixStream::connect(socket).map_err(fail)?;
+        writeln!(stream, "{}", key.trim()).map_err(fail)?;
+        let mut reader = BufReader::new(stream.try_clone().map_err(fail)?);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).map_err(fail)?;
+        if hello.trim() != "ok" {
+            return Err(hello.trim().to_string());
+        }
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut stream);
+            let _ = stream.shutdown(Shutdown::Write);
+        });
+        let mut out = io::stdout().lock();
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf).map_err(fail)? > 0 {
+            if out.write_all(&buf).and_then(|()| out.flush()).is_err() {
+                break;
+            }
+            buf.clear();
+        }
+        Ok(())
+    }
 }

@@ -1,6 +1,8 @@
 //! Routine scheduler (M1b): due routines materialize a task and wake their agent.
 
-use crate::company::model::{Actor, AgentStatus, CompanyState, Routine, RoutineRun};
+use crate::company::model::{
+    Actor, ActorKind, AgentStatus, CompanyState, InteractionStatus, Routine, RoutineRun, WakeStatus,
+};
 use crate::company::schedule::cron_next_after;
 use crate::util::{today_utc, utc_now_iso};
 
@@ -31,6 +33,47 @@ fn record_run(
         created_at: utc_now_iso(),
         created_ms: crate::company::ids::now_ms(),
     });
+}
+
+/// True when an open task has no way to move on by itself: nothing is running,
+/// queued or being waited for. Blocked and in-review tasks are waiting on
+/// purpose and never count.
+fn is_stalled(state: &CompanyState, task_id: &str) -> bool {
+    let Some(task) = state.task(task_id) else {
+        return false;
+    };
+    let Some(agent) = task
+        .assignee
+        .as_ref()
+        .filter(|a| a.kind == ActorKind::Agent)
+        .and_then(|a| state.agent(&a.id))
+    else {
+        return false; // a person has it
+    };
+    let on_task = |id: &Option<String>| id.as_deref() == Some(task_id);
+    task.status.is_actionable()
+        // An agent with a heartbeat comes back to its open tasks on its own.
+        && !(agent.heartbeat.enabled && agent.heartbeat.interval_sec > 0)
+        && !state.runs.iter().any(|r| on_task(&r.task_id) && r.status.is_active())
+        && !state.wakes.iter().any(|w| {
+            on_task(&w.task_id)
+                && matches!(
+                    w.status,
+                    WakeStatus::Pending | WakeStatus::Deferred | WakeStatus::Claimed
+                )
+        })
+        && !task
+            .blocked_by_task_ids
+            .iter()
+            .any(|id| state.task(id).is_some_and(|b| b.status.is_open()))
+        && !state
+            .tasks
+            .iter()
+            .any(|t| on_task(&t.parent_task_id) && t.status.is_open())
+        && !state
+            .inbox
+            .iter()
+            .any(|i| on_task(&i.task_id) && i.status == InteractionStatus::Pending)
 }
 
 /// Fire every enabled routine whose `next_run_ms` is due. Overlap policy is `skip`:
@@ -72,10 +115,28 @@ pub fn enqueue_due_routines(state: &mut CompanyState, now_ms: u64) -> Result<usi
             record_run(state, &routine, None, "refused", reason);
             continue;
         }
-        let overlap = state
+        let open: Vec<String> = state
             .tasks
             .iter()
-            .any(|t| t.routine_id.as_deref() == Some(rid.as_str()) && t.status.is_open());
+            .filter(|t| t.routine_id.as_deref() == Some(rid.as_str()) && t.status.is_open())
+            .map(|t| t.id.clone())
+            .collect();
+        // A task nothing will ever pick up again must not block the routine.
+        let (stalled, busy): (Vec<String>, Vec<String>) =
+            open.into_iter().partition(|id| is_stalled(state, id));
+        for id in &stalled {
+            crate::company::tools::update_task_as(
+                state,
+                Actor::user("system"),
+                None,
+                id,
+                &serde_json::json!({
+                    "status": "cancelled",
+                    "resolution": "Closed by the scheduler: the agent stopped without finishing this task, and the routine is due again.",
+                }),
+            )?;
+        }
+        let overlap = !busy.is_empty();
         if overlap {
             if let Some(r) = state.routines.iter_mut().find(|r| r.id == rid) {
                 r.next_run_ms = next;

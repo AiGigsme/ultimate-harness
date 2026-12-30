@@ -439,6 +439,8 @@ pub struct AgentSession {
     pub company: Option<crate::company::AgentBinding>,
     /// When true only the company tools are offered (no workspace file/shell tools).
     pub company_tools_only: bool,
+    /// When this file appears, the loop stops before its next model call.
+    pub stop_file: Option<std::path::PathBuf>,
 }
 
 /// A final reply that says files are about to be written ("Writing report.md
@@ -779,6 +781,7 @@ impl AgentSession {
             require_writes: options.require_writes,
             company: None,
             company_tools_only: false,
+            stop_file: None,
         };
         if !config_warnings.is_empty() {
             let _ = memory::log_event(
@@ -2047,6 +2050,9 @@ impl AgentSession {
         let mut write_nudged = false;
 
         for step in 1..=self.max_steps {
+            if self.stop_file.as_ref().is_some_and(|f| f.exists()) {
+                return Err("stopped: the run was cancelled".to_string());
+            }
             self.compact_if_needed();
             // Budget warning: workers that keep reading run out of steps with
             // nothing written. Three steps before the end, tell them to write.

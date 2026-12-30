@@ -1613,11 +1613,13 @@ Surfaces and wiring:
   response). Availability checked at hire/assignment/admission (`no_harness`); CLI gains
   `--harness-config`, `--command`, `--args`, `--cwd`, `--url`, `--method`, `--headers`,
   `--permission-mode`, `--code-access`, `--sandbox`; `uh capabilities` lists supported harnesses.
-  Stage-1 sandbox hardening: `process` runs under `ResolvedSandbox` rooted at company home (fail
+  Stage-1 sandbox hardening: `process` runs under `ResolvedSandbox` rooted at the task workdir, with the company home hidden and
+  company tools relayed over a per-run Unix socket (`mcp.rs` `broker`) (fail
   closed when auto resolves none unless `sandbox: "none"`/`allowUnsandboxed: true`), vendor
   `claude_local`/`codex_local` require explicit `allowUnsandboxed: true`, and the legacy unsandboxed
   `hooks::run_event` + `exec::run_shell`/`run_shell_full` helpers are removed.
-- **Loop safety on main:** `tick_once` recovers stale active runs as `failed/interrupted`, releases
+- **Loop safety on main:** `tick_once` recovers active runs whose `owner.lock` holder is gone as `failed/interrupted`
+  (at most 3 crash retries in a row), releases
   wakes/checkouts and queues retries; `run cancel <runId> [--reason] [--retry]`; bounded failed-run
   retries (3 retries) with routine-task cancellation after exhaustion; `run loop [--interval]
   [--max-ticks]` built-in scheduler (unbounded loop survives transient tick errors) plus

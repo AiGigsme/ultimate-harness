@@ -437,8 +437,21 @@ fn run_child(
     envs: &[(String, String)],
     stdin_text: &str,
     timeout: Duration,
+    cancel: Option<&Path>,
 ) -> ChildOutput {
     let started = Instant::now();
+    let cancelled = || cancel.is_some_and(|marker| marker.exists());
+    if cancelled() {
+        return ChildOutput {
+            exit_code: None,
+            success: false,
+            timed_out: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            spawn_error: Some("run cancelled".to_string()),
+        };
+    }
+    let mut next_cancel_check = started;
     let mut cmd = Command::new(command);
     cmd.args(args)
         .current_dir(cwd)
@@ -493,7 +506,17 @@ fn run_child(
         match child.try_wait() {
             Ok(Some(status)) => break (status.code(), status.success()),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                let stop = now >= next_cancel_check && cancelled();
+                if now >= next_cancel_check {
+                    next_cancel_check = now + Duration::from_millis(250);
+                }
+                if stop {
+                    kill_child_group(&mut child);
+                    let _ = child.wait();
+                    break (None, false);
+                }
+                if now >= deadline {
                     timed_out = true;
                     kill_child_group(&mut child);
                     let status = child.wait().ok();
@@ -929,7 +952,15 @@ fn execute_claude(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
             }
         }
         let args = build_claude_args(&cfg, input.system_prompt, resume_id.is_some(), &mcp_path);
-        let child = run_child(&binary, &args, input.workdir, &envs, input.prompt, timeout);
+        let child = run_child(
+            &binary,
+            &args,
+            input.workdir,
+            &envs,
+            input.prompt,
+            timeout,
+            Some(&input.store.cancel_marker(&input.run.id)),
+        );
         let parsed = parse_claude_stream(&child.stdout);
         (child, parsed)
     };
@@ -1268,6 +1299,7 @@ fn codex_billing(
         envs,
         "",
         probe_timeout,
+        None,
     );
     if out.spawn_error.is_some() || out.timed_out {
         return None;
@@ -1321,7 +1353,15 @@ fn execute_codex(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
     } else {
         format!("{}\n\n{}", input.system_prompt, input.prompt)
     };
-    let child = run_child(&binary, &args, input.workdir, &envs, &prompt, timeout);
+    let child = run_child(
+        &binary,
+        &args,
+        input.workdir,
+        &envs,
+        &prompt,
+        timeout,
+        Some(&input.store.cancel_marker(&input.run.id)),
+    );
     if let Some(err) = child.spawn_error {
         return HarnessOutcome {
             ok: false,
@@ -1493,10 +1533,10 @@ fn execute_process(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
             policy.writable = list;
         }
     }
-    // Root the process sandbox at the company home so the task workdir, shared
-    // dir and the company MCP server's state/runs/audit writes stay inside the
-    // sandbox while the rest of HOME remains hidden.
-    let mut sandbox = match ResolvedSandbox::resolve(&policy, None, None, &input.store.home) {
+    // Root the sandbox at the task workdir (also the start directory). The rest
+    // of the company home holds budgets, claims and other agents' keys, so it
+    // is hidden; company tools are served over a socket instead.
+    let mut sandbox = match ResolvedSandbox::resolve(&policy, None, None, input.workdir) {
         Ok(s) => s,
         Err(e) => {
             return HarnessOutcome {
@@ -1521,36 +1561,42 @@ fn execute_process(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
             ..Default::default()
         };
     }
-    // The company binary and command parent may live outside the task workdir;
-    // expose them read-only so MCP helpers/scripts still work inside the sandbox.
-    let mut read_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            read_dirs.push(parent.to_path_buf());
-        }
-    }
-    if let Some(parent) = command_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            read_dirs.push(parent.to_path_buf());
-        }
-    }
-    let mut hidden_roots: Vec<PathBuf> = Vec::new();
+    let company_home =
+        std::fs::canonicalize(&input.store.home).unwrap_or_else(|_| input.store.home.clone());
+    let mut hidden_roots: Vec<PathBuf> = vec![company_home.clone()];
+    sandbox.hidden.push(company_home);
     if let Some(home) = home_dir() {
         hidden_roots.push(std::fs::canonicalize(&home).unwrap_or(home));
     }
     let harness_home = crate::util::harness_home();
     hidden_roots.push(std::fs::canonicalize(&harness_home).unwrap_or(harness_home));
-    for dir in read_dirs {
-        if dir.is_dir() {
-            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-            // Only paths under hidden roots need an explicit read-only bind;
-            // binding an ancestor of company/harness dirs could mask tmpfs hides.
-            let needs_bind = hidden_roots
-                .iter()
-                .any(|root| dir == *root || dir.starts_with(root));
-            if needs_bind && !sandbox.read_only_binds.iter().any(|(src, _)| src == &dir) {
-                sandbox.read_only_binds.push((dir.clone(), dir));
+    // The uh binary and the command may live under a hidden root: expose them
+    // read-only. Use the containing folder so helper scripts work, but only the
+    // file itself when that folder would uncover a hidden root again.
+    let mut files: Vec<PathBuf> = Vec::new();
+    for file in [std::env::current_exe().ok(), Some(command_path.clone())]
+        .into_iter()
+        .flatten()
+    {
+        // The path as invoked (it may be a symlink, e.g. a venv's python) and
+        // what it points to.
+        if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
+            files.extend(std::fs::canonicalize(dir).ok().map(|d| d.join(name)));
+        }
+        files.extend(std::fs::canonicalize(&file).ok());
+    }
+    for file in files {
+        if !hidden_roots.iter().any(|root| file.starts_with(root)) {
+            continue;
+        }
+        let bind = match file.parent() {
+            Some(dir) if !hidden_roots.iter().any(|root| root.starts_with(dir)) => {
+                dir.to_path_buf()
             }
+            _ => file,
+        };
+        if !sandbox.read_only_binds.iter().any(|(src, _)| src == &bind) {
+            sandbox.read_only_binds.push((bind.clone(), bind));
         }
     }
     if let Some(shared) = input.shared_dir {
@@ -1574,7 +1620,7 @@ fn execute_process(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
     }
 
     let scratch = std::env::temp_dir().join(format!(
-        "uh-company-sbx-{}-{}",
+        "uhc-{}-{}",
         std::process::id(),
         crate::util::unix_millis()
     ));
@@ -1586,9 +1632,37 @@ fn execute_process(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
             ..Default::default()
         };
     }
+    // Sandbox rules match real paths (/var is a symlink on macOS).
+    let scratch = std::fs::canonicalize(&scratch).unwrap_or(scratch);
+    crate::company::store::ensure_private_dir(&scratch).ok();
     let mut envs = merged_env(input, Vec::new());
+    #[cfg(unix)]
+    let broker = match crate::company::mcp::broker::Broker::start(
+        input.store,
+        &input.run.id,
+        scratch.join("s"),
+    ) {
+        Ok(b) => {
+            sandbox.unix_socket = Some(b.socket.clone());
+            envs.push((
+                crate::company::mcp::SOCKET_VAR.to_string(),
+                b.socket.to_string_lossy().to_string(),
+            ));
+            Some(b)
+        }
+        Err(e) => {
+            // The command still runs; only the company tools are missing.
+            let _ = input.store.append_run_event(
+                &input.run.id,
+                &json!({"type": "company_tools_unavailable", "error": e}),
+            );
+            None
+        }
+    };
+    #[cfg(not(unix))]
+    let broker = ();
     let wrapped = sandbox.wrap_command(
-        &input.store.home,
+        input.workdir,
         &shell_cmd,
         true,
         &envs,
@@ -1621,7 +1695,9 @@ fn execute_process(input: &AdapterInput<'_>, config: &Value) -> HarnessOutcome {
         &envs,
         input.prompt,
         timeout,
+        Some(&input.store.cancel_marker(&input.run.id)),
     );
+    drop(broker);
     let _ = std::fs::remove_dir_all(&scratch);
     if let Some(err) = child.spawn_error {
         return HarnessOutcome {
@@ -2144,6 +2220,7 @@ mod tests {
             &[],
             "",
             Duration::from_secs(1),
+            None,
         );
         assert!(out.timed_out, "stderr={} stdout={}", out.stderr, out.stdout);
         assert!(out.spawn_error.is_none());
@@ -2166,6 +2243,7 @@ mod tests {
             &[],
             &big,
             Duration::from_secs(1),
+            None,
         );
         assert!(out.timed_out);
         assert!(
@@ -2186,6 +2264,7 @@ mod tests {
             &[],
             "",
             Duration::from_secs(10),
+            None,
         );
         assert_eq!(out.exit_code, Some(0));
         assert!(!out.timed_out);

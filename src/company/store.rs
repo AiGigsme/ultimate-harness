@@ -50,6 +50,30 @@ impl CompanyStore {
     pub fn run_dir(&self, run_id: &str) -> PathBuf {
         self.runs_dir().join(run_id)
     }
+    /// Held (flock) by the process executing the run for as long as it lives.
+    /// The kernel releases it on any exit, including SIGKILL.
+    fn owner_lock_path(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("owner.lock")
+    }
+
+    /// Take ownership of a run. Must happen before the run becomes visible in
+    /// `state.json`, so other schedulers never see an unowned live run.
+    pub fn own_run(&self, run_id: &str) -> Result<FileLock, String> {
+        ensure_private_dir(&self.run_dir(run_id))?;
+        FileLock::try_acquire(&self.owner_lock_path(run_id))
+    }
+
+    /// Whether a live process is still executing this run.
+    pub fn run_has_live_owner(&self, run_id: &str) -> bool {
+        let path = self.owner_lock_path(run_id);
+        path.exists() && FileLock::try_acquire(&path).is_err()
+    }
+
+    /// Created by `run cancel`; the worker polls for it and stops.
+    pub fn cancel_marker(&self, run_id: &str) -> PathBuf {
+        self.run_dir(run_id).join("cancelled")
+    }
+
     pub fn work_dir(&self, key: &str) -> PathBuf {
         self.home.join("work").join(key)
     }

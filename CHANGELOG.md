@@ -2,6 +2,21 @@
 
 ## Unreleased — external company harness adapters (`claude_local`, `codex_local`, `process`, `http`)
 
+### Company loop safety fixes, round 2
+
+- **Live runs are never "recovered":** each run has an owner lock held by the process executing it;
+  only runs whose owner is gone are marked `interrupted`. Previously a second `run tick`/`run wake`
+  failed a healthy run and started a duplicate. Claims re-check admission under the state lock, and a
+  tick that loses a race skips the wake instead of aborting.
+- **Process agents cannot touch company data:** the sandbox is rooted at the task workdir and the
+  company home is hidden. `uh company mcp` still works inside it through a per-run socket.
+  **Behavior change:** scripts that read or wrote `$UH_COMPANY_HOME` directly must use the tools.
+- **Process agents start in their task folder on Linux** (they started in the company home).
+- **`run cancel` stops the worker** and the run stays `cancelled`; its tools are refused from then on.
+- **Abandoned routine tasks no longer block the routine:** closed when the routine is next due.
+- **Crash retries are bounded:** 4 crashes in a row block the task (or cancel a routine task).
+- **Dashboard JSON redacts agent credentials** like the agent tools do.
+
 ### Company loop safety fixes (review follow-up)
 
 - **Crash recovery + cancel:** `tick_once` now calls `recover_interrupted_runs`: stale `queued`/

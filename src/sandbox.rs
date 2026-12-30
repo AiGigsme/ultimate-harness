@@ -257,6 +257,11 @@ pub struct ResolvedSandbox {
     pub image: String,
     pub writable: Vec<PathBuf>,
     pub read_only_binds: Vec<(PathBuf, PathBuf)>,
+    /// Extra directories whose contents the command must not see (canonical
+    /// paths), on top of HOME and the harness home.
+    pub hidden: Vec<PathBuf>,
+    /// One Unix socket the command may connect to even with network denied.
+    pub unix_socket: Option<PathBuf>,
 }
 
 impl ResolvedSandbox {
@@ -270,6 +275,8 @@ impl ResolvedSandbox {
             image: DEFAULT_DOCKER_IMAGE.to_string(),
             writable: Vec::new(),
             read_only_binds: Vec::new(),
+            hidden: Vec::new(),
+            unix_socket: None,
         }
     }
 
@@ -354,6 +361,8 @@ impl ResolvedSandbox {
             image,
             writable,
             read_only_binds: Vec::new(),
+            hidden: Vec::new(),
+            unix_socket: None,
         })
     }
 
@@ -475,12 +484,14 @@ impl ResolvedSandbox {
                     .iter()
                     .map(|(src, _)| src.clone())
                     .collect();
-                let profile = sandbox_exec_profile_with_reads(
+                let profile = sandbox_exec_profile_full(
                     &root,
                     &effective_writable,
                     self.network,
                     self.loopback,
                     &read_paths,
+                    &self.hidden,
+                    self.unix_socket.as_deref(),
                 );
                 let mut extra_env = envs.to_vec();
                 extra_env.push(("HOME".into(), scratch_s.clone()));
@@ -533,6 +544,9 @@ impl ResolvedSandbox {
                     if home.as_ref() == Some(&hh) {
                         continue;
                     }
+                    args.extend(["--tmpfs".into(), hh.to_string_lossy().to_string()]);
+                }
+                for hh in self.hidden.iter().filter(|h| h.is_dir()) {
                     args.extend(["--tmpfs".into(), hh.to_string_lossy().to_string()]);
                 }
                 if let Some(s) = scratch {
@@ -896,6 +910,18 @@ pub fn sandbox_exec_profile_with_reads(
     loopback: bool,
     read_paths: &[PathBuf],
 ) -> String {
+    sandbox_exec_profile_full(root, writable, network, loopback, read_paths, &[], None)
+}
+
+fn sandbox_exec_profile_full(
+    root: &Path,
+    writable: &[PathBuf],
+    network: bool,
+    loopback: bool,
+    read_paths: &[PathBuf],
+    extra_hidden: &[PathBuf],
+    unix_socket: Option<&Path>,
+) -> String {
     let root = canonical_or_self(root);
     let mut profile = String::new();
     profile.push_str("(version 1)\n(allow default)\n");
@@ -908,8 +934,15 @@ pub fn sandbox_exec_profile_with_reads(
                 "(allow network-bind (local ip \"localhost:*\"))\n(allow network-inbound (local ip \"localhost:*\"))\n(allow network-outbound (remote ip \"localhost:*\"))\n",
             );
         }
+        if let Some(socket) = unix_socket {
+            profile.push_str(&format!(
+                "(allow network-outbound (literal \"{}\"))\n",
+                escape_profile_path(&socket.to_string_lossy())
+            ));
+        }
     }
-    let hidden = hidden_read_roots(&root);
+    let mut hidden = hidden_read_roots(&root);
+    hidden.extend(extra_hidden.iter().cloned());
     if !hidden.is_empty() {
         profile.push_str("(deny file-read*\n");
         for p in &hidden {
@@ -1112,6 +1145,8 @@ mod tests {
             image: DEFAULT_DOCKER_IMAGE.to_string(),
             writable: Vec::new(),
             read_only_binds: Vec::new(),
+            hidden: Vec::new(),
+            unix_socket: None,
         }
     }
 

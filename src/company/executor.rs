@@ -20,7 +20,7 @@ use crate::company::store::CompanyStore;
 use crate::company::tools::AgentBinding;
 use crate::config::{Config, ModelPrice};
 use crate::tools::ApprovalMode;
-use crate::util::{sha256_hex, today_utc, utc_now_iso};
+use crate::util::{FileLock, sha256_hex, today_utc, utc_now_iso};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -154,7 +154,12 @@ fn budget_refusal(state: &CompanyState, now_iso: &str) -> Option<BudgetRefusal> 
     None
 }
 
-fn build_snapshot(state: &CompanyState, wake: &Wake, now_ms: u64) -> Option<AdmissionSnapshot> {
+fn build_snapshot(
+    store: &CompanyStore,
+    state: &CompanyState,
+    wake: &Wake,
+    now_ms: u64,
+) -> Option<AdmissionSnapshot> {
     let agent = state.agent(&wake.agent_id)?.clone();
     let task = wake.task_id.as_deref().and_then(|id| state.task(id));
     let admission_task = task.map(|t| AdmissionTask {
@@ -177,7 +182,12 @@ fn build_snapshot(state: &CompanyState, wake: &Wake, now_ms: u64) -> Option<Admi
         running_run_id: state
             .runs
             .iter()
-            .find(|r| r.status.is_active() && r.task_id.as_deref() == Some(t.id.as_str()))
+            .find(|r| {
+                r.task_id.as_deref() == Some(t.id.as_str())
+                    // A cancelled run may still be winding down.
+                    && (r.status.is_active()
+                        || (r.status == RunStatus::Cancelled && store.run_has_live_owner(&r.id)))
+            })
             .map(|r| r.id.clone()),
         waits_for_stage: false,
         capacity_wait: false,
@@ -377,8 +387,7 @@ fn enqueue_due_experiment_reviews(state: &mut CompanyState, now_ms: u64) -> Resu
     Ok(count)
 }
 
-/// Mark active runs left behind by a crash as failed, release their wakes and
-/// task checkouts, and queue retry wakes for open tasks.
+/// An active run whose executing process is gone.
 struct InterruptedRun {
     idx: usize,
     run_id: String,
@@ -388,13 +397,23 @@ struct InterruptedRun {
     prev_status: RunStatus,
 }
 
-pub fn recover_interrupted_runs(state: &mut CompanyState, now_ms: u64) -> Vec<String> {
+/// Crashes in a row on one task before it is no longer retried automatically.
+const MAX_CRASH_RETRIES: usize = 3;
+
+/// Mark active runs left behind by a crash as failed, release their wakes and
+/// task checkouts, and queue retry wakes for open tasks. Runs whose owner is
+/// alive (`has_live_owner`) are left alone: another scheduler is on them.
+pub fn recover_interrupted_runs(
+    state: &mut CompanyState,
+    now_ms: u64,
+    has_live_owner: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let now = utc_now_iso();
     let active: Vec<InterruptedRun> = state
         .runs
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.status.is_active())
+        .filter(|(_, r)| r.status.is_active() && !has_live_owner(&r.id))
         .map(|(i, r)| InterruptedRun {
             idx: i,
             run_id: r.id.clone(),
@@ -453,8 +472,23 @@ pub fn recover_interrupted_runs(state: &mut CompanyState, now_ms: u64) -> Vec<St
         ));
     }
     for run in &active {
+        crate::company::wakes::drain_deferred_wakes(state, &run.agent_id, run.task_id.as_deref());
         if let Some(tid) = &run.task_id {
             if state.task(tid).is_some_and(|t| t.status.is_open()) {
+                let crashes = state
+                    .runs
+                    .iter()
+                    .rev()
+                    .filter(|r| r.task_id.as_deref() == Some(tid) && !r.status.is_active())
+                    .take_while(|r| r.failure_code.as_deref() == Some("interrupted"))
+                    .count();
+                if crashes > MAX_CRASH_RETRIES {
+                    stop_crashing_task(state, tid, crashes, now_ms);
+                    notes.push(format!(
+                        "task {tid} crashed UH {crashes} times in a row; not retrying"
+                    ));
+                    continue;
+                }
                 let cause = format!("recovered-{}", run.run_id);
                 let enq = crate::company::wakes::enqueue_wake(
                     state,
@@ -472,8 +506,36 @@ pub fn recover_interrupted_runs(state: &mut CompanyState, now_ms: u64) -> Vec<St
     notes
 }
 
+/// Take a task that keeps crashing the scheduler out of rotation: a routine
+/// task is cancelled (the next occurrence starts fresh), any other is blocked
+/// for a person to look at.
+fn stop_crashing_task(state: &mut CompanyState, task_id: &str, crashes: usize, now_ms: u64) {
+    for w in state.wakes.iter_mut().filter(|w| {
+        w.task_id.as_deref() == Some(task_id)
+            && matches!(w.status, WakeStatus::Pending | WakeStatus::Deferred)
+    }) {
+        w.status = WakeStatus::Dropped;
+        w.note = Some("task keeps crashing".to_string());
+    }
+    let why = format!(
+        "UH stopped unexpectedly {crashes} times in a row while running this task; automatic retries are off."
+    );
+    if let Some(t) = state.task_mut(task_id) {
+        if t.routine_id.is_some() {
+            t.status = TaskStatus::Cancelled;
+            t.resolution = Some(why);
+        } else {
+            t.status = TaskStatus::Blocked;
+            t.blocked_reason = Some(format!("{why} Use `uh company run wake` to try again."));
+        }
+        t.updated_at = utc_now_iso();
+        t.updated_ms = now_ms;
+    }
+}
+
 /// Operator cancellation of an active run: marks it cancelled, releases the
-/// claimed wake and task checkout, and optionally queues a retry wake.
+/// claimed wake and task checkout, and optionally queues a retry wake. The
+/// worker sees the cancel marker and stops; a retry waits until it has.
 pub fn cancel_run(
     store: &CompanyStore,
     run_id: &str,
@@ -497,6 +559,7 @@ pub fn cancel_run(
         let agent_id = st.runs[idx].agent_id.clone();
         let task_id = st.runs[idx].task_id.clone();
         let wake_id = st.runs[idx].wake_id.clone();
+        store.write_private(&store.cancel_marker(run_id), reason)?;
         {
             let run = &mut st.runs[idx];
             run.status = RunStatus::Cancelled;
@@ -555,7 +618,7 @@ pub fn cancel_run(
 pub fn tick_once(store: &CompanyStore, filter: Option<TickFilter>) -> Result<TickReport, String> {
     let now_ms = crate::company::ids::now_ms();
     let recovered_notes = store.with_state(|st| {
-        let notes = recover_interrupted_runs(st, now_ms);
+        let notes = recover_interrupted_runs(st, now_ms, |id| store.run_has_live_owner(id));
         promote_scheduled_tasks(st, now_ms);
         enqueue_due_timers(st, now_ms);
         crate::company::routine::enqueue_due_routines(st, now_ms)?;
@@ -596,12 +659,15 @@ pub fn tick_once(store: &CompanyStore, filter: Option<TickFilter>) -> Result<Tic
         if current.status != WakeStatus::Pending {
             continue;
         }
-        let Some(snapshot) = build_snapshot(&state, current, now_ms) else {
+        let Some(snapshot) = build_snapshot(store, &state, current, now_ms) else {
             continue;
         };
         match decide_admission(&snapshot) {
             AdmissionDecision::Admit => {
-                let (run_id, key) = claim_wake(store, &wake.id)?;
+                // `_owner` marks the run as live until this process is done with it.
+                let Some((run_id, key, _owner)) = claim_wake(store, &wake.id)? else {
+                    continue; // another scheduler got there first
+                };
                 let _ = store.write_private(&store.run_dir(&run_id).join("key"), &key);
                 report.started_runs.push(run_id.clone());
                 match execute_run(store, &run_id) {
@@ -672,17 +738,39 @@ pub fn tick_once(store: &CompanyStore, filter: Option<TickFilter>) -> Result<Tic
     Ok(report)
 }
 
-fn claim_wake(store: &CompanyStore, wake_id: &str) -> Result<(String, String), String> {
+/// Claim a pending wake and create its run. `None` when a concurrent scheduler
+/// claimed it, or started a run that makes this one inadmissible.
+fn claim_wake(
+    store: &CompanyStore,
+    wake_id: &str,
+) -> Result<Option<(String, String, FileLock)>, String> {
     let run_id = crate::company::ids::new_id("run");
     let key = crate::company::ids::token("uh_ak_");
     let key_hash = sha256_hex(key.as_bytes());
-    store.with_state(|st| {
+    let owner = store.own_run(&run_id)?;
+    let claimed = store.with_state(|st| {
+        // Admission ran on an unlocked snapshot: re-check what can have changed.
+        if let Some(w) = st.wakes.iter().find(|w| w.id == wake_id) {
+            let active = || {
+                st.runs
+                    .iter()
+                    .filter(|r| r.status.is_active() && r.agent_id == w.agent_id)
+            };
+            let task_busy = w.task_id.is_some()
+                && st
+                    .runs
+                    .iter()
+                    .any(|r| r.status.is_active() && r.task_id == w.task_id);
+            let at_limit = st
+                .agent(&w.agent_id)
+                .is_some_and(|a| active().count() >= a.heartbeat.max_concurrent_runs as usize);
+            if w.status != WakeStatus::Pending || task_busy || at_limit {
+                return Ok(false);
+            }
+        }
         let Some(wake) = st.wakes.iter_mut().find(|w| w.id == wake_id) else {
             return Err(format!("wake not found: {wake_id}"));
         };
-        if wake.status != WakeStatus::Pending {
-            return Err(format!("wake {wake_id} is not pending"));
-        }
         wake.status = WakeStatus::Claimed;
         wake.updated_at = utc_now_iso();
         let agent_id = wake.agent_id.clone();
@@ -710,9 +798,14 @@ fn claim_wake(store: &CompanyStore, wake_id: &str) -> Result<(String, String), S
             created_ms: crate::company::ids::now_ms(),
             ..Default::default()
         });
-        Ok(())
+        Ok(true)
     })?;
-    Ok((run_id, key))
+    if !claimed {
+        drop(owner);
+        let _ = std::fs::remove_dir_all(store.run_dir(&run_id));
+        return Ok(None);
+    }
+    Ok(Some((run_id, key, owner)))
 }
 
 /// Run a freshly created or manually triggered wake immediately (filtered tick).
@@ -932,6 +1025,7 @@ pub fn execute_run(store: &CompanyStore, run_id: &str) -> Result<Run, String> {
                 session.system_prompt = sys;
                 session.company = Some(binding);
                 session.company_tools_only = true;
+                session.stop_file = Some(store.cancel_marker(run_id));
                 session.quiet = true;
                 session.max_steps = max_steps;
                 let before_prompt = session.total_prompt_tokens;
@@ -1116,6 +1210,9 @@ fn finalize_run(
                     )
             })
             .count();
+        // Cancelled (or otherwise closed) while the worker was finishing: keep
+        // that decision and only record what the work cost.
+        let closed = !st.runs[idx].status.is_active();
         let outcome = if !res.ok {
             "failed".to_string()
         } else if task_status == Some(TaskStatus::Done) {
@@ -1177,15 +1274,17 @@ fn finalize_run(
 
         {
             let run = &mut st.runs[idx];
-            run.status = if res.ok {
-                RunStatus::Completed
-            } else {
-                RunStatus::Failed
-            };
-            run.outcome = Some(outcome.clone());
+            if !closed {
+                run.status = if res.ok {
+                    RunStatus::Completed
+                } else {
+                    RunStatus::Failed
+                };
+                run.outcome = Some(outcome.clone());
+                run.failure_code = res.failure_code.clone();
+                run.failure_message = res.failure_message.clone();
+            }
             run.summary = res.summary.clone();
-            run.failure_code = res.failure_code.clone();
-            run.failure_message = res.failure_message.clone();
             run.session_id = res.session_id.clone();
             run.provider = res.provider.clone().or(run.provider.clone());
             run.model = res.model.clone().or(run.model.clone());
@@ -1228,6 +1327,9 @@ fn finalize_run(
             });
         }
 
+        if closed {
+            return Ok(st.runs[idx].clone());
+        }
         if let Some(wid) = &wake_id {
             if let Some(w) = st.wakes.iter_mut().find(|w| w.id == *wid) {
                 if w.status == WakeStatus::Claimed {

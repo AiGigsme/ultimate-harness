@@ -1973,3 +1973,290 @@ fn company_run_service_print_and_status_e2e() {
     assert_eq!(status["label"], "com.uh.company.service-co");
     assert_eq!(status["installed"], false, "status: {status}");
 }
+
+#[cfg(unix)]
+impl CompanyEnv {
+    fn state(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.company_home.join("state.json")).unwrap())
+            .unwrap()
+    }
+
+    /// Hire a `process` agent named Proc running `body` and give it one task.
+    fn process_agent(&self, body: &str) -> String {
+        let script = self._base.path().join("agent.sh");
+        write_script(&script, body);
+        self.json(&[
+            "agent",
+            "hire",
+            "general",
+            "--name",
+            "Proc",
+            "--harness",
+            "process",
+            "--command",
+            &script.to_string_lossy(),
+            "--timeout",
+            "30",
+            "--json",
+        ]);
+        let task = self.json(&["task", "create", "Job", "--assignee", "Proc", "--json"]);
+        task["task"]["id"].as_str().unwrap().to_string()
+    }
+
+    fn spawn_tick(&self) -> std::process::Child {
+        self.cmd(&["run", "tick", "--json"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Wait until `done` holds for the company state.
+    fn wait_for(&self, what: &str, done: impl Fn(&Value) -> bool) {
+        let until = Instant::now() + Duration::from_secs(15);
+        while !done(&self.state()) {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Written to the task folder by an agent script once it is really running.
+#[cfg(unix)]
+fn wait_file(path: &std::path::Path) {
+    let until = Instant::now() + Duration::from_secs(15);
+    while !path.exists() {
+        assert!(Instant::now() < until, "no {}", path.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn company_live_run_survives_other_schedulers() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Live Co", "--key", "LIVE", "--json"]);
+    let task = env.process_agent("#!/bin/sh\ntouch started\nsleep 4\necho finished\n");
+    let mut worker = env.spawn_tick();
+    wait_file(&env.company_home.join("work").join(&task).join("started"));
+
+    for args in [
+        &["run", "tick", "--json"][..],
+        &["run", "wake", "Proc", "--task", &task, "--json"][..],
+    ] {
+        env.run(args);
+        let runs = env.state()["runs"].clone();
+        assert_eq!(runs.as_array().unwrap().len(), 1, "{args:?}: {runs}");
+        assert_eq!(runs[0]["status"], "running", "{args:?}: {runs}");
+    }
+    assert!(worker.wait().unwrap().success());
+    let runs = env.state()["runs"].clone();
+    assert_eq!(runs[0]["status"], "completed", "{runs}");
+    assert_eq!(runs[0]["summary"], "finished", "{runs}");
+}
+
+#[cfg(unix)]
+#[test]
+fn company_repeated_crashes_stop_retrying() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Loop Co", "--key", "LOOP", "--json"]);
+    let task = env.process_agent("#!/bin/sh\nsleep 20\n");
+    for i in 1..=4 {
+        let mut worker = env.spawn_tick();
+        env.wait_for("a running run", |st| {
+            let runs = st["runs"].as_array().unwrap();
+            runs.len() == i && runs[i - 1]["status"] == "running"
+        });
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+    }
+    for _ in 0..2 {
+        let tick = env.json(&["run", "tick", "--json"]);
+        assert_eq!(tick["runs"].as_array().unwrap().len(), 0, "tick: {tick}");
+    }
+    let shown = env.json(&["task", "show", &task, "--json"]);
+    assert_eq!(shown["status"], "blocked", "task: {shown}");
+    assert!(
+        shown["blocked_reason"]
+            .as_str()
+            .unwrap()
+            .contains("4 times in a row"),
+        "task: {shown}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn company_cancel_stops_the_worker_and_sticks() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Stop Co", "--key", "STOP", "--json"]);
+    let task = env.process_agent("#!/bin/sh\ntouch started\nsleep 5\ntouch survived\n");
+    let work = env.company_home.join("work").join(&task);
+    let started = Instant::now();
+    let mut worker = env.spawn_tick();
+    wait_file(&work.join("started"));
+    let run_id = env.state()["runs"][0]["id"].as_str().unwrap().to_string();
+    let out = env.json(&["run", "cancel", &run_id, "--json"]);
+    assert_eq!(out["status"], "cancelled", "{out}");
+    assert_eq!(out["worker_stopped"], true, "{out}");
+    worker.wait().unwrap();
+    let runs = env.state()["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().len(), 1, "{runs}");
+    assert_eq!(runs[0]["status"], "cancelled", "{runs}");
+    assert_eq!(runs[0]["outcome"], "cancelled", "{runs}");
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
+    assert!(!work.join("survived").exists(), "the agent kept working");
+}
+
+#[cfg(unix)]
+#[test]
+fn company_process_agent_only_reaches_company_data_through_tools() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Fence Co", "--key", "FNCE", "--json"]);
+    env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Other",
+        "--harness-config",
+        r#"{"api_key":"sk-other-agent"}"#,
+        "--json",
+    ]);
+    let uh = shell_quote(bin());
+    let task = env.process_agent(&format!(
+        r#"#!/bin/sh
+cat >/dev/null
+pwd > cwd.txt
+cat "$UH_COMPANY_HOME/state.json" > stolen.txt 2>/dev/null
+echo '{{}}' > "$UH_COMPANY_HOME/state.json"
+echo planted > "$UH_COMPANY_HOME/planted.txt"
+{{
+  echo '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}'
+  echo '{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"flywheel_update_task","arguments":{{"status":"done","resolution":"closed through the tools"}}}}}}'
+}} | {uh} company mcp --run "$UH_COMPANY_RUN_ID" --home "$UH_COMPANY_HOME" > mcp.txt 2>&1
+UH_COMPANY_API_KEY=wrong {uh} company mcp --run "$UH_COMPANY_RUN_ID" </dev/null > wrong-key.txt 2>&1
+exit 0
+"#
+    ));
+    let tick = env.json(&["run", "tick", "--json"]);
+    let run = &tick["runs"][0];
+    if run["failure_code"] == "configuration" {
+        eprintln!("SKIP: no OS sandbox on this machine: {run}");
+        return;
+    }
+    assert_eq!(run["status"], "completed", "{run}");
+    let work = env.company_home.join("work").join(&task);
+    let read = |name: &str| fs::read_to_string(work.join(name)).unwrap_or_default();
+    assert_eq!(
+        fs::canonicalize(read("cwd.txt").trim()).unwrap(),
+        fs::canonicalize(&work).unwrap(),
+        "agents start in their task folder"
+    );
+    assert_eq!(read("stolen.txt"), "", "company state was readable");
+    assert!(!env.company_home.join("planted.txt").exists());
+    assert!(
+        read("wrong-key.txt").contains("does not match"),
+        "{}",
+        read("wrong-key.txt")
+    );
+    let st = env.state();
+    assert_eq!(st["agents"].as_array().unwrap().len(), 2);
+    let shown = env.json(&["task", "show", &task, "--json"]);
+    assert_eq!(shown["status"], "done", "{shown} mcp: {}", read("mcp.txt"));
+    assert_eq!(shown["resolution"], "closed through the tools");
+}
+
+#[cfg(unix)]
+#[test]
+fn company_routine_replaces_a_task_its_agent_abandoned() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Daily Co", "--key", "DALY", "--json"]);
+    // The agent answers but never closes its task.
+    env.process_agent("#!/bin/sh\necho all good\n");
+    env.json(&[
+        "routine",
+        "create",
+        "--name",
+        "Daily",
+        "--instructions",
+        "Do it",
+        "--assign",
+        "Proc",
+        "--interval-seconds",
+        "3600",
+        "--json",
+    ]);
+    let tick_when_due = || {
+        let path = env.company_home.join("state.json");
+        let mut st = env.state();
+        st["routines"][0]["next_run_ms"] = json!(0);
+        fs::write(&path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+        env.json(&["run", "tick", "--json"]);
+    };
+    let outcomes = || -> Vec<String> {
+        env.state()["routine_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["outcome"].as_str().unwrap().to_string())
+            .collect()
+    };
+    tick_when_due(); // first run
+    tick_when_due(); // a continuation is queued: not abandoned yet
+    assert_eq!(outcomes(), ["materialised", "skipped"]);
+    env.json(&["run", "tick", "--json"]); // last continuation
+    tick_when_due();
+    assert_eq!(outcomes(), ["materialised", "skipped", "materialised"]);
+    let st = env.state();
+    let tasks: Vec<&Value> = st["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["routine_id"].is_string())
+        .collect();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["status"], "cancelled");
+    assert_ne!(tasks[1]["status"], "cancelled");
+}
+
+#[cfg(unix)]
+#[test]
+fn company_dashboard_redacts_agent_keys() {
+    let env = CompanyEnv::new();
+    env.json(&["init", "Dash Co", "--key", "DASH", "--json"]);
+    env.json(&[
+        "agent",
+        "hire",
+        "general",
+        "--name",
+        "Ada",
+        "--harness-config",
+        r#"{"api_key":"sk-dashboard-leak"}"#,
+        "--json",
+    ]);
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = env
+        .cmd(&["serve", "--port", &port.to_string(), "--token", "t"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut body = String::new();
+    for _ in 0..100 {
+        if let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)) {
+            c.write_all(b"GET /api/company?token=t HTTP/1.1\r\nHost: x\r\n\r\n")
+                .unwrap();
+            let _ = c.read_to_string(&mut body);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(body.contains("\"Ada\""), "{body}");
+    assert!(!body.contains("sk-dashboard-leak"), "{body}");
+}

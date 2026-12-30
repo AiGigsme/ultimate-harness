@@ -910,7 +910,18 @@ pub fn execute_tool_for_binding(
     let result: Result<Value, String> = if !allowed {
         Err(format!("missing claim(s): {}", spec.claims.join(", ")))
     } else {
-        store.with_state(|state| dispatch(state, binding, short, &args))
+        store.with_state(|state| {
+            // A cancelled or recovered run must not keep changing the company.
+            if let Some(run) = state.runs.iter().find(|r| r.id == binding.run_id) {
+                if !run.status.is_active() {
+                    return Err(format!(
+                        "this run is over ({}); stop working",
+                        run.status.as_str()
+                    ));
+                }
+            }
+            dispatch(state, binding, short, &args)
+        })
     };
     if spec.side_effect == "write" {
         let entry = json!({
@@ -3910,7 +3921,8 @@ fn redact_config_value(value: &mut Value) {
     }
 }
 
-fn redact_agent_value(agent: &Agent) -> Value {
+/// Agent as JSON with credentials in its harness config redacted.
+pub fn redact_agent_value(agent: &Agent) -> Value {
     let mut value = serde_json::to_value(agent).unwrap_or(Value::Null);
     if let Some(config) = value.get_mut("harness").and_then(|h| h.get_mut("config")) {
         redact_config_value(config);
@@ -5070,7 +5082,7 @@ mod tests {
                     id: "run_1".into(),
                     agent_id: "agt_1".into(),
                     task_id: Some("tsk_1".into()),
-                    status: crate::company::model::RunStatus::Completed,
+                    status: crate::company::model::RunStatus::Running,
                     ..Default::default()
                 };
                 let task = Task {
@@ -5103,6 +5115,34 @@ mod tests {
         let r = execute_tool_for_binding(binding, &format!("flywheel_{name}"), &args);
         assert!(!r.is_error, "tool error: {}", r.content);
         serde_json::from_str(&r.content).unwrap()
+    }
+
+    #[test]
+    fn tools_refuse_a_run_that_is_over() {
+        let (_dir, store, binding) = setup();
+        call(&binding, "add_comment", json!({"body": "working"}));
+        for status in [
+            crate::company::model::RunStatus::Cancelled,
+            crate::company::model::RunStatus::Failed,
+        ] {
+            store
+                .with_state(|st| {
+                    st.runs[0].status = status;
+                    Ok(())
+                })
+                .unwrap();
+            let r = execute_tool_for_binding(
+                &binding,
+                "flywheel_add_comment",
+                &json!({"body": "late"}),
+            );
+            assert!(
+                r.is_error && r.content.contains("run is over"),
+                "{}",
+                r.content
+            );
+        }
+        assert_eq!(store.load().unwrap().comments.len(), 1);
     }
 
     #[test]
@@ -5399,7 +5439,7 @@ mod tests {
         assert!(
             st.wakes.iter().any(|w| w.reason == "dependency_cleared"
                 && w.task_id.as_deref() == Some("tsk_1")
-                && w.status == WakeStatus::Pending),
+                && w.status == WakeStatus::Deferred),
             "wakes: {:?}",
             st.wakes
         );
@@ -5700,7 +5740,7 @@ mod tests {
                 w.reason == "children_completed"
                     && w.agent_id == "agt_1"
                     && w.task_id.as_deref() == Some("tsk_1")
-                    && w.status == WakeStatus::Pending
+                    && w.status == WakeStatus::Deferred
             }),
             "wakes: {:?}",
             st.wakes

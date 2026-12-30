@@ -121,9 +121,15 @@ Behavior implemented in M0:
   work without a price table. Company budgets (default monthly 2500 cents hard stop) check billed
   cents in admission; legacy unpriced events with tokens are also counted via fallback; no pre-run
   reservation yet.
-- Loop safety: each `run tick` first recovers stale `queued`/`running` runs as failed `interrupted`,
-  releases claimed wakes/checkouts and queues a `retry` wake for open tasks; `run cancel <runId>
-  [--reason R] [--retry]` cancels an active run manually. Non-configuration failures retry up to 3
+- Loop safety: the process executing a run holds `runs/<id>/owner.lock` for as long as it lives (the
+  kernel releases it on any exit). Each `run tick` recovers `queued`/`running` runs **whose owner is
+  gone** as failed `interrupted`, releases claimed wakes/checkouts and queues a `retry` wake for open
+  tasks; live runs are left alone, so `run tick`/`run wake` are safe next to `run loop`. After 4
+  crashes in a row on one task retries stop: the task is `blocked` with a reason (a routine task is
+  cancelled). `run cancel <runId> [--reason R] [--retry]` stops the worker: a program is killed
+  within a second, a `uh_local` agent stops after its current model call and an `http` request is
+  not interrupted. The run stays `cancelled`, its cost is still booked, and a retry waits until the
+  worker has stopped. Non-configuration failures retry up to 3
   times (4 attempts); after exhaustion a routine task is auto-cancelled so overlap policy does not
   wedge. `uh company run loop [--interval SECS] [--max-ticks N] [--json]` is the built-in scheduler
   loop (aliases `daemon`/`watch`); an unbounded loop logs transient tick errors and continues,
@@ -172,7 +178,10 @@ wake due promotion, inbox thread messages, and `needs_followup` outcomes for in-
   `list_routines`, `update_routine` (name/instructions/schedule/assignee/skills/docs/enabled),
   `delete_routine`. Scheduler tick materializes one task per due routine, logs
   `routine_runs` (`materialised`/`skipped`/`refused`), refuses paused/retired agents, and skips
-  while an earlier routine task is open (`skip` overlap).
+  while an earlier routine task is open (`skip` overlap). An open task that nothing will pick up
+  again (no run, wake, open subtask, blocker or inbox question, and no agent heartbeat) is closed as
+  `cancelled` when the routine is next due, so an agent that forgets to close its task cannot stop
+  the routine. Blocked and in-review tasks still hold it.
 - **Skills (2):** `write_skill` (files with `SKILL.md` frontmatter or body+description; creates or
   bumps version), `edit_skill` (unique `find` replace, whole replace, or append on `SKILL.md`).
 - **Measures & north star (3):** `declare_measure` (key/name/unit/better/description/source),
@@ -227,13 +236,16 @@ API key is validated by `uh company mcp` via its sha256 hash on the run.
 - **`process`:** runs `config.command` on PATH with `args` (array or whitespace-separated string) in
   the task workdir (optional relative `cwd`; absolute/`..` refused), prompt on stdin, per-agent
   `env`, timeout `timeoutSec`/`timeout_secs` (0 or unset = 24h). It runs inside the UH OS sandbox
-  (`ResolvedSandbox`) rooted at the company home so the task workdir, shared dir and the MCP
-  server's state/runs/audit writes work while the rest of HOME stays hidden. Defaults to
+  (`ResolvedSandbox`) rooted at the task workdir: it can write there and to the shared dir, while the
+  rest of the company home (state, budgets, other agents' keys) and HOME stay hidden. **Company
+  changes go through the company tools:** `uh company mcp --run "$UH_COMPANY_RUN_ID"` works inside the
+  sandbox by relaying to UH over the per-run socket in `UH_COMPANY_SOCKET` (run key and claims are
+  checked as usual); other `uh company` commands do not. Defaults to
   `sandbox: "auto"` (network denied unless `network: true`); optional `sandbox`/`sandboxMode`
   (`auto`, `none`, `bwrap`, `sandbox-exec`, `docker`), `network`/`sandboxNetwork`,
   `sandboxWritable` paths. `auto` resolving to `none` fails closed unless `sandbox: "none"` or
   `allowUnsandboxed: true` is explicitly set. The current `uh` binary and command parent dirs are
-  exposed read-only plus the shared dir writable. Non-zero exit returns `adapter_failed` with
+  exposed read-only (only the file itself when its folder contains hidden data). Non-zero exit returns `adapter_failed` with
   stderr's first line; success returns the last 2000 chars of stdout as summary.
 - **`http`:** POST/PUT JSON `{runId, companyId, agentId, taskId, prompt, systemPrompt, api: {url,
   key, runIdHeader: "x-uh-company-run-id"}}` to `config.url` with `Content-Type: application/json`

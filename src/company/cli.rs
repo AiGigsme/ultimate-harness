@@ -1607,9 +1607,22 @@ fn cmd_run(store: &CompanyStore, args: &[String]) -> i32 {
             let reason = p.val("--reason").unwrap_or("cancelled by operator");
             match cancel_run(store, id, reason, p.flag("--retry")) {
                 Ok(run) => {
+                    // Programs stop within a second; a model call has to return first.
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while store.run_has_live_owner(id) && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    let stopped = !store.run_has_live_owner(id);
                     if p.flag("--json") {
-                        print_json(&json!(run))
+                        let mut v = json!(run);
+                        v["worker_stopped"] = json!(stopped);
+                        print_json(&v)
                     } else {
+                        if !stopped {
+                            println!(
+                                "  the worker is still finishing its current model call or web request and will stop after it"
+                            );
+                        }
                         ui::ok(&format!(
                             "Cancelled run {} (agent {}, task {}){}",
                             run.id,
@@ -2390,7 +2403,11 @@ fn cmd_serve(store: &CompanyStore, args: &[String]) -> i32 {
             match store.summary() {
                 Ok(mut v) => {
                     if let Ok(st) = store.load() {
-                        v["agents"] = serde_json::to_value(&st.agents).unwrap_or(Value::Null);
+                        v["agents"] = st
+                            .agents
+                            .iter()
+                            .map(crate::company::tools::redact_agent_value)
+                            .collect();
                         v["tasks"] = serde_json::to_value(&st.tasks).unwrap_or(Value::Null);
                         v["runs"] = serde_json::to_value(&st.runs).unwrap_or(Value::Null);
                         v["inbox"] = serde_json::to_value(&st.inbox).unwrap_or(Value::Null);
