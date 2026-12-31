@@ -6657,6 +6657,11 @@ fn attr5_dashboard_attractor_api_endpoints_token_and_404s() {
         "Proposed edges",
         "mindCandidateRows",
         "attractorEdgeRows",
+        "attractorEdgeStats",
+        "Unscored research links",
+        "rejectEdgeGroup",
+        "edgeKindDesc",
+        "Reject unscored research links",
     ] {
         assert!(html.contains(needle), "HTML missing {needle}");
     }
@@ -6688,6 +6693,11 @@ fn attr5_dashboard_attractor_api_endpoints_token_and_404s() {
     assert_eq!(status, 200, "{body}");
     let props: Value = serde_json::from_str(&body).unwrap();
     assert!(props["count"].as_u64().unwrap() >= 2, "{props}");
+    let first = &props["proposals"][0];
+    assert!(first["from_kind"].as_str().is_some(), "{first}");
+    assert!(first["to_kind"].as_str().is_some(), "{first}");
+    assert!(first["created"].as_str().is_some(), "{first}");
+    assert!(first["confidence"].as_f64().is_some(), "{first}");
     let (status, _) = http_request(
         port,
         "POST",

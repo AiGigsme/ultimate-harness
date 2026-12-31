@@ -19,6 +19,22 @@
 - **Tests and dependencies:** 7 new tests (482 total); `libc` 0.2.192; README, SECURITY, CONTRIBUTING
   and company docs brought up to date.
 
+### Mind proposed-edge review cleanup (dashboard)
+
+- **Control Room → Memory & Skills → Proposed edges:** separates **scored Attractor
+  proposals** (basis + score + confidence + created date, with plain-language
+  relationship meaning) from **unscored research links** (the bulk Candidate→Gap/Theme
+  links from self-improve research), which are hidden in a collapsed section grouped by
+  target gap/theme.
+- Explains that edges are **Mind graph links, not commands/approvals/builds/trades**;
+  Confirm = meaningful link, Reject = noise/duplicate and stops that pair from being
+  re-proposed.
+- Adds **Reject unscored research links** and per-group **Reject group** cleanup
+  buttons (existing per-edge Confirm/Reject remain); removes the risky “Confirm all”
+  button. API `/api/mind/proposals` now includes `from_kind`, `to_kind`, `created` and
+  `last_reinforced`.
+
+
 ### Company loop safety fixes (review follow-up)
 
 - **Crash recovery + cancel:** `tick_once` now calls `recover_interrupted_runs`: stale `queued`/

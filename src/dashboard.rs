@@ -2338,10 +2338,14 @@ fn api(
                                 "to": e.to,
                                 "from_title": m.get(&e.from).map(|n| n.title.clone()),
                                 "to_title": m.get(&e.to).map(|n| n.title.clone()),
+                                "from_kind": m.get(&e.from).map(|n| n.kind.label()),
+                                "to_kind": m.get(&e.to).map(|n| n.kind.label()),
                                 "kind": e.kind.label(),
                                 "confidence": e.confidence,
                                 "basis": e.meta.get("basis"),
                                 "score": e.meta.get("score"),
+                                "created": e.created,
+                                "last_reinforced": e.last_reinforced,
                             })
                         })
                         .collect();
@@ -3531,8 +3535,12 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="sp"></div>
 <table><thead><tr><th>name</th><th>status</th><th>pull (demand/novelty vs overlap/risk)</th><th>eligible</th><th>top gap</th><th>source</th><th></th></tr></thead><tbody id="mindCandidateRows"></tbody></table>
 <div class="sp"></div>
-<div class="row"><b>Proposed edges</b><button class="btn" onclick="bulkEdges('confirm')">Confirm all</button><button class="btn" onclick="bulkEdges('reject')">Reject all</button></div>
-<table><thead><tr><th>from</th><th>kind</th><th>to</th><th>basis</th><th>score</th><th></th></tr></thead><tbody id="attractorEdgeRows"></tbody></table>
+<div class="row" style="align-items:center"><b>Proposed edges</b><span class="tip" tabindex="0"><span class="info" role="note" aria-label="Info">i</span><span class="tipbox">These are proposed links in UH's Mind knowledge graph — not commands, approvals, builds or trades. Scored links come from the Attractor (basis + score). Unscored research links are bulk Candidate→Gap/Theme links created by self-improve research. Confirm accepts a link as meaningful (full weight in pull scoring); Reject marks it noise/duplicate and stops that pair from being proposed again.</span></span><span id="attractorEdgeStats" class="muted"></span></div>
+<p class="muted" style="margin:4px 0 8px;line-height:1.5">These are <b>Mind graph links</b>, not actions. <b>Confirm</b> = “this relationship is meaningful”; <b>Reject</b> = “noise/duplicate, stop proposing this pair”. <b>Scored</b> links come from the Attractor (basis + score). <b>Unscored research links</b> are bulk Candidate→Gap/Theme links from self-improve research and are hidden in the collapsed section below so they don't drown out real proposals.</p>
+<div class="row"><button class="btn" onclick="bulkEdges('reject-unscored')">Reject unscored research links (<span id="unscoredEdgeCount">0</span>)</button><button class="btn" onclick="bulkEdges('reject')">Reject all proposed edges</button><span class="muted">Graph cleanup only — nothing runs, builds, installs or trades.</span></div>
+<div class="sp"></div>
+<table><thead><tr><th>from</th><th>kind / meaning</th><th>to</th><th>basis</th><th>score</th><th>conf.</th><th>created</th><th></th></tr></thead><tbody id="attractorEdgeRows"></tbody></table>
+<details id="unscoredEdgesWrap" style="margin-top:10px"><summary><b>Unscored research links (<span id="unscoredEdgesCount">0</span>)</b> <span class="muted">— grouped by target gap/theme; click to review, or reject the whole group</span></summary><div id="unscoredEdgeGroups" style="margin-top:6px"></div></details>
 <div class="sp"></div><h3>Lifecycle</h3>
 <div id="lifecycleFunnel" class="muted">No adopted tools yet.</div>
 <div class="sp"></div>
@@ -3783,10 +3791,50 @@ async function loadTasks(){try{const t=await api('/api/tasks');el('taskRows').in
 async function taskAction(action,id,status){try{await api('/api/tasks',{method:'POST',body:{action,id,status}});toast(action+' '+id);loadTasks();loadOverview()}catch(e){toast(e.message)}}
 async function loadMemory(){try{const m=await api('/api/memory');el('factRows').innerHTML=(m.facts||[]).map(f=>`<tr><td>${esc(f.id)}</td><td>${esc(f.text)}</td><td>${esc((f.tags||[]).join(', '))}</td><td><button class="btn" onclick="forgetFact('${esc(f.id)}')">forget</button></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No facts yet.</td></tr>';const s=await api('/api/skills');el('skillList').innerHTML=s.skills.map(x=>`<div class="kv"><span><b>${esc(x.name)}</b> <span class="muted">[${esc(x.source)}]</span></span><span class="muted">${esc(x.description)}</span></div>`).join('')}catch(e){toast('Memory: '+e.message)}loadMind()}
 async function loadMind(){loadMindSwitches();try{const s=await api('/api/mind/stats');const g=await api('/api/mind/gaps?limit=10');const gaps=(g.gaps||[]);const c=await api('/api/mind/candidates?limit=20');const cs=(c.candidates||[]);el('mindStats').textContent=`${s.nodes} node(s) · ${s.edges} edge(s) · ${(s.by_kind&&s.by_kind.gap)||0} gap(s) · enabled=${s.enabled} · inject=${s.inject} · gap_capture=${s.gap_capture} · last sync=${s.last_capability_sync||'(never)'}`;el('mindGapRows').innerHTML=gaps.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.key||'-')}</td><td>${Number(x.demand||0).toFixed(2)} (eff ${Number(x.effective_demand||0).toFixed(2)})</td><td>${x.occurrences}</td><td>${esc(x.project||'(none)')}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No gaps recorded for this workspace.</td></tr>';el('mindCandidateRows').innerHTML=cs.map(x=>{const m=x.meta||{};const bd=m.pull_breakdown||{};const st=(x.status||'active');const pull=Number(x.pull||0);const dem=Number(bd.demand||0),nov=Number(bd.novelty||0),ov=Number(bd.overlap||0),risk=Number(bd.risk||0);const maxv=Math.max(1,dem+nov,ov+risk);const bar=`<span title="demand ${dem.toFixed(2)} novelty ${nov.toFixed(2)} overlap ${ov.toFixed(2)} risk ${risk.toFixed(2)}" style="display:inline-flex;width:100px;height:8px;border:1px solid var(--line);border-radius:3px;overflow:hidden;vertical-align:middle"><span style="background:var(--ok);width:${Math.min(100,dem/maxv*100)}%"></span><span style="background:var(--acc);width:${Math.min(100,nov/maxv*100)}%"></span><span style="background:var(--warn);width:${Math.min(100,ov/maxv*100)}%"></span><span style="background:var(--bad);width:${Math.min(100,risk/maxv*100)}%"></span></span>`;const elig=m.build_eligible?'✓':'✗';const reasons=(bd.reasons||[]).join('; ');const gl=(x.linked_gaps||[]).map(g=>g.title).join(', ')||'-';const url=x.url||'';const action=st==='proposed'?`<button class="btn pri" onclick="promoteCandidate('${escAttr(x.id)}','${escAttr(x.title||'')}',false)">Promote</button>`:(st==='active'&&m.build_eligible?`<button class="btn" onclick="if(confirm('Force promote Active eligible candidate?'))promoteCandidate('${escAttr(x.id)}','${escAttr(x.title||'')}',true)">Force promote</button>`:'');return `<tr><td>${esc(x.title||'')}</td><td><span class="badge ${st==='proposed'?'ok':''}">${esc(st)}</span></td><td>${pull.toFixed(2)} ${bar}</td><td title="${escAttr(reasons)}">${elig}${m.build_eligible?'':' ⓘ'}</td><td>${esc(gl)}</td><td><a href="${escAttr(url)}" target="_blank" rel="noopener">${esc(m.source||url)}</a></td><td>${action}</td></tr>`}).join('')||'<tr><td colspan="7" class="muted">No candidates yet.</td></tr>';await loadAttractorEdges();await loadLifecycle()}catch(e){el('mindStats').textContent='Mind unavailable: '+e.message;el('mindGapRows').innerHTML='';el('mindCandidateRows').innerHTML='';el('attractorEdgeRows').innerHTML='';el('lifecycleRows').innerHTML=''}}
-async function loadAttractorEdges(){try{const r=await api('/api/mind/proposals');el('attractorEdgeRows').innerHTML=(r.proposals||[]).map(p=>`<tr><td>${esc(p.from_title||p.from)}</td><td><span class="badge warn">${esc(p.kind)}</span></td><td>${esc(p.to_title||p.to)}</td><td>${esc(p.basis||'-')}</td><td>${Number(p.score||0).toFixed(2)}</td><td><div class="row"><button class="btn pri" onclick="edgeAction('${escAttr(p.id)}','confirm')">Confirm</button><button class="btn" onclick="edgeAction('${escAttr(p.id)}','reject')">Reject</button></div></td></tr>`).join('')||'<tr><td colspan="6" class="muted">No proposed edges.</td></tr>'}catch(e){el('attractorEdgeRows').innerHTML='<tr><td colspan="6" class="muted">Proposals unavailable: '+esc(e.message)+'</td></tr>'}}
-async function loadLifecycle(){try{const d=await api('/api/lifecycle');const f=d.funnel||{};el('lifecycleFunnel').textContent=`Funnel: ${f.candidates||0} candidates → ${f.proposed||0} proposed → ${f.built||0} built → ${f.probation||0} probation → ${f.adopted||0} adopted / ${f.retired||0} retired · retired snapshots: ${d.retired_snapshots||0}`;el('lifecycleRows').innerHTML=(d.tools||[]).map(t=>{const ev=t.evidence||{};const pv=t.preview||{};const dec=pv.decision||'wait';const reasons=(pv.reasons||[]).join('; ');const canAdopt=(t.status==='probation');const canRetire=(t.status==='probation'||t.status==='adopted');const click=pv.needs_click?' <span class="badge warn">needs click</span>':'';return `<tr><td><b>${esc(t.slug)}</b></td><td><span class="badge ${t.status==='adopted'?'ok':t.status==='retired'?'bad':''}">${esc(t.status)}</span></td><td>${ev.ok||0}/${ev.calls||0}</td><td>${ev.sessions_called||0} / ${ev.sessions_available||0}</td><td>${ev.recurrences||0}</td><td title="${escAttr(reasons)}">${esc(dec)}${click}</td><td><div class="row">${canAdopt?`<button class="btn pri" onclick="lifecycleAdopt('${escAttr(t.slug)}')">Adopt</button>`:''}${canRetire?`<button class="btn" onclick="lifecycleRetire('${escAttr(t.slug)}')">Retire</button>`:''}<button class="btn" onclick="lifecycleDecide('${escAttr(t.slug)}',true)">Decide</button></div></td></tr>`}).join('')||'<tr><td colspan="7" class="muted">No adopted tools registered yet.</td></tr>'}catch(e){if(el('lifecycleFunnel'))el('lifecycleFunnel').textContent='Lifecycle unavailable: '+e.message}}
-async function lifecycleDecideAll(apply){try{const r=await api('/api/lifecycle/decide',{method:'POST',body:{apply:!!apply}});el('lifecycleStatus').textContent=(apply?'Applied auto decisions: ':'Previewed ')+(r.reports||[]).length+' tool(s)';toast('Lifecycle '+(apply?'decisions applied':'preview complete'));loadLifecycle();loadOverview()}catch(e){toast(e.message)}}
-async function lifecycleDecide(slug,apply){try{const r=await api('/api/lifecycle/decide',{method:'POST',body:{slug,apply:!!apply}});const rep=(r.reports||[])[0]||{};el('lifecycleStatus').textContent=slug+': '+((rep.reasons||[]).join('; ')||rep.decision||'done');toast('Lifecycle '+slug+' '+((rep.decision)||''));loadLifecycle()}catch(e){toast(e.message)}}
+function edgeKindDesc(k){return k==='addresses'?'tool/repo may fill this gap':(k==='belongs_to'?'belongs to this theme/sheet':(k==='similar_to'?'similar / likely duplicate':'related node'));}
+function edgeDate(s){return s?String(s).slice(0,10):'-';}
+async function loadAttractorEdges(){try{
+ const r=await api('/api/mind/proposals');
+ const ps=r.proposals||[]; window.__attractorProposals=ps;
+ const isScored=p=>p.score!=null||p.basis!=null;
+ const scored=ps.filter(isScored), unscored=ps.filter(p=>!isScored(p));
+ const st=el('attractorEdgeStats'); if(st) st.textContent=`${ps.length} pending · ${scored.length} scored · ${unscored.length} unscored research link(s)`;
+ const uc=el('unscoredEdgeCount'); if(uc) uc.textContent=unscored.length;
+ const uc2=el('unscoredEdgesCount'); if(uc2) uc2.textContent=unscored.length;
+ el('attractorEdgeRows').innerHTML=scored.map(p=>`<tr>
+  <td>${esc(p.from_title||p.from)}<div class="muted" style="font-size:10px">${esc(p.from_kind||'node')}</div></td>
+  <td><span class="badge warn" title="${escAttr(edgeKindDesc(p.kind))}">${esc(p.kind)}</span><div class="muted" style="font-size:10px">${esc(edgeKindDesc(p.kind))}</div></td>
+  <td>${esc(p.to_title||p.to)}<div class="muted" style="font-size:10px">${esc(p.to_kind||'node')}</div></td>
+  <td>${esc(p.basis||'-')}</td>
+  <td>${p.score!=null?Number(p.score).toFixed(2):'-'}</td>
+  <td>${p.confidence!=null?Number(p.confidence).toFixed(2):'-'}</td>
+  <td class="muted">${esc(edgeDate(p.created))}</td>
+  <td><div class="row"><button class="btn pri" onclick="edgeAction('${escAttr(p.id)}','confirm')">Confirm</button><button class="btn" onclick="edgeAction('${escAttr(p.id)}','reject')">Reject</button></div></td></tr>`).join('')||'<tr><td colspan="8" class="muted">No scored Attractor proposals. Unscored research links are listed below.</td></tr>';
+ const groups={};
+ unscored.forEach(p=>{const k=p.to_title||p.to||'(unknown target)'; if(!groups[k]) groups[k]={title:k,to_kind:p.to_kind||'node',items:[]}; groups[k].items.push(p);});
+ const keys=Object.keys(groups).sort((a,b)=>a.localeCompare(b));
+ const gb=el('unscoredEdgeGroups');
+ if(gb){
+  gb.innerHTML=keys.length?keys.map(k=>{
+   const g=groups[k];
+   const rows=g.items.map(p=>`<tr>
+    <td>${esc(p.from_title||p.from)} <span class="muted" style="font-size:10px">${esc(p.from_kind||'')}</span></td>
+    <td><span class="badge">${esc(edgeKindDesc(p.kind))}</span> <span class="muted">${esc(p.kind)}</span></td>
+    <td>${p.confidence!=null?Number(p.confidence).toFixed(2):'-'}</td>
+    <td class="muted">${esc(edgeDate(p.created))}</td>
+    <td><div class="row"><button class="btn pri" onclick="edgeAction('${escAttr(p.id)}','confirm')">Confirm</button><button class="btn" onclick="edgeAction('${escAttr(p.id)}','reject')">Reject</button></div></td></tr>`).join('');
+   return `<details class="edge-group" style="margin:6px 0;border:1px solid var(--line);border-radius:8px;padding:6px 8px"><summary><b>${esc(g.title)}</b> <span class="badge">${g.items.length}</span> <span class="muted">${esc(g.to_kind)} · ${g.items.length} tool link(s)</span> <button class="btn" style="padding:2px 7px;font-size:11px" data-group="${escAttr(k)}" onclick="event.preventDefault();event.stopPropagation();rejectEdgeGroup(this.getAttribute('data-group'))">Reject group</button></summary><div style="overflow-x:auto"><table><thead><tr><th>tool / candidate</th><th>relationship</th><th>confidence</th><th>created</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  }).join(''):'<div class="muted">No unscored research links.</div>';
+ }
+}catch(e){el('attractorEdgeRows').innerHTML='<tr><td colspan="8" class="muted">Proposals unavailable: '+esc(e.message)+'</td></tr>';const gb=el('unscoredEdgeGroups');if(gb)gb.innerHTML='';}}
+async function rejectEdgeGroup(target){
+ let r;try{r=await api('/api/mind/proposals')}catch(e){toast(e.message);return}
+ const ps=(r.proposals||[]).filter(p=>(p.score==null&&p.basis==null)&&((p.to_title||p.to||'(unknown target)')===target));
+ if(!ps.length){toast('No unscored links for this group');return}
+ if(!confirm('Reject '+ps.length+' unscored research link(s) to "'+target+'"?\n\nThis marks them rejected/decayed and stops those pairs from being proposed again. It does not change code, builds, tools or trades.'))return;
+ let ok=0,bad=0;for(const p of ps){try{await api('/api/mind/edges/'+encodeURIComponent(p.id)+'/reject',{method:'POST',body:{}});ok++}catch(_){bad++}}
+ toast('Rejected '+ok+' unscored link(s)'+(bad?' ('+bad+' failed)':''));loadMind();
+}
 async function lifecycleAdopt(slug){if(!confirm('Adopt `'+slug+'`? This creates a capability and archives its addressed gaps.'))return;try{const r=await api('/api/lifecycle/adopt',{method:'POST',body:{slug}});toast('Adopted '+slug);loadLifecycle();loadMind();loadOverview()}catch(e){toast(e.message)}}
 async function lifecycleRetire(slug){const reason=prompt('Retire `'+slug+'` — reason:');if(!reason||!reason.trim())return;try{await api('/api/lifecycle/retire',{method:'POST',body:{slug,reason:reason.trim()}});toast('Retired '+slug);loadLifecycle();loadMind();loadOverview()}catch(e){toast(e.message)}}
 let teamCfg=null;
@@ -3800,7 +3848,26 @@ async function loadMindSwitches(){try{const c=await api('/api/config');const m=(
 async function saveMindSwitch(){const body={mind:{enabled:el('mswEnabled').checked,inject:el('mswInject').checked,gap_capture:el('mswGaps').checked,scout:{enabled:el('mswScout').checked},attractor:{enabled:el('mswAttractor').checked}}};try{await api('/api/config',{method:'POST',body});toast('Mind settings saved');el('scoutLiveBtn').disabled=!el('mswScout').checked;loadMind()}catch(e){toast(e.message);loadMindSwitches()}}
 function scoutSummary(r){const parts=[(r.dry_run?'Dry run: ':'Scout done: ')+(r.targets_researched||0)+' gap(s) researched'+(r.explore_researched?' + '+r.explore_researched+' explore':''),(r.candidates_added||0)+' new candidate(s)'+(r.candidates_updated?', '+r.candidates_updated+' updated':''),(r.build_eligible||0)+' build-eligible'];if(r.targets_skipped_cooldown)parts.push(r.targets_skipped_cooldown+' on cooldown');if(r.budget_ended)parts.push('stopped: '+String(r.budget_ended).replace(/_/g,' '));if(!r.targets_researched&&!r.explore_researched)parts.push('no real gaps to research yet');return parts.join(' · ')}
 async function runScoutLive(){try{el('scoutRunStatus').textContent='starting scout…';await api('/api/scout/run',{method:'POST',body:{}});const t=setInterval(async()=>{try{const s=await api('/api/scout/status');if(s.status==='running'){el('scoutRunStatus').textContent='Scout running…';return}clearInterval(t);if(s.status==='error'){el('scoutRunStatus').textContent='Scout failed: '+(s.error||'unknown')}else{el('scoutRunStatus').textContent=scoutSummary(s.report||{});loadMind()}}catch(_){clearInterval(t)}},1500)}catch(e){el('scoutRunStatus').textContent='Scout failed: '+e.message}}
-async function bulkEdges(action){let r;try{r=await api('/api/mind/proposals')}catch(e){toast(e.message);return}const ps=r.proposals||[];if(!ps.length){toast('No proposed edges');return}if(!confirm((action==='confirm'?'Confirm':'Reject')+' all '+ps.length+' proposed edges?'))return;let ok=0,bad=0;for(const p of ps){try{await api('/api/mind/edges/'+encodeURIComponent(p.id)+'/'+action,{method:'POST',body:{}});ok++}catch(_){bad++}}toast((action==='confirm'?'Confirmed ':'Rejected ')+ok+(bad?' ('+bad+' failed)':''));loadMind()}
+async function bulkEdges(action){
+ let r;try{r=await api('/api/mind/proposals')}catch(e){toast(e.message);return}
+ const ps=r.proposals||[];if(!ps.length){toast('No proposed edges');return}
+ const isScored=p=>p.score!=null||p.basis!=null;
+ let targets=ps; let msg='';
+ if(action==='reject-unscored'){
+  targets=ps.filter(p=>!isScored(p));
+  if(!targets.length){toast('No unscored research links');return}
+  msg='Reject '+targets.length+' unscored research link(s)?\n\nThis marks them rejected/decayed and stops the same Candidate→Gap/Theme pairs from being proposed again. It does not change code, builds, tools or trades.';
+ } else if(action==='reject'){
+  msg='Reject ALL '+targets.length+' proposed edges?\n\nThis includes scored Attractor proposals. It only updates the Mind graph and stops these pairs from being re-proposed — nothing runs, builds, installs or trades.';
+ } else if(action==='confirm'){
+  msg='Confirm ALL '+targets.length+' proposed edges?\n\nOnly do this if you have reviewed them: it marks every link as user-confirmed in the Mind graph.';
+ } else {toast('Unknown edge action');return}
+ if(!confirm(msg))return;
+ const ep=action==='reject-unscored'?'reject':action;
+ let ok=0,bad=0;for(const p of targets){try{await api('/api/mind/edges/'+encodeURIComponent(p.id)+'/'+ep,{method:'POST',body:{}});ok++}catch(_){bad++}}
+ const done=action==='confirm'?'Confirmed ':action==='reject-unscored'?'Rejected unscored link(s): ':'Rejected ';
+ toast(done+ok+(bad?' ('+bad+' failed)':''));loadMind();
+}
 async function edgeAction(id,action){try{await api('/api/mind/edges/'+encodeURIComponent(id)+'/'+action,{method:'POST',body:{}});toast('Edge '+action+' '+id);loadMind()}catch(e){toast(e.message)}}
 async function promoteCandidate(id,name,force){try{const r=await api('/api/mind/promote',{method:'POST',body:{candidate_id:id,force:!!force}});toast('Promoted to plan '+((r.plan||{}).id||''));if(el('constructPromoteBanner')){el('constructPromoteBanner').style.display='inline-block';el('constructPromoteBanner').textContent='Plan from candidate '+(r.candidate_name||name||id)+'. Review the tasks, then Start Construction.'}await loadMind();openTab('constructor');await loadOrchestrator()}catch(e){toast('Promote failed: '+e.message)}}
 let attractorPoll=null;

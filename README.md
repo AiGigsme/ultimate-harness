@@ -910,7 +910,10 @@ uh mind promote <candidate-id> [--dest PATH] [--force] [--json]
   proposes Candidate→Gap edges capped at 0.6, never raises eligibility. Edge lifecycle: Proposed/
   Candidate → Confirmed (user or independent scout observation) or Decayed (decay_days or reject);
   Proposed Candidate → Active demotion when pull < threshold×demote_ratio and no promotion recorded.
-  Proposed edges are shown for user Confirm/Reject; Promote stores plan origin/require_tests with
+  Proposed edges are shown for user Confirm/Reject (scored Attractor proposals first with
+  basis/score/confidence/created date; unscored research links collapsed and grouped by target
+  gap/theme, with “Reject unscored research links” and per-group reject cleanup — they are
+  knowledge-graph links only, never commands/builds/trades); Promote stores plan origin/require_tests with
   a neutralized goal template and does not start Construction. v0.17.0 adds the Lifecycle loop
   below (probation, evidence, Adopt/Retire/Extend, frozen snapshots, sandboxed launches).
 ## Lifecycle (v0.17.0)
