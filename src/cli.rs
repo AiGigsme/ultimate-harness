@@ -7433,7 +7433,7 @@ fn cmd_keys(args: &[String]) -> i32 {
                     println!("  {provider_id:12} {env_key:20} {mark}");
                 }
                 ui::info(
-                    "Add a key: `uh keys set grok` (or in the dashboard Controls tab). Aliases: grok, claude, chatgpt, gemini.",
+                    "Add a key: `uh keys set grok` (or in the dashboard Model Control tab). Aliases: grok, claude, chatgpt, gemini.",
                 );
             }
             0
@@ -7518,7 +7518,7 @@ fn cmd_keys(args: &[String]) -> i32 {
                 }
                 if canon == env_key {
                     ui::info(&format!(
-                        "Use it from a roster role: set its API key env to {env_key} (Controls → Model roster)."
+                        "Use it from a roster role: set its API key env to {env_key} (Model Control → Model roster)."
                     ));
                 } else {
                     ui::info(&format!(
