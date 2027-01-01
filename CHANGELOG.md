@@ -19,6 +19,16 @@
 - **Tests and dependencies:** 7 new tests (482 total); `libc` 0.2.192; README, SECURITY, CONTRIBUTING
   and company docs brought up to date.
 
+### Self-improve action card UX
+
+- **UH's pick today** now shows explicit state: **not built yet**, **plan ready**, **building now**, or **✓ built / already added**.
+- Once a proposal's build is complete (or UH already has it), the top pick card **auto-collapses** into a one-line
+  `<details>` summary; expand to see why/evidence. The proposed-improvements list shows the same built state and
+  disables duplicate Build buttons.
+- While a build is in process (plan created or Constructor running), the top card stays open and the **next step
+  pulses**: `Next step: Open Constructor → Start Construction` when the plan is ready, or
+  `Open Constructor — build running` with step progress while it runs.
+
 ### Skill Tree tab + scheduled tick
 
 - **Dashboard tab:** `Skill Tree` after Builds opens the generated carousel-disk encyclopedia from
