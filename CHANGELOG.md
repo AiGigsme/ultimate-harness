@@ -27,8 +27,10 @@
   (`POST /api/skilltree/tick` → `skilltree tick` + `skilltree render`) and **Render UI**
   (`POST /api/skilltree/render`) buttons.
 - **Schedule:** `rust-skilltree` is registered in `~/.ultimate-harness/builds.json` with the run
-  command `./target/release/skilltree tick && ./target/release/skilltree render`; the Builds
-  scheduler writes/loads `launchd/com.uh.build.rust-skilltree.plist` and runs it **daily at 3:00 AM**.
+  command `./target/release/skilltree tick --builder uh && ./target/release/skilltree render`; each
+  tick scaffolds one standalone crate and hands it to a UH agent (poteto-mode) to implement, test,
+  and verify for real, then re-renders the encyclopedia. The Builds scheduler writes/loads
+  `launchd/com.uh.build.rust-skilltree.plist` and runs it **daily at 3:00 AM**.
 - **First crate:** running the tab's tick scaffolded `crates/ag-401-ai-agency-freelancing`
   (`scaffolded`, `cargo test` passes); 75 skills remain planned in `registry.json`.
 
