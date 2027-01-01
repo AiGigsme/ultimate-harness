@@ -496,6 +496,7 @@ impl ResolvedSandbox {
                 let mut extra_env = envs.to_vec();
                 extra_env.push(("HOME".into(), scratch_s.clone()));
                 extra_env.push(("TMPDIR".into(), scratch_tmp_s.clone()));
+                extra_env.push(("UH_UNDER_OS_SANDBOX".into(), "1".into()));
                 Ok((
                     "/usr/bin/sandbox-exec".into(),
                     vec![
@@ -581,6 +582,9 @@ impl ResolvedSandbox {
                     "--setenv".into(),
                     "HARNESS_WORKSPACE".into(),
                     root_s,
+                    "--setenv".into(),
+                    "UH_UNDER_OS_SANDBOX".into(),
+                    "1".into(),
                 ]);
                 for (k, v) in envs {
                     args.extend(["--setenv".into(), k.clone(), v.clone()]);

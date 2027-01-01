@@ -17,6 +17,14 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_uh")
 }
 
+fn skip_if_nested_sandbox(test: &str) -> bool {
+    if std::env::var("UH_UNDER_OS_SANDBOX").ok().as_deref() == Some("1") {
+        eprintln!("SKIP {test}: nested OS sandbox is unavailable inside a UH sandbox");
+        return true;
+    }
+    false
+}
+
 struct CompanyEnv {
     _base: TempDir,
     home: PathBuf,
@@ -840,6 +848,7 @@ fn company_routine_create_and_due_fire_e2e() {
 #[cfg(unix)]
 #[test]
 fn company_process_harness_e2e() {
+    if skip_if_nested_sandbox("company_process_harness_e2e") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Process Co", "--key", "PRC", "--json"]);
 
@@ -949,6 +958,7 @@ echo "process harness finished"
 
 #[test]
 fn company_external_harness_gate_failure_and_http_e2e() {
+    if skip_if_nested_sandbox("company_external_harness_gate_failure_and_http_e2e") { return; }
     // Vendor CLI harnesses require explicit unsandboxed opt-in.
     let vendor_env = CompanyEnv::new();
     vendor_env.json(&["init", "Vendor Co", "--key", "VNDR", "--json"]);
@@ -1359,6 +1369,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input
 
 #[test]
 fn company_crash_recovery_and_cancel_e2e() {
+    if skip_if_nested_sandbox("company_crash_recovery_and_cancel_e2e") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Crash Co", "--key", "CRSH", "--json"]);
     let script = env._base.path().join("ok-harness.sh");
@@ -1539,6 +1550,7 @@ fn company_crash_recovery_and_cancel_e2e() {
 #[cfg(unix)]
 #[test]
 fn company_failed_run_retries_and_routine_recovers_e2e() {
+    if skip_if_nested_sandbox("company_failed_run_retries_and_routine_recovers_e2e") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Retry Co", "--key", "RTRY", "--json"]);
     let marker = env.company_home.join("shared").join("failed-once.marker");
@@ -1753,6 +1765,7 @@ fn company_run_loop_ticks_due_routine() {
 #[cfg(unix)]
 #[test]
 fn company_process_harness_timeout_holds_e2e() {
+    if skip_if_nested_sandbox("company_process_harness_timeout_holds_e2e") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Timeout Co", "--key", "TIME", "--json"]);
     let script = env._base.path().join("slow-harness.sh");
@@ -1797,6 +1810,7 @@ fn company_process_harness_timeout_holds_e2e() {
 #[cfg(unix)]
 #[test]
 fn company_process_harness_sandbox_confines_writes() {
+    if skip_if_nested_sandbox("company_process_harness_sandbox_confines_writes") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Sandbox Co", "--key", "SBOX", "--json"]);
     let escape = env._base.path().join("escaped.txt");
@@ -2034,6 +2048,7 @@ fn wait_file(path: &std::path::Path) {
 #[cfg(unix)]
 #[test]
 fn company_live_run_survives_other_schedulers() {
+    if skip_if_nested_sandbox("company_live_run_survives_other_schedulers") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Live Co", "--key", "LIVE", "--json"]);
     let task = env.process_agent("#!/bin/sh\ntouch started\nsleep 4\necho finished\n");
@@ -2058,6 +2073,7 @@ fn company_live_run_survives_other_schedulers() {
 #[cfg(unix)]
 #[test]
 fn company_repeated_crashes_stop_retrying() {
+    if skip_if_nested_sandbox("company_repeated_crashes_stop_retrying") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Loop Co", "--key", "LOOP", "--json"]);
     let task = env.process_agent("#!/bin/sh\nsleep 20\n");
@@ -2088,6 +2104,7 @@ fn company_repeated_crashes_stop_retrying() {
 #[cfg(unix)]
 #[test]
 fn company_cancel_stops_the_worker_and_sticks() {
+    if skip_if_nested_sandbox("company_cancel_stops_the_worker_and_sticks") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Stop Co", "--key", "STOP", "--json"]);
     let task = env.process_agent("#!/bin/sh\ntouch started\nsleep 5\ntouch survived\n");
@@ -2111,6 +2128,7 @@ fn company_cancel_stops_the_worker_and_sticks() {
 #[cfg(unix)]
 #[test]
 fn company_process_agent_only_reaches_company_data_through_tools() {
+    if skip_if_nested_sandbox("company_process_agent_only_reaches_company_data_through_tools") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Fence Co", "--key", "FNCE", "--json"]);
     env.json(&[
@@ -2170,6 +2188,7 @@ exit 0
 #[cfg(unix)]
 #[test]
 fn company_routine_replaces_a_task_its_agent_abandoned() {
+    if skip_if_nested_sandbox("company_routine_replaces_a_task_its_agent_abandoned") { return; }
     let env = CompanyEnv::new();
     env.json(&["init", "Daily Co", "--key", "DALY", "--json"]);
     // The agent answers but never closes its task.
