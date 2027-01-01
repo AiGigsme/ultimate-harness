@@ -51,7 +51,14 @@ pub struct SaveSkillOutcome {
     pub overlapping: Vec<String>,
 }
 
+const PSTACK_POTETO_MODE: &str = include_str!("../vendor/pstack/UH-POTETO-MODE.md");
+
 const BUILTINS: &[(&str, &str, &str)] = &[
+    (
+        "poteto-mode",
+        "pstack rigorous engineering mode: pick a playbook, apply pstack principles, and prove the work against the real artifact.",
+        PSTACK_POTETO_MODE,
+    ),
     (
         "plan",
         "Turn a fuzzy request into a small, ordered, verifiable plan before editing.",
