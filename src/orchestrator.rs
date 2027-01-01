@@ -961,11 +961,27 @@ pub fn chat(
     history: &[ChatMsg],
     message: &str,
 ) -> Result<(String, ChatMsg, RouteInfo), String> {
+    chat_with_extra(root, selected, history, message, None)
+}
+
+/// Chat with the Orchestrator, optionally appending extra system instructions
+/// (for example pstack poteto-mode rigor).
+pub fn chat_with_extra(
+    root: &Path,
+    selected: &[String],
+    history: &[ChatMsg],
+    message: &str,
+    extra_system: Option<&str>,
+) -> Result<(String, ChatMsg, RouteInfo), String> {
     let route = resolve_route(root, Some("director"), &[])?;
-    let system = format!(
+    let mut system = format!(
         "{ORCH_SYSTEM}\n\nSelected PC targets:\n{}",
         selected_context(selected)
     );
+    if let Some(extra) = extra_system {
+        system.push_str("\n\n");
+        system.push_str(extra);
+    }
     let user = format!(
         "User goal/message: {}\nTalk through architecture/design or ask clarifying questions (one question at a time). First restate the goal, problem, and limits briefly so the user can correct a wrong guess before work starts. If the user wants a buildable plan, remind them to click Analyze & Design Plan.",
         message.trim()
@@ -1171,6 +1187,15 @@ pub fn generate_plan(
 
 /// [`generate_plan`] that also weighs `capabilities` (unselected projects and
 /// MCP servers already on this machine) and records which ones it reuses.
+/// Extra system instructions for the Orchestrator's pstack poteto-mode toggle.
+/// Emphasizes playbook-driven rigor and proof against the real artifact.
+pub const POTETO_MODE_PROMPT: &str = "POTETO MODE (pstack) IS ACTIVE. Apply pstack rigor to this work:
+- Restate the concrete outcome, the problem it solves, the smallest change that meets it, and explicit limits/assumptions. Prefer subtraction before addition and minimal code (no slop, no unneeded abstractions).
+- Follow the matching pstack playbook (feature, bug-fix, investigation, refactoring, perf, runtime-forensics, visual-parity, etc.). Break work into small verifiable units with one clear check per unit.
+- Prove it works against the REAL artifact/runtime, not a proxy: include tasks or verify steps that run the app/service and check observable behavior (commands with expected output, HTTP/browser/UI checks, or equivalent), plus behavior tests. Never treat \"it compiles\" or unit tests alone as proof.
+- Fix root causes; do not weaken or delete checks to get green.
+- The plan must include concrete proof steps with exact runnable commands and expected evidence, and documentation of how to run it. If a behavior cannot be verified in this environment, state that explicitly.";
+
 pub fn generate_plan_with_capabilities(
     root: &Path,
     selected: &[String],
@@ -1178,6 +1203,18 @@ pub fn generate_plan_with_capabilities(
     capabilities: &[Capability],
 ) -> Result<(Plan, RouteInfo), String> {
     generate_plan_inner(root, selected, goal, None, capabilities)
+}
+
+/// [`generate_plan_with_capabilities`] with optional extra system instructions
+/// (used by the Orchestrator's pstack poteto-mode toggle).
+pub fn generate_plan_with_capabilities_extra(
+    root: &Path,
+    selected: &[String],
+    goal: &str,
+    capabilities: &[Capability],
+    extra_system: Option<&str>,
+) -> Result<(Plan, RouteInfo), String> {
+    generate_plan_inner(root, selected, goal, extra_system, capabilities)
 }
 
 /// Like [`generate_plan`], appending extra system instructions (used by

@@ -587,7 +587,7 @@ uh dashboard
 
 ### pstack (poteto-mode)
 
-UH vendors Lauren Tan's [pstack](https://github.com/cursor/plugins/tree/main/pstack) toolkit (MIT, `vendor/pstack/`: 60 skills, 22 playbooks, 24 principles) and ships a built-in `poteto-mode` skill. Start non-trivial work with "Use poteto-mode: <goal>" (Orchestrator or `uh launch`); the agent reads the matching playbook from `vendor/pstack/skills/poteto-mode/playbooks/`, applies principles such as Prove It Works / Fix Root Causes / Subtract Before You Add, and proves changes against the real artifact. The dashboard **Overview** main view shows a pstack card. The playbooks/principle skills are portable Markdown; Cursor-specific subagent/model names map to UH tools (`load_skill`, `campaign`, Constructor).
+UH vendors Lauren Tan's [pstack](https://github.com/cursor/plugins/tree/main/pstack) toolkit (MIT, `vendor/pstack/`: 60 skills, 22 playbooks, 24 principles) and ships a built-in `poteto-mode` skill. Start non-trivial work with "Use poteto-mode: <goal>" (Orchestrator or `uh launch`); the agent reads the matching playbook from `vendor/pstack/skills/poteto-mode/playbooks/`, applies principles such as Prove It Works / Fix Root Causes / Subtract Before You Add, and proves changes against the real artifact. The **Orchestrator** screen has a **🍥 Poteto mode** toggle just above the goal box: turn it on, enter the goal, and send or **Analyze & Design Plan** — the director gets the pstack playbook/proof prompt and the resulting plan requires tests plus runtime evidence. The dashboard **Overview** main view shows a pstack card. The playbooks/principle skills are portable Markdown; Cursor-specific subagent/model names map to UH tools (`load_skill`, `campaign`, Constructor).
 
 ## Sandboxed command execution
 

@@ -1260,15 +1260,29 @@ fn api(
             if message.is_empty() {
                 return json_err("message is required");
             }
+            let poteto = parsed
+                .get("poteto")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let (selected, history) = {
                 let st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
                 (st.selected.clone(), st.conversation.clone())
             };
-            let (text, reply, route) =
-                match crate::orchestrator::chat(&ctx.paths.root, &selected, &history, &message) {
-                    Ok(v) => v,
-                    Err(e) => return json_err(e),
-                };
+            let extra = if poteto {
+                Some(crate::orchestrator::POTETO_MODE_PROMPT)
+            } else {
+                None
+            };
+            let (text, reply, route) = match crate::orchestrator::chat_with_extra(
+                &ctx.paths.root,
+                &selected,
+                &history,
+                &message,
+                extra,
+            ) {
+                Ok(v) => v,
+                Err(e) => return json_err(e),
+            };
             let mut st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
             let now = crate::util::utc_now_iso();
             if st.goal.trim().is_empty() {
@@ -1342,15 +1356,28 @@ fn api(
             capabilities.extend(crate::orchestrator::rank_capabilities(
                 &goal, &selected, &projects, &mcp, 6,
             ));
-            let (plan, route) = match crate::orchestrator::generate_plan_with_capabilities(
+            let poteto = parsed
+                .get("poteto")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let extra = if poteto {
+                Some(crate::orchestrator::POTETO_MODE_PROMPT)
+            } else {
+                None
+            };
+            let (mut plan, route) = match crate::orchestrator::generate_plan_with_capabilities_extra(
                 &ctx.paths.root,
                 &selected,
                 &goal,
                 &capabilities,
+                extra,
             ) {
                 Ok(v) => v,
                 Err(e) => return json_err(e),
             };
+            if poteto {
+                plan.require_tests = Some(true);
+            }
             let mut st = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
             st.goal = plan.goal.clone();
             st.plan = Some(plan.clone());
@@ -3441,6 +3468,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
  <div class="card"><h3>Selected PC targets <button class="btn" style="float:right;padding:2px 8px" onclick="openTab('mindmap')">Open map</button></h3><div id="orchTargets" class="row"></div><p class="muted" id="orchWorkspaceNote"></p></div>
 </div><div class="sp"></div>
 <div class="card"><h3>Analyze &amp; design</h3>
+ <div class="row" style="margin-bottom:8px"><button type="button" class="btn" id="orchPotetoBtn" aria-pressed="false" onclick="toggleOrchPoteto()" title="pstack rigorous mode: pick playbook, apply principles, prove it works against the real artifact">🍥 Poteto mode</button><span class="muted" id="orchPotetoNote">Off — normal Orchestrator</span></div>
  <textarea id="orchInput" rows="4" style="width:100%" placeholder="Describe what you want to analyze, design and build... e.g. Build a small Flask app that tracks reading goals with tests, using my existing notes as reference"></textarea>
  <div class="sp"></div>
  <div class="row"><button class="btn" id="orchChatBtn" onclick="sendOrchChat()">Send to Orchestrator</button><button class="btn pri" id="orchPlanBtn" onclick="generateOrchPlan()">Analyze &amp; Design Plan</button><button class="btn" onclick="resetOrchestrator()">New plan / clear</button><span class="muted" id="orchStatus"></span></div>
@@ -3957,15 +3985,18 @@ function renderOrchState(d){
   if(job&&job.status==='running'&&!orchPollId){orchPollId=setInterval(()=>loadOrchestrator(true),2000)}
   if((!job||job.status!=='running')&&orchPollId){clearInterval(orchPollId);orchPollId=null}
 }
+let orchPoteto=false;
+function renderOrchPoteto(){const b=el('orchPotetoBtn');if(b){b.classList.toggle('pri',orchPoteto);b.setAttribute('aria-pressed',orchPoteto?'true':'false');b.textContent=orchPoteto?'🍥 Poteto mode: ON':'🍥 Poteto mode';}const n=el('orchPotetoNote');if(n)n.textContent=orchPoteto?'ON — pstack playbook + proof against the real artifact required':'Off — normal Orchestrator';}
+function toggleOrchPoteto(){orchPoteto=!orchPoteto;renderOrchPoteto();toast('Poteto mode '+(orchPoteto?'ON':'OFF'));}
 async function loadOrchestrator(silent){
-  try{const d=await api('/api/orchestrator');orchData=d;routeProbes={};renderOrchState(d);renderConstructSources();if(silent!==true&&document.getElementById('sandbox').classList.contains('on'))loadSandbox();return d}
+  try{renderOrchPoteto();const d=await api('/api/orchestrator');orchData=d;routeProbes={};renderOrchState(d);renderConstructSources();if(silent!==true&&document.getElementById('sandbox').classList.contains('on'))loadSandbox();return d}
   catch(e){if(silent!==true)toast('Orchestrator: '+e.message)}
 }
 async function sendOrchChat(){
   const input=el('orchInput'),msg=input.value.trim();if(!msg){toast('Enter a message for the Orchestrator first');return}
   const b1=el('orchChatBtn'),b2=el('orchPlanBtn');if(b1)b1.disabled=true;if(b2)b2.disabled=true;
-  el('orchStatus').textContent='Director model thinking…';
-  try{const r=await api('/api/orchestrator/chat',{method:'POST',body:{message:msg}});input.value='';routeProbes={};el('orchStatus').textContent='Reply received';await loadOrchestrator();toast('Orchestrator replied')}
+  el('orchStatus').textContent=(orchPoteto?'Poteto mode · ':'')+'Director model thinking…';
+  try{const r=await api('/api/orchestrator/chat',{method:'POST',body:{message:msg,poteto:orchPoteto}});input.value='';routeProbes={};el('orchStatus').textContent='Reply received';await loadOrchestrator();toast('Orchestrator replied')}
   catch(e){toast(e.message);el('orchStatus').textContent=e.message}
   finally{if(b1)b1.disabled=false;if(b2)b2.disabled=false}
 }
@@ -3973,8 +4004,8 @@ async function generateOrchPlan(){
   const input=el('orchInput');const goal=input.value.trim()||(orchData&&orchData.state&&orchData.state.goal)||'';
   if(!goal){toast('Enter a design brief first');return}
   const b1=el('orchChatBtn'),b2=el('orchPlanBtn');if(b1)b1.disabled=true;if(b2)b2.disabled=true;
-  el('orchStatus').textContent='Designing plan with director model… this can take a moment';
-  try{const r=await api('/api/orchestrator/plan',{method:'POST',body:{goal}});routeProbes={};el('orchStatus').textContent='Plan created — open Constructor to build';const d=await loadOrchestrator();const st=(d&&d.state)||{};const isUpdate=st.update_target&&st.plan&&String(st.plan.goal||'').startsWith('Update the existing project');if(!isUpdate&&d&&d.suggested_destination)el('constructPath').value=d.suggested_destination;toast('Plan created: '+r.plan.project_name)}
+  el('orchStatus').textContent=(orchPoteto?'Poteto mode · ':'')+'Designing plan with director model… this can take a moment';
+  try{const r=await api('/api/orchestrator/plan',{method:'POST',body:{goal,poteto:orchPoteto}});routeProbes={};el('orchStatus').textContent=(orchPoteto?'Poteto mode · ':'')+'Plan created — open Constructor to build';const d=await loadOrchestrator();const st=(d&&d.state)||{};const isUpdate=st.update_target&&st.plan&&String(st.plan.goal||'').startsWith('Update the existing project');if(!isUpdate&&d&&d.suggested_destination)el('constructPath').value=d.suggested_destination;toast('Plan created: '+r.plan.project_name)}
   catch(e){toast('Plan failed: '+e.message);el('orchStatus').textContent=e.message}
   finally{if(b1)b1.disabled=false;if(b2)b2.disabled=false}
 }

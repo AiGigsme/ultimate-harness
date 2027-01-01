@@ -26,9 +26,7 @@
   main mode with workspace tool mappings).
 - **Built-in skill:** `poteto-mode` in `src/skills.rs` includes `vendor/pstack/UH-POTETO-MODE.md`
   via `include_str!`; it is indexed like other built-ins and loadable via `load_skill`.
-- **Dashboard:** the Overview main view renders a pstack card; the tab formerly labelled Controls
-  is now **Model Control** (IDs unchanged); the Lifecycle JS handlers (`loadLifecycle`,
-  `lifecycleDecideAll`, `lifecycleDecide`) restored after being dropped in the Mind-edge cleanup.
+- **Dashboard:** the Overview main view renders a pstack card; the Orchestrator has a **🍥 Poteto mode** toggle above the goal box that sends `poteto: true` to chat/plan, injects `POTETO_MODE_PROMPT` (pstack playbooks + proof against the real artifact), and marks the plan `require_tests = true`. The tab formerly labelled Controls is now **Model Control** (IDs unchanged); the Lifecycle JS handlers (`loadLifecycle`, `lifecycleDecideAll`, `lifecycleDecide`) restored after being dropped in the Mind-edge cleanup.
 
 ### Mind proposed-edge review cleanup (dashboard)
 
