@@ -19,6 +19,19 @@
 - **Tests and dependencies:** 7 new tests (482 total); `libc` 0.2.192; README, SECURITY, CONTRIBUTING
   and company docs brought up to date.
 
+### Skill Tree tab + scheduled tick
+
+- **Dashboard tab:** `Skill Tree` after Builds opens the generated carousel-disk encyclopedia from
+  `~/uh-constructs/rust-skilltree/site/index.html` via `GET /skilltree/ui` (token-gated), shows
+  registry stats/next skill from `GET /api/skilltree`, and has **Run tick now**
+  (`POST /api/skilltree/tick` → `skilltree tick` + `skilltree render`) and **Render UI**
+  (`POST /api/skilltree/render`) buttons.
+- **Schedule:** `rust-skilltree` is registered in `~/.ultimate-harness/builds.json` with the run
+  command `./target/release/skilltree tick && ./target/release/skilltree render`; the Builds
+  scheduler writes/loads `launchd/com.uh.build.rust-skilltree.plist` and runs it **daily at 3:00 AM**.
+- **First crate:** running the tab's tick scaffolded `crates/ag-401-ai-agency-freelancing`
+  (`scaffolded`, `cargo test` passes); 75 skills remain planned in `registry.json`.
+
 ### pstack / poteto-mode integration (unreleased)
 
 - **Vendored toolkit:** `vendor/pstack/` carries the MIT-licensed cursor/plugins pstack Markdown

@@ -653,6 +653,10 @@ are sandboxed even when invoked from another harness.
 - **Tests:** `tests/cli.rs::p7_dashboard_control_room_api_and_ui` starts the real server on port 0,
   parses the printed tokenized URL, asserts unauthenticated 403, HTML shell, profile/config/model/
   memory/tasks/MCP/hook endpoints, redaction, capabilities/skills/trace/eval/404 behaviors.
+- **v0.30+ Skill Tree tab:** the dashboard also exposes `GET /api/skilltree` (registry summary),
+  `POST /api/skilltree/tick`, `POST /api/skilltree/render`, and token-gated `GET /skilltree/ui`
+  serving the generated `~/uh-constructs/rust-skilltree/site/index.html`. The `rust-skilltree`
+  Builds entry schedules `skilltree tick && skilltree render` daily at 3:00 AM via launchd.
 
 ## 18. v0.7.2 provider key hygiene
 

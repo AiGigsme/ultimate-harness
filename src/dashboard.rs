@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -784,6 +785,115 @@ fn sites_view() -> Value {
 
 fn json_ok(v: Value) -> (u16, Value) {
     (200, v)
+}
+
+/// Root of the standalone Rust Skill Tree foundry project.
+fn skilltree_root_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join("uh-constructs").join("rust-skilltree")
+}
+
+fn skilltree_bin(root: &std::path::Path) -> PathBuf {
+    root.join("target").join("release").join("skilltree")
+}
+
+fn skilltree_run(args: &[&str]) -> Result<String, String> {
+    let root = skilltree_root_dir();
+    let bin = skilltree_bin(&root);
+    if !bin.is_file() {
+        return Err(format!(
+            "skilltree binary not found at {} — build it with `cargo build --release` in {}",
+            bin.display(),
+            root.display()
+        ));
+    }
+    let out = Command::new(&bin)
+        .args(args)
+        .current_dir(&root)
+        .output()
+        .map_err(|e| format!("run skilltree {}: {e}", args.join(" ")))?;
+    let mut text = String::new();
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        Ok(text.trim_end().to_string())
+    } else {
+        let tail: String = text.chars().rev().take(1800).collect::<Vec<_>>().into_iter().rev().collect();
+        Err(format!(
+            "skilltree {} exited with {}: {}",
+            args.join(" "),
+            out.status,
+            tail.trim()
+        ))
+    }
+}
+
+fn skilltree_eff_rank(effort: &str) -> u32 {
+    match effort {
+        "tiny" => 0,
+        "small" => 1,
+        "medium" => 2,
+        "large" => 3,
+        "xl" => 4,
+        _ => 9,
+    }
+}
+
+fn skilltree_summary() -> Value {
+    let root = skilltree_root_dir();
+    let bin = skilltree_bin(&root);
+    let registry_path = root.join("registry.json");
+    let ui_path = root.join("site").join("index.html");
+    let mut out = json!({
+        "ok": true,
+        "root": root.display().to_string(),
+        "exists": root.is_dir(),
+        "bin_exists": bin.is_file(),
+        "ui_exists": ui_path.is_file(),
+        "planned": 0, "scaffolded": 0, "verified": 0, "failed": 0,
+        "total": 0, "updated_at": 0, "loop_ticks": 0,
+        "next": Value::Null,
+    });
+    if let Ok(text) = fs::read_to_string(&registry_path) {
+        if let Ok(reg) = serde_json::from_str::<Value>(&text) {
+            let entries = reg.get("entries").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let count = |st: &str| entries.iter().filter(|e| e.get("status").and_then(|v| v.as_str()) == Some(st)).count();
+            let mut next: Option<(u32, u64, u64, Value)> = None;
+            for e in &entries {
+                if e.get("status").and_then(|v| v.as_str()) != Some("planned") {
+                    continue;
+                }
+                let effort = e.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+                let resources = e.get("resources").and_then(|v| v.as_u64()).unwrap_or(0);
+                let order = e.get("order").and_then(|v| v.as_u64()).unwrap_or(0);
+                let key = (skilltree_eff_rank(effort), resources, order);
+                let better = next.as_ref().map(|n| key < (n.0, n.1, n.2)).unwrap_or(true);
+                if better {
+                    next = Some((
+                        key.0,
+                        key.1,
+                        key.2,
+                        json!({
+                            "id": e.get("skill_id").cloned().unwrap_or(Value::Null),
+                            "title": e.get("title").cloned().unwrap_or(Value::Null),
+                            "effort": e.get("effort").cloned().unwrap_or(Value::Null),
+                            "resources": e.get("resources").cloned().unwrap_or(Value::Null),
+                            "discipline": e.get("discipline_name").cloned().unwrap_or(Value::Null),
+                        }),
+                    ));
+                }
+            }
+            out["planned"] = json!(count("planned"));
+            out["scaffolded"] = json!(count("scaffolded"));
+            out["verified"] = json!(count("verified"));
+            out["failed"] = json!(count("failed"));
+            out["total"] = json!(entries.len());
+            out["updated_at"] = reg.get("updated_at").cloned().unwrap_or(json!(0));
+            out["loop_ticks"] = reg.get("loop_ticks").cloned().unwrap_or(json!(0));
+            out["next"] = next.map(|n| n.3).unwrap_or(Value::Null);
+        }
+    }
+    out
 }
 fn json_err(msg: impl Into<String>) -> (u16, Value) {
     (400, json!({"ok": false, "error": msg.into()}))
@@ -1727,6 +1837,25 @@ fn api(
             }
         }
         ("GET", "/api/builds") => json_ok(crate::builds::list_view()),
+        ("GET", "/api/skilltree") => json_ok(skilltree_summary()),
+        ("POST", "/api/skilltree/tick") => match skilltree_run(&["tick"]) {
+            Ok(out) => {
+                let render = skilltree_run(&["render"]);
+                match render {
+                    Ok(rout) => json_ok(json!({
+                        "ok": true,
+                        "output": format!("{out}\n{rout}"),
+                        "summary": skilltree_summary(),
+                    })),
+                    Err(e) => json_err(format!("tick ran but render failed: {e}\n{out}")),
+                }
+            }
+            Err(e) => json_err(e),
+        },
+        ("POST", "/api/skilltree/render") => match skilltree_run(&["render"]) {
+            Ok(out) => json_ok(json!({"ok": true, "output": out, "summary": skilltree_summary()})),
+            Err(e) => json_err(e),
+        },
         (
             "POST",
             "/api/builds/run"
@@ -3205,6 +3334,21 @@ fn handle_conn(ctx: &Arc<Ctx>, mut stream: TcpStream) {
         send(&mut stream, 200, "text/html; charset=utf-8", HTML);
         return;
     }
+    if method == "GET" && path == "/skilltree/ui" {
+        let ui = skilltree_root_dir().join("site").join("index.html");
+        match fs::read_to_string(&ui) {
+            Ok(html) => send(&mut stream, 200, "text/html; charset=utf-8", &html),
+            Err(e) => {
+                let page = format!(
+                    "<!doctype html><html><body style=\"background:#080a12;color:#e7ecf7;font-family:sans-serif;padding:24px\"><h2>Rust Skill Tree UI not rendered yet</h2><p>Expected <code>{}</code>: {}</p><p>Open the <b>Skill Tree</b> tab and click <b>Render UI</b> (or run <code>skilltree render</code>).</p></body></html>",
+                    ui.display(),
+                    e
+                );
+                send(&mut stream, 200, "text/html; charset=utf-8", &page);
+            }
+        }
+        return;
+    }
     if path.starts_with("/api/") {
         let (status, val) = api(ctx, &method, &path, &query, &body);
         send(
@@ -3556,6 +3700,13 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <div class="sp"></div><div class="card"><h3>Raw capabilities</h3><button class="btn" onclick="loadCaps()">Refresh</button><pre id="capsJson"></pre></div></section>
 <section id="selfimprove"><h2>Self-improve — UH researches and upgrades itself</h2><p class="muted">Every day UH searches GitHub, Hacker News and the official MCP registry for agent harnesses and AI tools, compares them with what it can do, records the gaps and the tools that address them in its Mind (scored by the Attractor), and proposes improvements. Improvements are built on a copy of UH's own code, installed only after the full test suite, clippy and a release build pass, and can be rolled back with one click. UH's safety files are off-limits to it. Self-improvements also document themselves: each build updates CHANGELOG.md, README.md and/or docs/ as part of the change.</p><div class="sp"></div><div id="selfBody" class="muted">Loading…</div></section>
 <section id="builds"><h2>Builds — everything UH made, ready to use</h2><p class="muted">Every project the Constructor finishes lands here: what it does, when it runs, and buttons to run it now, turn its schedule on or off, update it or delete it. Projects UH built earlier in ~/uh-constructs are listed too.</p><div class="row"><button class="btn" onclick="loadBuilds()">Refresh</button><span id="buildsStatus" class="muted"></span></div><div class="sp"></div><div id="buildList"></div></section>
+<section id="skilltree"><h2>Skill Tree <span class="muted" style="font-weight:400;font-size:12px">Rust skill foundry · standalone crates · carousel-disk encyclopedia</span></h2>
+<div class="card"><div class="row"><button class="btn pri" id="skilltreeTickBtn" onclick="skilltreeTick()">Run tick now</button><button class="btn" id="skilltreeRenderBtn" onclick="skilltreeRender()">Render UI</button><button class="btn" onclick="loadSkillTree()">Refresh</button><a class="btn" id="skilltreeOpenLink" href="#" target="_blank" rel="noopener">Open in new tab</a><span class="muted" id="skilltreeStatus"></span></div>
+<p class="muted" id="skilltreeInfo">Loading Rust Skill Tree status…</p>
+<pre id="skilltreeOut" style="display:none;white-space:pre-wrap;max-height:180px;overflow:auto"></pre></div>
+<div class="sp"></div>
+<div class="card" style="padding:0;overflow:hidden"><iframe id="skilltreeFrame" title="Rust Skill Tree visual encyclopedia" style="display:block;width:100%;height:920px;border:0;background:#080a12"></iframe></div>
+</section>
 <section id="sites"><h2>Sites — sign in once, every tool callable</h2><p class="muted">Hosted MCP servers (Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok, or any MCP URL). Sign in once with OAuth; UH keeps the token in your Keychain and refreshes it. Agents, Constructor workers and the programs they build (<code>uh site call &lt;site&gt; &lt;tool&gt; '&lt;json&gt;'</code>) can then use the site's tools.</p><div class="cards"><div class="card"><h3>One-click sites</h3><div id="sitePresets"></div><div class="sp"></div><h3>Any MCP URL</h3><div class="row"><input id="siteName" placeholder="name (e.g. mysite)" style="width:9em"><input id="siteUrl" placeholder="https://example.com/mcp" style="flex:1"><select id="siteAuth"><option value="oauth">OAuth sign-in</option><option value="token">API token</option><option value="none">no auth</option></select><input id="siteTokenEnv" placeholder="TOKEN_ENV (token only)" style="width:11em"><button class="btn" onclick="siteAddUrl()">Add</button></div></div></div><div class="sp"></div><div id="siteList"></div></section>
 <section id="connections"><h2>Connections — MCP client, hooks, skills, plays</h2><div class="cards"><div class="card"><h3>MCP client servers (.harness/mcp_servers.json)</h3><div id="mcpPresets"></div><div class="sp"></div><div id="mcpList"></div><p class="muted" id="mcpNote"></p><p class="muted">Adopted tool sources (sandboxed, probation/adopted only):</p><div id="adoptedList"></div></div><div class="card"><h3>Hooks (.harness/hooks.json)</h3><div id="hooksList"></div><p class="muted" id="hookNote"></p></div></div><div class="sp"></div><div class="card"><h3>MCP server surfaces (what other agents can call on `uh mcp`)</h3><pre id="surfaces"></pre></div><div class="sp"></div><div class="card"><h3>Skills &amp; plays</h3><div id="skillsPlays"></div></div></section>
 <section id="campaigns"><h2>Campaigns / Task Board</h2><div class="card"><div class="row"><button class="btn" onclick="loadTasks()">Refresh</button><span class="muted">Merge gate requires done task + clean parent outside .harness; conflicts abort and keep parent intact.</span></div><div class="sp"></div><table><thead><tr><th>id</th><th>status</th><th>title</th><th>role</th><th>worktree / note</th><th>actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
@@ -3582,7 +3733,7 @@ code.path{font-family:var(--mono);font-size:11px;color:#9fb0cf;word-break:break-
 <script>
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
 if(TOKEN){try{localStorage.setItem('uh_token',TOKEN)}catch(e){}history.replaceState(null,'',location.pathname);}
-const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['builds','Builds'],['selfimprove','Self-improve'],['bench','Workbench'],['sites','Sites'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Model Control'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
+const TABS=[['overview','Overview'],['orchestrator','Orchestrator'],['constructor','Constructor'],['builds','Builds'],['skilltree','Skill Tree'],['selfimprove','Self-improve'],['bench','Workbench'],['sites','Sites'],['mindmap','PC Mind Map'],['sandbox','Sandbox'],['trace','Live Trace'],['controls','Model Control'],['connections','Connections'],['campaigns','Campaigns'],['memory','Memory & Skills'],['diag','Diagnostics']];
 let lastOverview=null;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3500)}
 async function restartUh(){if(!confirm('Restart UH on the installed binary? Running Workbench runs are cut off.'))return;const b=el('restartBtn');b.disabled=true;b.textContent='Restarting…';try{await api('/api/restart',{method:'POST'})}catch(e){toast('Restart refused: '+e.message);b.disabled=false;b.textContent='Restart UH';return}const t0=Date.now();await new Promise(r=>setTimeout(r,1200));while(Date.now()-t0<60000){try{const o=await api('/api/overview');toast('UH restarted · v'+o.version+' — reloading page');setTimeout(()=>{location.href=location.pathname+'?token='+encodeURIComponent(TOKEN)+location.hash},600);return}catch(_){await new Promise(r=>setTimeout(r,700))}}b.disabled=false;b.textContent='Restart UH';toast('UH did not come back within 60s — check the terminal')}
@@ -3593,7 +3744,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;',
 function infoTip(text){return `<span class="tip" tabindex="0"><span class="info" role="note" aria-label="Info">i</span><span class="tipbox">${esc(text)}</span></span>`}
 function setupNav(){el('nav').innerHTML=TABS.map(([id,label],i)=>`<button data-tab="${id}" class="${i==0?'on':''}" onclick="showTab('${id}',this)">${label}</button>`).join('')}
 function openTab(id){const b=document.querySelector('#nav button[data-tab="'+id+'"]');if(b)showTab(id,b);}
-function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='sites')loadSites();if(id==='builds')loadBuilds();if(id==='selfimprove')loadSelf();if(id==='campaigns')loadTasks();if(id==='bench')loadBench();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
+function showTab(id,btn){document.querySelectorAll('#view > section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b===btn));if(id==='overview')loadOverview();if(id==='orchestrator'||id==='constructor')loadOrchestrator();if(id==='mindmap')loadMindMap(false);if(id==='sandbox')loadSandbox();if(id==='trace'){loadLiveTrace();loadTrace();ensureTracePoll()}if(id==='controls'){loadControlForms();loadCaps()}if(id==='connections')loadConnections();if(id==='sites')loadSites();if(id==='builds')loadBuilds();if(id==='skilltree')loadSkillTree();if(id==='selfimprove')loadSelf();if(id==='campaigns')loadTasks();if(id==='bench')loadBench();if(id==='memory')loadMemory();if(id==='diag'){el('rawOverview').textContent=JSON.stringify(lastOverview,null,2)}}
 async function loadOverview(){try{const o=await api('/api/overview');lastOverview=o;el('ws').textContent=o.workspace;el('ver').textContent='v'+o.version;const sbadge=el('staleBadge');if(sbadge){if(o.stale_warning){sbadge.textContent=o.stale_warning;sbadge.style.display='inline-block'}else{sbadge.style.display='none';sbadge.textContent=''}}el('live').textContent='live · '+new Date().toLocaleTimeString();const m=o.model||{};const sb=o.sandbox||{};const c=o.counts||{};
 el('ovCards').innerHTML=`
 <div class="card"><h3>Autonomy</h3>${kv('profile',`<span class="badge ${o.profile==='developer'?'ok':o.profile==='plan'?'warn':'bad'}">${o.profile}</span>`)}${kv('trusted',o.trusted)}${kv('approval',o.approval_mode)}${kv('auto-edits',o.auto_edits?'<span class="ok">on</span>':'off')}${kv('hooks',o.trusted?'enabled':'skipped')}</div>
@@ -3792,6 +3943,10 @@ async function selfBuild(i){const p=selfData.report.proposals[i];if(!p)return;if
 async function loadBuilds(){try{const d=await api('/api/builds');buildsCache=d.builds||[];const main=buildsCache.filter(b=>b.usable||(b.runs||[]).length),rest=buildsCache.filter(b=>!(b.usable||(b.runs||[]).length));el('buildList').innerHTML=(main.map(buildCard).join('')+(rest.length?`<details class="card"><summary><b>Not runnable yet (${rest.length})</b> <span class="muted">— no run command or schedule detected. Open one and set a run command, or delete what you don't need.</span></summary><div class="sp"></div>${rest.map(buildCard).join('')}</details>`:''))||'<div class="card muted">No builds yet. Finish a Constructor job and it appears here.</div>';el('buildsStatus').textContent=buildsCache.length+' build(s)';const running=buildsCache.some(b=>(b.runs||[]).some(r=>r.status==='running'));if(running&&!buildsPoll)buildsPoll=setInterval(loadBuilds,2500);if(!running&&buildsPoll){clearInterval(buildsPoll);buildsPoll=null}}catch(e){toast('Builds: '+e.message)}}
 async function buildRun(id){const b=buildsCache.find(x=>x.id===id);if(!confirm('Run '+(b?b.name:id)+' now on this Mac?\n\n'+(b&&(b.run_command||b.run_display)||'')+'\n\nBots may spend credits (e.g. Suno) or post things.'))return;try{const r=await api('/api/builds/run',{method:'POST',body:{id}});toast('Started');await loadBuilds();buildLog(id,r.run)}catch(e){toast(e.message)}}
 async function buildBuild(id){try{const r=await api('/api/builds/build',{method:'POST',body:{id}});toast('Building…');await loadBuilds();buildLog(id,r.run)}catch(e){toast(e.message)}}
+async function loadSkillTree(){try{const d=await api('/api/skilltree');const nx=d.next?` · next: ${d.next.id} — ${d.next.title} (${d.next.effort}, ${d.next.resources} res, ${d.next.discipline})`:'';el('skilltreeInfo').textContent=`${d.exists?'Root: '+d.root:'Project missing: '+d.root} · ${d.total} skills · ${d.verified} verified · ${d.scaffolded} scaffolded · ${d.planned} planned · ${d.failed} failed · loops ${d.loop_ticks}${nx}`;const f=el('skilltreeFrame');const link=el('skilltreeOpenLink');const url='/skilltree/ui?token='+encodeURIComponent(TOKEN);if(link)link.href=url;if(f&&!f.src)f.src=url;return d}catch(e){if(el('skilltreeInfo'))el('skilltreeInfo').textContent='Skill Tree: '+e.message;toast('Skill Tree: '+e.message)}}
+function reloadSkillTreeFrame(){const f=el('skilltreeFrame');if(f)f.src='/skilltree/ui?token='+encodeURIComponent(TOKEN)+'&t='+Date.now();}
+async function skilltreeTick(){const b=el('skilltreeTickBtn');if(b)b.disabled=true;el('skilltreeStatus').textContent='Scaffolding next skill crate (tick) and rendering…';try{const r=await api('/api/skilltree/tick',{method:'POST',body:{}});const out=el('skilltreeOut');if(out){out.style.display='block';out.textContent=r.output||r.summary&&JSON.stringify(r.summary,null,2)||''}el('skilltreeStatus').textContent='Tick complete';reloadSkillTreeFrame();await loadSkillTree();toast('Skill Tree tick complete')}catch(e){el('skilltreeStatus').textContent=e.message;toast('Skill Tree tick: '+e.message)}finally{if(b)b.disabled=false}}
+async function skilltreeRender(){const b=el('skilltreeRenderBtn');if(b)b.disabled=true;el('skilltreeStatus').textContent='Rendering UI…';try{const r=await api('/api/skilltree/render',{method:'POST',body:{}});const out=el('skilltreeOut');if(out){out.style.display='block';out.textContent=r.output||''}el('skilltreeStatus').textContent='UI rendered';reloadSkillTreeFrame();await loadSkillTree();toast('Skill Tree UI rendered')}catch(e){el('skilltreeStatus').textContent=e.message;toast('Render: '+e.message)}finally{if(b)b.disabled=false}}
 async function buildLog(id,run){const out=el('buildOut_'+id);if(!out)return;out.style.display='block';try{const r=await api('/api/builds/log',{method:'POST',body:{id,run}});out.textContent=r.log||'(no output yet)';out.scrollTop=out.scrollHeight;const b=buildsCache.find(x=>x.id===id);const rr=b&&(b.runs||[]).find(x=>x.id===run);if(!rr||rr.status==='running')setTimeout(()=>{if(out.style.display==='block')buildLog(id,run)},2000)}catch(e){out.textContent='Error: '+e.message}}
 async function buildSchedule(id,on){try{const r=await api('/api/builds/schedule',{method:'POST',body:{id,on}});toast(r.message)}catch(e){toast(e.message)}loadBuilds()}
 async function buildSetCmd(id){try{await api('/api/builds/run-command',{method:'POST',body:{id,command:el('runcmd_'+id).value}});toast('Run command saved')}catch(e){toast(e.message)}loadBuilds()}
