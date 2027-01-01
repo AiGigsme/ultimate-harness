@@ -630,6 +630,17 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             ),
         ),
         def(
+            "search_history",
+            "Search persisted session history (JSONL event logs) for a case-insensitive substring. Returns matching event lines, newest sessions first. Read-only; useful for finding past failures, commands, and decisions.",
+            obj(
+                json!({
+                    "query": {"type": "string", "description": "Case-insensitive substring to search for in session logs"},
+                    "max_results": {"type": "integer", "description": "Maximum matching lines to return (default 20, max 100)"}
+                }),
+                &["query"],
+            ),
+        ),
+        def(
             "todo_write",
             "Replace the session todo list. Use for multi-step tasks; statuses are pending, in_progress, or done.",
             obj(
@@ -771,6 +782,7 @@ pub fn mcp_read_tools() -> Vec<&'static str> {
         "git_status",
         "git_diff",
         "recall",
+        "search_history",
         "load_skill",
         "mind_query",
         "code_find",
@@ -1865,6 +1877,21 @@ fn handle_recall(ctx: &ToolContext, args: &Value) -> ToolResult {
     }
 }
 
+fn handle_search_history(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let query = match require_str(args, "query") {
+        Ok(q) if !q.trim().is_empty() => q.to_string(),
+        Ok(_) => return ToolResult::err("query must not be empty"),
+        Err(e) => return ToolResult::err(e),
+    };
+    let max_results = opt_usize(args, "max_results").unwrap_or(20).clamp(1, 100);
+    let hits = memory::search_history(&ctx.paths, &query, max_results);
+    if hits.is_empty() {
+        ToolResult::ok(format!("No session history matches `{query}`."))
+    } else {
+        ToolResult::ok(hits.join("\n"))
+    }
+}
+
 fn handle_todo_write(ctx: &ToolContext, args: &Value) -> ToolResult {
     let Some(arr) = args.get("items").and_then(|v| v.as_array()) else {
         return ToolResult::err("`items` must be an array of {text, status} objects");
@@ -2347,6 +2374,7 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, args: &Value) -> ToolResult {
         "remember" => handle_remember(ctx, args),
         "record_correction" => handle_record_correction(ctx, args),
         "recall" => handle_recall(ctx, args),
+        "search_history" => handle_search_history(ctx, args),
         "todo_write" => handle_todo_write(ctx, args),
         "load_skill" => handle_load_skill(ctx, args),
         "save_skill" => handle_save_skill(ctx, args),
@@ -2892,7 +2920,9 @@ mod mind_tool_tests {
     #[test]
     fn mind_tools_registered_schemas_and_mcp_lists() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 26);
+        assert_eq!(defs.len(), 27);
+        assert!(defs.iter().any(|d| d.name == "search_history"));
+        assert!(mcp_read_tools().contains(&"search_history"));
         assert!(defs.iter().any(|d| d.name == "mind_query"));
         assert!(defs.iter().any(|d| d.name == "report_gap"));
         assert!(defs.iter().any(|d| d.name == "record_correction"));

@@ -19,6 +19,17 @@
 - **Tests and dependencies:** 7 new tests (482 total); `libc` 0.2.192; README, SECURITY, CONTRIBUTING
   and company docs brought up to date.
 
+### Memory history search helper (self-improve proposal implemented)
+
+- **`memory::search_history(paths, query, max_results)`**: case-insensitive substring search over persisted
+  session JSONL events, newest sessions first, results truncated to 500 chars.
+- **Agent/MCP tool `search_history`** (read-only): `{"query": "...", "max_results": 20}` returns matching
+  event lines; included in `mcp_read_tools`.
+- Unit test covers newest-first ordering, limit, empty query, and no matches.
+- This was the top self-improve pick; the automated Constructor job failed first on nested-sandbox
+  base verification (fixed above) and then on a hallucinated helper name in the research proposal, so
+  the change was implemented and verified directly in live + synced to the self copy.
+
 ### Self-improve nested-sandbox verification fix
 
 - **Base verification no longer fails on macOS Seatbelt nesting:** Constructor/self-verify wraps

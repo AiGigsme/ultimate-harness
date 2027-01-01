@@ -514,6 +514,49 @@ pub fn read_session_events(paths: &HarnessPaths, id: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Search persisted session JSONL events for a case-insensitive substring.
+/// Returns matching raw event lines, newest session files first, truncated to
+/// `max_results` (each at most 500 chars).
+pub fn search_history(paths: &HarnessPaths, query: &str, max_results: usize) -> Vec<String> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+    let rd = match fs::read_dir(&paths.sessions) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    // Session IDs start with a millisecond timestamp, so reverse-numeric order
+    // is newest-first (more reliable than filesystem mtime ordering).
+    files.sort();
+    files.reverse();
+    let mut hits = Vec::new();
+    for file in files {
+        let text = match fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.to_lowercase().contains(&needle) {
+                hits.push(truncate_chars(line, 500));
+                if hits.len() >= max_results {
+                    return hits;
+                }
+            }
+        }
+    }
+    hits
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct SessionSummary {
     pub id: String,
@@ -948,6 +991,29 @@ mod tests {
         let events = read_session_events(&paths, &id);
         assert_eq!(events.len(), 4);
         assert_eq!(latest_session_id(&paths).as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn search_history_matches_events_newest_first() {
+        let (_tmp, paths) = setup();
+        fs::create_dir_all(&paths.sessions).unwrap();
+        fs::write(
+            paths.sessions.join("20270101000001-old.jsonl"),
+            "{\"type\":\"message\",\"content\":\"old failure\"}\n{\"type\":\"message\",\"content\":\"ok\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            paths.sessions.join("20270101000002-new.jsonl"),
+            "{\"type\":\"message\",\"content\":\"FAIL again\"}\n{\"type\":\"message\",\"content\":\"unrelated\"}\n",
+        )
+        .unwrap();
+        let hits = search_history(&paths, "fail", 10);
+        assert_eq!(hits.len(), 2, "hits: {hits:?}");
+        assert!(hits[0].contains("FAIL again"), "newest first: {hits:?}");
+        assert!(hits[1].contains("old failure"));
+        assert_eq!(search_history(&paths, "fail", 1).len(), 1);
+        assert!(search_history(&paths, "   ", 5).is_empty());
+        assert!(search_history(&paths, "never-present", 5).is_empty());
     }
 
     #[test]
