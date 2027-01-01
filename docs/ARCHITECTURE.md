@@ -656,7 +656,7 @@ are sandboxed even when invoked from another harness.
 - **v0.30+ Skill Tree tab:** the dashboard also exposes `GET /api/skilltree` (registry summary),
   `POST /api/skilltree/tick`, `POST /api/skilltree/render`, and token-gated `GET /skilltree/ui`
   serving the generated `~/uh-constructs/rust-skilltree/site/index.html`. The `rust-skilltree`
-  Builds entry schedules `skilltree tick && skilltree render` daily at 3:00 AM via launchd.
+  Builds entry schedules `skilltree tick --builder uh && skilltree render` daily at 3:00 AM via launchd.
 
 ## 18. v0.7.2 provider key hygiene
 

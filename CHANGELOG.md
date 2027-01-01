@@ -23,9 +23,9 @@
 
 - **Dashboard tab:** `Skill Tree` after Builds opens the generated carousel-disk encyclopedia from
   `~/uh-constructs/rust-skilltree/site/index.html` via `GET /skilltree/ui` (token-gated), shows
-  registry stats/next skill from `GET /api/skilltree`, and has **Run tick now**
-  (`POST /api/skilltree/tick` → `skilltree tick` + `skilltree render`) and **Render UI**
-  (`POST /api/skilltree/render`) buttons.
+  registry stats/next skill from `GET /api/skilltree`, and has **Run tick + build (poteto)**
+  (`POST /api/skilltree/tick` → `skilltree tick --builder uh` + `skilltree render`) and
+  **Render UI** (`POST /api/skilltree/render`) buttons.
 - **Schedule:** `rust-skilltree` is registered in `~/.ultimate-harness/builds.json` with the run
   command `./target/release/skilltree tick --builder uh && ./target/release/skilltree render`; each
   tick scaffolds one standalone crate and hands it to a UH agent (poteto-mode) to implement, test,
