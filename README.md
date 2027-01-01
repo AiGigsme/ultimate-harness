@@ -207,12 +207,12 @@ variables. If a project needs another one, such as `DATABASE_URL`, opt in from y
 | `uh scout [--dry-run] [--gap ID] [--explore-only] [--no-explore] [--targets N] [--json]` | Research top Mind Gaps into **Candidates + Sheets** via allowlisted HTTPS GET sources and a tool-free strict-JSON model route; `--dry-run` fetches/researches and logs the run without mind writes or cooldowns; live runs require trusted `mind.scout.enabled=true`; never executes commands, clones, or downloads code |
 | `uh scout status [--json]` | Recent scout runs (last 10), next eligible gaps/cooldowns, source health/exhaustion, GitHub token presence (never the value), model route |
 | `uh scout schedule --print [--hour H]` | Print (never install) a launchd plist (macOS) or crontab line (Linux) for daily `uh scout --json` at `--hour` (default 4) with log path `~/.ultimate-harness/mind/scout/scout.log` |
-| `uh skill list\|show\|add\|remove` | Built-in skills (`plan`, `debug`, `verify`, `redteam`, `review`, `refactor`, `ship`, `onboard`) plus `.harness/skills/*.md`. `add <name> --description TEXT --when TEXT --step TEXT ... [--never TEXT] [--proof TEXT] [--body TEXT] [--json]` writes structured metadata (project cap 100, secrets refused, overlapping descriptions warned); `remove <name> [--yes]` deletes only project skills |
+| `uh skill list\|show\|add\|remove` | Built-in skills (`poteto-mode`, `plan`, `debug`, `verify`, `redteam`, `review`, `refactor`, `ship`, `onboard`) plus `.harness/skills/*.md`. `poteto-mode` is the pstack rigorous engineering mode (60 skills / 22 playbooks / 24 principles vendored under `vendor/pstack/`, MIT) — see [pstack integration](#pstack-poteto-mode). `add <name> --description TEXT --when TEXT --step TEXT ... [--never TEXT] [--proof TEXT] [--body TEXT] [--json]` writes structured metadata (project cap 100, secrets refused, overlapping descriptions warned); `remove <name> [--yes]` deletes only project skills |
 | `uh providers [--json]` | List built-in provider profiles: API adapter, base URL, env key (set/unset), context window, local/hosted |
 | `uh model [name] [--provider ID] [--base-url URL] [--reset] [--json]` | Show active resolution or persist a user-level provider/model selection in `~/.ultimate-harness/model.json` |
 | `uh keys\|secrets [list\|set <provider>\|remove <provider>]` | Store provider API keys outside project/Git: macOS Keychain by default, or 0600 `~/.ultimate-harness/secrets.json`; hidden prompt; aliases `grok`/`claude`/`chatgpt`/`gemini` |
 | `uh hierarchy [set --director P[:M] --worker P[:M]\|clear\|--json]` | Two-level model hierarchy: hosted top-level **director** + local **worker** used by `delegate` and `uh campaign` by default |
-| `uh models [--provider ID] [--base-url URL] [--json]` | Test provider connection and list available models (Grok/Claude/ChatGPT/Gemini/Ollama/...); green-dot connection status + model chips in dashboard Controls |
+| `uh models [--provider ID] [--base-url URL] [--json]` | Test provider connection and list available models (Grok/Claude/ChatGPT/Gemini/Ollama/...); green-dot connection status + model chips in dashboard Model Control |
 | `uh eval [--suite core] [--json] [--save] [--list]` | Run deterministic offline policy/behavior scenarios with scripted local model servers (see [`docs/EVALS.md`](docs/EVALS.md)) |
 | `uh codemap index\|sync\|status\|find <q>\|explore <symbol>\|callers <symbol>\|impact <symbol\|file>\|tests <symbol\|file...>\|drop [--json] [--no-scip]` | Local code graph in harness home: symbols, references, callers, blast radius, covering tests; Lite indexer always works, installed SCIP indexers add compiler-verified edges (see [`docs/CODEMAP.md`](docs/CODEMAP.md)) |
 | `uh mcp [--allow-write] [--allow-exec] [--sandbox MODE] [--print-config]` | Serve tools over MCP stdio (read-only by default); `--allow-exec` fails closed without a sandbox unless `--sandbox none` is explicit |
@@ -221,7 +221,7 @@ variables. If a project needs another one, such as `DATABASE_URL`, opt in from y
 | `uh campaign <task>... [--concurrency N] [--background] [--json]` | Run isolated worktree child agents concurrently (developer/`--yes`); parent merge gate via `uh tasks merge` |
 | `uh capabilities [--json]` | Inventory all wired tools, MCP surfaces, skills, hooks, plays, roles, profile, and sandbox policy |
 | `uh company <cmd>` | **Company add-on (M0 + M1a/M1b loops):** standalone Flywheel-style team orchestration — `init`, `agent hire/list/pause`, `task create/list/show/update`, `work create/move`, `doc`, `inbox`, `skill`, `routine`, `measure`, `northstar`, `goal`, `experiment`, `run wake/tick/loop/service/cancel/list/show`, `budget`, `mcp --run`, `serve`. Default `uh_local` harness runs on UH providers (Ollama/hosted) with no Claude Code/Codex CLI needed; 55 claim-filtered `flywheel_*` tools include M1a loop tools (`schedule_wake`, `block_task`, `request_review`, `request_task_changes`, `hand_over`, `reassign_task`, `reply_to_request`, `read_progress`) and M1b loops (`create_routine`, `write_skill`/`edit_skill`, `declare_measure`/`record_reading`/`read_north_star`, `set_goal`/`list_goals`/`change_goal`/`decide_goal`, `start_experiment`/`list_experiments`/`decide_experiment`); see [`docs/COMPANY.md`](docs/COMPANY.md) and the runnable loop simulator `cargo run --release --example diesel_parts_emulator` ([`docs/DIESEL_PARTS_EMULATOR.md`](docs/DIESEL_PARTS_EMULATOR.md)) |
-| `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — Overview, **Orchestrator**, **Constructor**, **Builds**, **Self-improve**, Workbench, **Sites**, **PC Mind Map**, **Sandbox**, Live Trace, Controls, Connections, Campaigns, Memory & Skills, Diagnostics. Reloading the tab reconnects |
+| `uh dashboard [--port 7788]` | **Control Room:** local loopback admin panel + token-protected JSON API — Overview, **Orchestrator**, **Constructor**, **Builds**, **Self-improve**, Workbench, **Sites**, **PC Mind Map**, **Sandbox**, Live Trace, Model Control, Connections, Campaigns, Memory & Skills, Diagnostics. Reloading the tab reconnects |
 | `uh dashboard url` | Print the running dashboard's address (with its session token) again |
 | `uh site [list\|presets\|add\|login\|tools\|call\|access\|client-id\|logout\|remove]` | **Sites:** sign in once (OAuth 2.1 + PKCE, or a token) to hosted MCP servers — Suno, GitHub, Notion, Replit, Figma, Meta Ads, TikTok or any MCP URL — then list and call their tools; `uh site call <site> <tool> '<json>'` is how programs UH builds use a site |
 | `uh self [status\|init\|research\|sync\|verify\|install\|rollback\|push\|unschedule]` | **Self-improve:** UH researches harnesses and AI tools, records them in its Mind, proposes and builds improvements on a copy of its own source, verifies (tests + clippy + release build), installs with roll back, and pushes review branches to GitHub |
@@ -481,7 +481,7 @@ uh model grok-4 --provider grok     # non-secret provider/model selection (~/.ul
 uh doctor
 ```
 
-The dashboard **Controls** tab has a **Connection status** card with green/yellow/red dots for every
+The dashboard **Model Control** tab has a **Connection status** card with green/yellow/red dots for every
 keyed provider plus local Ollama (green = connected + model count, yellow = needs key, red = not
 connected), an **API keys / secrets** card (pick provider, paste key, Save key → immediately tests the
 connection), a **Model / provider** card with a **model dropdown** populated from the connected
@@ -574,7 +574,7 @@ uh dashboard
   in a locked workspace both routes fall back to your saved user model selection. Merge conflicts
   keep the worktree and are logged for review.
 - **Sandbox:** shows active backend/availability/workspace plus resource cards (director/worker model
-  connection dots, custom tools, skills, MCP servers, hooks, stored key providers). Controls:
+  connection dots, custom tools, skills, MCP servers, hooks, stored key providers). Panel controls:
   **Safe testing** (plan/read-only, no sandbox network, no build network) and **Real work**
   (developer profile, trusted build network, run_command network still off) presets; profile
   buttons; sandbox mode / writable paths / docker image / run_command network / build network
@@ -584,6 +584,10 @@ uh dashboard
   `POST /api/constructor/start` (`{path, sandbox?}` where sandbox defaults to `auto` and accepts
   `none`/`sandbox-exec`/`bwrap`/`docker` as an opt-out for hosts without a usable backend),
   `GET /api/sandbox`, `POST /api/sandbox/preset`.
+
+### pstack (poteto-mode)
+
+UH vendors Lauren Tan's [pstack](https://github.com/cursor/plugins/tree/main/pstack) toolkit (MIT, `vendor/pstack/`: 60 skills, 22 playbooks, 24 principles) and ships a built-in `poteto-mode` skill. Start non-trivial work with "Use poteto-mode: <goal>" (Orchestrator or `uh launch`); the agent reads the matching playbook from `vendor/pstack/skills/poteto-mode/playbooks/`, applies principles such as Prove It Works / Fix Root Causes / Subtract Before You Add, and proves changes against the real artifact. The dashboard **Overview** main view shows a pstack card. The playbooks/principle skills are portable Markdown; Cursor-specific subagent/model names map to UH tools (`load_skill`, `campaign`, Constructor).
 
 ## Sandboxed command execution
 

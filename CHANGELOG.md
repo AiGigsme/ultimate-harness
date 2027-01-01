@@ -19,6 +19,17 @@
 - **Tests and dependencies:** 7 new tests (482 total); `libc` 0.2.192; README, SECURITY, CONTRIBUTING
   and company docs brought up to date.
 
+### pstack / poteto-mode integration (unreleased)
+
+- **Vendored toolkit:** `vendor/pstack/` carries the MIT-licensed cursor/plugins pstack Markdown
+  (60 `SKILL.md` files, 22 playbooks, 24 principles) plus `UH-POTETO-MODE.md` (the UH-adapted
+  main mode with workspace tool mappings).
+- **Built-in skill:** `poteto-mode` in `src/skills.rs` includes `vendor/pstack/UH-POTETO-MODE.md`
+  via `include_str!`; it is indexed like other built-ins and loadable via `load_skill`.
+- **Dashboard:** the Overview main view renders a pstack card; the tab formerly labelled Controls
+  is now **Model Control** (IDs unchanged); the Lifecycle JS handlers (`loadLifecycle`,
+  `lifecycleDecideAll`, `lifecycleDecide`) restored after being dropped in the Mind-edge cleanup.
+
 ### Mind proposed-edge review cleanup (dashboard)
 
 - **Control Room → Memory & Skills → Proposed edges:** separates **scored Attractor

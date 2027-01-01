@@ -355,8 +355,8 @@ exact normalized duplicates, keeping the first, and rewrites atomically.
 
 ### Skills
 
-Built-ins (`plan`, `debug`, `verify`, `redteam`, `review`, `refactor`, `ship`, `onboard`) are compiled into the
-binary and listed with descriptions in the system prompt. Project files in `.harness/skills/*.md`
+Built-ins (`poteto-mode`, `plan`, `debug`, `verify`, `redteam`, `review`, `refactor`, `ship`, `onboard`) are compiled into the
+binary and listed with descriptions in the system prompt. `poteto-mode` embeds the UH-adapted pstack mode and points to the vendored MIT toolkit in `vendor/pstack/` (60 skills, 22 playbooks, 24 principles; see `vendor/pstack/UH-POTETO-MODE.md`). Project files in `.harness/skills/*.md`
 accept optional frontmatter (`name`, `description`); if absent, the filename and first text line are
 used. Project skills override built-ins by name. `load_skill` loads full instructions on demand,
 capped at 14k chars. `uh init` generates `.harness/skills/project.md` from the detected snapshot and
@@ -640,7 +640,7 @@ are sandboxed even when invoked from another harness.
   ephemeral) with per-run random token (`/dev/urandom`, fallback hash) required via `?token=` or
   `X-UH-Token`; 403 on missing/invalid token, 404 on unknown routes, connection/read timeouts,
   Content-Length capped at 1 MiB. Embedded HTML/CSS/JS single page (no external assets or CDN) with
-  tabs for Overview, Live Trace, Controls, Connections, Campaigns, Memory & Skills, Diagnostics.
+  tabs for Overview, Live Trace, Model Control, Connections, Campaigns, Memory & Skills, Diagnostics.
 - **JSON API** (`/api/...`): overview, capabilities, trace (session + limit), providers, config
   GET/POST (allowed fields only; normalized before save), profile POST (plan/developer/locked via
   per-user trust.json), model POST (user selection save/reset), MCP manifest GET (env values
@@ -690,7 +690,7 @@ are sandboxed even when invoked from another harness.
   native `/models`). Keys never returned. Query parser decodes percent-encoded URLs.
 - **CLI `uh models [--provider] [--base-url] [--json]`** mirrors probe using explicit provider or
   resolved target (env/user selection/trusted config) and secret store.
-- **Dashboard UI:** `probeCache` in page state; Controls probes set keyed providers + `ollama` on
+- **Dashboard UI:** `probeCache` in page state; Model Control probes set keyed providers + `ollama` on
   load, after key save/remove, and via Test connections; status chips show colored `.dot`
   (green/yellow/red/gray) with model counts; Model card defaults to saved provider/first keyed
   provider/ollama, shows connection status, model datalist + clickable chips, and a test/refresh
