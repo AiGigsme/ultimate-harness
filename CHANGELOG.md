@@ -19,6 +19,15 @@
 - **Tests and dependencies:** 7 new tests (482 total); `libc` 0.2.192; README, SECURITY, CONTRIBUTING
   and company docs brought up to date.
 
+### Self-improve nested-sandbox verification fix
+
+- **Base verification no longer fails on macOS Seatbelt nesting:** Constructor/self-verify wraps
+  `cargo test` in a sandbox; the company process-harness E2E tests then tried to launch a second
+  `sandbox-exec`, which Seatbelt rejects (`sandbox_apply: Operation not permitted`). Sandbox
+  wrappers now set `UH_UNDER_OS_SANDBOX=1` (sandbox-exec and bwrap) and the company process-harness
+  E2E tests skip **only when already inside a UH sandbox** (host `cargo test` still runs all of
+  them). Verified `cargo test --test company` 25/25 on host and `uh self verify` passed.
+
 ### Self-improve action card UX
 
 - **UH's pick today** now shows explicit state: **not built yet**, **plan ready**, **building now**, or **✓ built / already added**.
